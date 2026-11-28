@@ -18,7 +18,7 @@ import { createNaverClient } from './lib/naver.mjs';
 import { previewShippingBoard } from './lib/shipping-preview.mjs';
 import { productCatalog, addProduct, linkProductName, productCostHistory, addProductCost } from './lib/products.mjs';
 import { getOrderIntake, getOrderManagement, collectOrderIntake, normalizeOrderIntake, reviseOrderIntake, reviseOrderDelivery,
-  reviseManualCancellation, importCoupangOrders } from './lib/order-intake.mjs';
+  reviseManualCancellation, deleteIntakeOrder, importCoupangOrders } from './lib/order-intake.mjs';
 import { getOrderPacking, reviseOrderPacking, reviseBoxDelivery, registerOrderDispatch } from './lib/order-packing.mjs';
 import { CARRIERS, unlockNaverFiles, classifyInvoiceFiles, prepareInvoiceFile, importInvoiceFiles, savedInvoiceInputs, listInvoiceRuns, listInvoiceDrafts, reviseInvoiceItems,
   exportInvoices, downloadInvoices, latestInvoice, refreshInvoiceStatus, refreshOutsideInvoiceStatus,
@@ -444,6 +444,14 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
   app.patch('/api/order-intake/orders/:id/cancellation', (request, response) => {
     if (intakeRunning) return response.status(409).json({ error: '주문 수집·상품명 정리가 진행 중입니다.' });
     try { response.json({ order: reviseManualCancellation(db, idFrom(request), request.body || {}) }); }
+    catch (error) {
+      if (error.status === 409 || error.status === 404) response.status(error.status).json({ error: error.message });
+      else throw error;
+    }
+  });
+  app.delete('/api/order-intake/orders/:id', (request, response) => {
+    if (intakeRunning) return response.status(409).json({ error: '주문 수집·상품명 정리가 진행 중입니다.' });
+    try { response.json(deleteIntakeOrder(db, idFrom(request), request.body || {})); }
     catch (error) {
       if (error.status === 409 || error.status === 404) response.status(error.status).json({ error: error.message });
       else throw error;

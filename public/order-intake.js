@@ -43,7 +43,7 @@ function setBusy(value, collectLabel = '네이버 주문 가져오기') {
   busy = value;
   $('intake-results').setAttribute('aria-busy', String(value));
   $('collect-button').textContent = collectLabel;
-  for (const control of document.querySelectorAll('.intake-heading button, .intake-heading input, .intake-heading select, #intake-search button, #intake-search input, #retry-button, #order-review button, #order-review input, #order-review select, #order-delivery button, #order-delivery input, #order-delivery textarea, .intake-cancel')) {
+  for (const control of document.querySelectorAll('.intake-heading button, .intake-heading input, .intake-heading select, #intake-search button, #intake-search input, #retry-button, #order-review button, #order-review input, #order-review select, #order-delivery button, #order-delivery input, #order-delivery textarea, .intake-cancel, .intake-order-actions .item-delete')) {
     control.disabled = value;
   }
   editor.syncControls();
@@ -107,7 +107,7 @@ function ordersByBox(orders, boxes) {
     const firstActive = group.findIndex(({ assigned }) => !assigned[0]?.box.dispatched);
     return group.map((entry, index) => ({ ...entry, first: index === 0, last: index === group.length - 1,
       reviewHere: entry.kind !== 'split' || index === firstActive,
-      cancelHere: entry.kind !== 'split' || index === Math.max(0, firstActive) }));
+      orderActionHere: entry.kind !== 'split' || index === Math.max(0, firstActive) }));
   });
 }
 
@@ -128,7 +128,7 @@ function renderOrders() {
   const historicalBoxes = dispatchBoxes.map(box => ({ ...box, dispatched: true,
     title: box.packingBoxId == null ? `출고 상자 ${box.id}` : `상자 ${box.packingBoxId}` }));
   const boxes = [...historicalBoxes, ...editor.visibleBoxes().filter(box => !retiredIds.has(box.id))];
-  for (const { order, assigned, kind, first, last, reviewHere, cancelHere, hasHistory, quantity } of ordersByBox(orders, boxes)) {
+  for (const { order, assigned, kind, first, last, reviewHere, orderActionHere, hasHistory, quantity } of ordersByBox(orders, boxes)) {
     const row = document.createElement('tr');
     if (kind) {
       row.classList.add('pack-group', `pack-group-${kind}`);
@@ -186,8 +186,9 @@ function renderOrders() {
     if (registered && !dispatched && reviewHere) status.append(element('small', `등록 ${count(order.registeredQuantity)}개 · 남음 ${count(order.quantity)}개`));
     if (!dispatched && order.namingNote) status.append(element('small', order.namingNote));
     const canReview = reviewHere && !dispatched && packingCurrent && order.state !== 'closed' && !order.manuallyCanceled && order.quantity > 0;
-    const canCancel = cancelHere && order.canManuallyCancel;
-    if (canReview || canCancel) {
+    const canCancel = orderActionHere && order.canManuallyCancel;
+    const canDelete = orderActionHere && order.reviewVersion != null;
+    if (canReview || canCancel || canDelete) {
       const actions = element('div', '', 'intake-order-actions');
       if (canReview) {
         const review = element('button', '검수', 'intake-edit');
@@ -211,6 +212,14 @@ function renderOrders() {
         cancel.setAttribute('aria-label', `${number} ${action}`);
         cancel.addEventListener('click', () => saveCancellation(order));
         actions.append(cancel);
+      }
+      if (canDelete) {
+        const remove = element('button', '삭제', 'delete-button item-delete');
+        remove.type = 'button';
+        remove.disabled = busy;
+        remove.setAttribute('aria-label', `${number} 상품주문 삭제`);
+        remove.addEventListener('click', () => deleteOrder(order));
+        actions.append(remove);
       }
       status.append(actions);
     }
@@ -428,6 +437,31 @@ async function saveCancellation(order) {
     if (error) editor.setState(null);
     const result = canceled ? '수동 취소했습니다.' : '수동 취소를 되돌렸습니다.';
     message([result, error].filter(Boolean).join(' '), Boolean(error));
+  } catch (error) {
+    message(error.status === 409 ? `${error.message} 목록을 새로고침해 주세요.` : error.message, true);
+  } finally { setBusy(false); }
+}
+
+async function deleteOrder(order) {
+  if (!canUpdateOrders()) return;
+  const confirmation = [`상품주문 ${orderNumber(order)}을 작업 목록에서 삭제할까요?`,
+    order.cleanedName || order.productName || order.originalName, 'DB에 저장된 주문 원본과 출고 이력은 보존됩니다.'];
+  if (editor.visibleBoxes().some(box => box.items.some(item => item.orderItemId === order.id))) {
+    confirmation.push('이 주문이 들어 있는 상자는 풀립니다. 함께 담긴 상품은 다시 포장할 수 있습니다.');
+  }
+  if (!window.confirm(confirmation.filter(Boolean).join('\n'))) return;
+  setBusy(true);
+  message('');
+  try {
+    const { releasedBoxCount } = await api(`/api/order-intake/orders/${order.id}`, {
+      method: 'DELETE', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ expected: order.reviewVersion }),
+    });
+    ordersData.orders = ordersData.orders.filter(row => row.id !== order.id);
+    const error = await refreshAfterWrite();
+    if (error) editor.setState(null);
+    message(['상품주문을 삭제했습니다.', releasedBoxCount ? `상자 ${count(releasedBoxCount)}개를 풀었습니다.` : '', error]
+      .filter(Boolean).join(' '), Boolean(error));
   } catch (error) {
     message(error.status === 409 ? `${error.message} 목록을 새로고침해 주세요.` : error.message, true);
   } finally { setBusy(false); }

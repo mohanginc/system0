@@ -407,3 +407,73 @@ test('출고 전 수동 취소는 등록을 막고 취소 해제는 기존 보�
   await toggle(suspended, false);
   assert.equal((await dispatch()).registeredQuantity, 1);
 });
+
+test('주문 삭제는 합배송을 풀고 목록에서 숨기며 출고에 사용한 원본과 기록을 보존한다', async t => {
+  const [removed, sibling, unaffected] = [61, 62, 63].map(suffix => naverOrder(suffix));
+  const done = naverOrder(64, 1, { address: { ...originalAddress, name: '가상 등록 완료' } });
+  let orders = [removed, sibling, unaffected, done];
+  const { db, request, collect, management, fetchRoute } = await setup(t, { listNewOrders: async () => ({ orders }) });
+  await collect(workDate);
+  const initial = await request(packingRoute);
+  const item = product => initial.orders.find(order => order.productOrderId === product.productOrderId);
+  const member = product => ({ orderItemId: item(product).id, quantity: 1 });
+  const packed = await request(packingRoute, json('PATCH', { expectedVersion: initial.version, removeBoxIds: [], boxes: [
+    { items: [removed, sibling].map(member) }, { items: [member(unaffected)] },
+  ] }));
+  const shipment = await request(route + '/dispatch', json('POST', { expectedVersion: packed.version,
+    boxIds: [], orderItemIds: [item(done).id] }));
+  const packing = await request(packingRoute);
+  const orderPath = value => `${route}/orders/${value.id}`;
+  const saved = async product => (await management({ workDate })).orders.find(order => order.id === item(product).id);
+  const remove = (value, status) => request(orderPath(value), json('DELETE', { expected: value.reviewVersion }), status);
+  const board = () => request('/api/shipping/board?date=' + shipment.date);
+  const logen = async () => {
+    const response = await fetchRoute('/api/shipping/logen-export?date=' + shipment.date);
+    assert.equal(response.status, 200);
+    return Buffer.from(await response.arrayBuffer());
+  };
+
+  const old = await saved(removed);
+  await request(orderPath(old) + '/delivery', json('PATCH', { expected: old.reviewVersion, shipping: { memo: '가상 검수' } }));
+  await remove(old, 409);
+  const beforeDelete = await request(packingRoute);
+  assert.deepEqual(beforeDelete.boxes.map(box => box.id), packing.boxes.map(box => box.id));
+  const history = orderId => db.prepare('SELECT * FROM order_intake_snapshots WHERE item_id = ? ORDER BY id').all(orderId);
+  const reviews = () => db.prepare('SELECT * FROM order_intake_reviews WHERE item_id = ? ORDER BY id').all(old.id);
+  const savedReviews = reviews();
+  const original = history(old.id), registeredSource = history(item(done).id);
+  const dispatchRecords = () => ['order_dispatch_boxes', 'order_dispatch_items']
+    .map(table => db.prepare(`SELECT * FROM ${table} ORDER BY 1, 2`).all());
+  const shipped = dispatchRecords(), originalBoard = (await board()).registered, originalLogen = await logen();
+  assert.equal(originalBoard.boxCount, 1);
+
+  assert.deepEqual(await remove(await saved(removed)), { deleted: true, releasedBoxCount: 1 });
+  const remaining = await request(packingRoute);
+  assert.notEqual(remaining.version, beforeDelete.version);
+  assert.deepEqual(remaining.boxes.map(box => box.id), [packed.boxes[1].id]);
+  assert.equal(remaining.orders.find(order => order.id === item(sibling).id).availableQuantity, 1);
+  assert.ok(!remaining.orders.some(order => order.id === old.id));
+  await request(route + '/dispatch', json('POST', { expectedVersion: beforeDelete.version,
+    boxIds: [], orderItemIds: [item(sibling).id] }), 409);
+
+  assert.deepEqual(await remove(await saved(done)), { deleted: true, releasedBoxCount: 0 });
+  for (const filters of [{}, { workDate }, { recipient: originalAddress.name }, { orderNumber: removed.productOrderId },
+    { orderNumber: done.orderId }]) {
+    const view = await management(filters);
+    assert.ok(view.orders.every(order => order.id !== item(done).id && order.id !== old.id));
+  }
+  assert.ok((await request(route)).orders.every(order => order.id !== old.id));
+  orders = [{ ...removed, productName: '다시 받은 가상 주문' }, sibling, unaffected, done];
+  await collect(otherDate);
+  assert.deepEqual((await management({ orderNumber: removed.productOrderId })).orders, []);
+  assert.deepEqual((await management({ orderNumber: done.productOrderId })).orders, []);
+  const findDeleted = db.prepare('SELECT id, is_deleted FROM order_intake_items WHERE product_order_id = ?');
+  assert.deepEqual(findDeleted.all(removed.productOrderId).map(row => [row.id, row.is_deleted]), [[old.id, 1]]);
+  assert.deepEqual(findDeleted.all(done.productOrderId).map(row => [row.id, row.is_deleted]), [[item(done).id, 1]]);
+  assert.deepEqual(history(old.id).slice(0, original.length), original);
+  assert.deepEqual(history(item(done).id).slice(0, registeredSource.length), registeredSource);
+  assert.deepEqual(reviews().slice(0, savedReviews.length), savedReviews);
+  assert.deepEqual(dispatchRecords(), shipped);
+  assert.deepEqual((await board()).registered, originalBoard);
+  assert.ok((await logen()).equals(originalLogen));
+});

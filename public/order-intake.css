@@ -39,6 +39,7 @@
 .intake-table .status.closed { background: var(--soft); color: #454855; }
 .intake-table .status.manual-canceled { background: #f9e2e8; color: #8c293e; }
 .intake-order-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin-top: 4px; }
+.intake-order-actions .item-delete { margin-top: 0; }
 .intake-table .intake-edit { min-height: 40px; padding-inline: 9px; }
 .intake-table .intake-box-edit { margin-top: 4px; }
 .intake-empty { padding: 22px 20px; margin: 0; border-top: 1px solid var(--border); color: #5f626b; font-size: 13px; }
