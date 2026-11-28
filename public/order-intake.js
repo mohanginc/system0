@@ -6,6 +6,7 @@ const collectedAt = value => new Intl.DateTimeFormat('ko-KR', {
   timeZone: 'Asia/Seoul', dateStyle: 'medium', timeStyle: 'short',
 }).format(new Date(value));
 const paidDate = value => new Intl.DateTimeFormat('ko-KR', { timeZone: 'Asia/Seoul', dateStyle: 'medium' }).format(new Date(value));
+const koreaToday = () => new Date(Date.now() + 9 * 60 * 60 * 1000).toISOString().slice(0, 10);
 const providerNames = { naver: '네이버', coupang: '쿠팡' };
 const deliveryFields = {
   recipient: 'delivery-recipient', phone: 'delivery-phone', baseAddress: 'delivery-base-address',
@@ -114,7 +115,7 @@ function renderOrders() {
   if (!ordersData) return;
   const { summary, orders, providers, updatedAt, from, to, dispatchBoxes = [] } = ordersData;
   $('row-count').textContent = `${count(orders.length)}건`;
-  const details = [];
+  const details = activeSearch ? [] : ['오늘 작업 주문과 이전 미출고 주문'];
   if (updatedAt) details.push(`최근 수집 ${collectedAt(updatedAt)}`);
   if (from && to) details.push(`네이버 결제 기간 ${paidDate(from)}~${paidDate(to)}`);
   if (providers?.coupang?.updatedAt) details.push(`쿠팡 업로드 ${collectedAt(providers.coupang.updatedAt)}`);
@@ -233,7 +234,8 @@ function renderOrders() {
   $('intake-rows').replaceChildren(rows);
   $('intake-table').hidden = !orders.length;
   $('intake-empty').hidden = Boolean(orders.length);
-  $('intake-empty').textContent = activeSearch ? '검색 조건에 맞는 주문이 없습니다.' : '아직 수집한 주문이 없습니다.';
+  $('intake-empty').textContent = activeSearch ? '검색 조건에 맞는 주문이 없습니다.'
+    : '오늘 작업 주문과 이전 미출고 주문이 없습니다. 지난 주문은 작업일이나 수취인으로 검색할 수 있습니다.';
   $('pack-actions').hidden = !orders.length;
 }
 
@@ -296,7 +298,13 @@ async function runIntake(action, file) {
     }
     if (file) { options.body = new FormData(); options.body.append('file', file); options.body.append('workDate', workDate); }
     const data = await api(`/api/order-intake/${action}`, options);
-    const packingError = await refreshAfterWrite();
+    const showCollectionDate = (naver || file) && workDate !== koreaToday();
+    const search = showCollectionDate ? new URLSearchParams({ workDate }).toString() : activeSearch;
+    const packingError = await refreshAfterWrite(search);
+    if (showCollectionDate && activeSearch === search) {
+      $('search-date').value = workDate;
+      $('search-recipient').value = '';
+    }
     const result = data.collection;
     const summary = result
       ? [`새 주문 ${count(result.added)}건`, `변경 ${count(result.updated)}건`, `기존 ${count(result.unchanged)}건`,
@@ -425,7 +433,7 @@ async function saveCancellation(order) {
   } finally { setBusy(false); }
 }
 
-$('collection-date').value = new Date(Date.now() + 9 * 60 * 60 * 1000).toISOString().slice(0, 10);
+$('collection-date').value = koreaToday();
 $('intake-search').addEventListener('submit', event => {
   event.preventDefault();
   const search = new URLSearchParams();

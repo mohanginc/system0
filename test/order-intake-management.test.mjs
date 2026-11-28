@@ -96,6 +96,77 @@ test('작업일로 네이버와 쿠팡 주문을 검색하며 재수집은 기�
   assert.ok(!(await request(route)).orders.some(order => order.id === canceled.id));
 });
 
+test('주문 관리 첫 화면은 한국시간 오늘 주문과 이전 미처리 주문만 표시하고 검색으로 이력을 보여준다', async t => {
+  const pastDone = naverOrder(40, 1, { address: { ...originalAddress, name: '완료 Older' } });
+  const [pastPartial, pastOpen, pastHold, pastUnverified, pastClosed, pastManual] =
+    [naverOrder(41, 2), ...[42, 43, 44, 45, 46].map(suffix => naverOrder(suffix))];
+  const todayDone = naverOrder(47, 1, { address: { ...originalAddress, name: '완료 Today' } });
+  const [todayOpen, todayClosed, todayManual, future] = [48, 49, 50, 51].map(suffix => naverOrder(suffix));
+  const pastOrders = [pastDone, pastPartial, pastOpen, pastHold, pastUnverified, pastClosed, pastManual];
+  let orders = pastOrders, details = [];
+  const { request, collect, management } = await setup(t, {
+    listNewOrders: async () => ({ orders }), queryProductOrders: async () => details,
+  });
+  const key = item => item.productOrderId;
+  const asIds = data => data.orders.map(key).sort();
+  const saved = async (item, date) => (await management({ workDate: date })).orders.find(value => key(value) === key(item));
+  const edit = (order, action, values) => request(`${route}/orders/${order.id}/${action}`,
+    json('PATCH', { expected: order.reviewVersion, ...values }));
+  const dispatch = async (boxIds, orderItemIds) => request(route + '/dispatch', json('POST', {
+    expectedVersion: (await request(packingRoute)).version, boxIds, orderItemIds,
+  }));
+
+  await collect(workDate);
+  const initial = await request(packingRoute);
+  const partialId = initial.orders.find(item => key(item) === key(pastPartial)).id;
+  const completeId = initial.orders.find(item => key(item) === key(pastDone)).id;
+  const packed = await request(packingRoute, json('PATCH', { expectedVersion: initial.version, removeBoxIds: [],
+    boxes: [{ items: [{ orderItemId: partialId, quantity: 1 }] }] }));
+  await dispatch([packed.boxes[0].id], [completeId]);
+  await edit(await saved(pastHold, workDate), 'delivery', { dispatchHeld: true });
+  await edit(await saved(pastManual, workDate), 'cancellation', { canceled: true });
+
+  t.mock.timers.tick(12 * 60 * 60 * 1000);
+  assert.equal(new Date().toISOString().slice(0, 10), workDate);
+  const stillListed = [pastDone, pastPartial, pastOpen, pastHold, pastManual];
+  orders = [...stillListed, todayDone, todayOpen, todayClosed, todayManual];
+  const cancel = product => ({ ...product, status: 'CANCELED', quantity: 0 });
+  details = [cancel(pastClosed)];
+  await collect();
+  const todayDoneId = (await saved(todayDone, otherDate)).id;
+  await dispatch([], [todayDoneId]);
+  await edit(await saved(todayManual, otherDate), 'cancellation', { canceled: true });
+  const futureDate = '2026-11-29';
+  orders = [...stillListed, todayDone, todayOpen, todayManual, future];
+  details = [cancel(todayClosed)];
+  await collect(futureDate);
+
+  const firstPage = await management();
+  assert.deepEqual(asIds(firstPage), [pastPartial, pastOpen, pastHold, pastUnverified, todayDone, todayOpen, todayClosed, todayManual].map(key).sort());
+  const listed = item => firstPage.orders.find(order => key(order) === key(item));
+  assert.deepEqual([listed(pastPartial).registeredQuantity, listed(pastPartial).quantity], [1, 1]);
+  assert.equal(listed(pastHold).state, 'hold');
+  assert.equal(listed(pastUnverified).state, 'unverified');
+  assert.equal(listed(todayClosed).canceled, true);
+  assert.equal(listed(todayManual).manuallyCanceled, true);
+  assert.deepEqual(firstPage.dispatchBoxes.flatMap(box => box.items.map(item => item.orderItemId)).sort(), [partialId, todayDoneId].sort());
+
+  const past = await management({ workDate });
+  assert.deepEqual(asIds(past), pastOrders.map(key).sort());
+  assert.equal(past.dispatchBoxes.length, 2);
+  const searched = await management({ recipient: '  완료 OLDER  ' });
+  assert.deepEqual(asIds(searched), [key(pastDone)]);
+  assert.equal(searched.orders[0].registeredQuantity, 1);
+  assert.deepEqual(searched.dispatchBoxes[0].items, [{ orderItemId: completeId, quantity: 1 }]);
+  assert.deepEqual(asIds(await management({ workDate, recipient: '완료' })), [key(pastDone)]);
+  assert.deepEqual(asIds(await management({ workDate: otherDate, recipient: '완료' })), [key(todayDone)]);
+  assert.deepEqual(asIds(await management({ orderNumber: pastDone.orderId })), [key(pastDone)]);
+  assert.deepEqual(asIds(await management({ workDate, recipient: 'Older', orderNumber: key(pastDone) })), [key(pastDone)]);
+  assert.deepEqual(asIds(await management({ workDate: otherDate, orderNumber: key(pastDone) })), []);
+  assert.deepEqual(asIds(await management({ orderNumber: pastDone.orderId.slice(0, -1) })), []);
+  assert.deepEqual(asIds(await management({ workDate: futureDate })), [key(future)]);
+});
+
 test('배송정보 변경과 보류가 포장과 로젠 출력에 반영되고 출고 등록 주문과 원본은 보존된다', async t => {
   const initialOrder = naverOrder(4, 2), sibling = naverOrder(5);
   let orders = [initialOrder, sibling];

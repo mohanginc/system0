@@ -382,8 +382,8 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
   });
   app.use('/api/order-intake', (_request, response, next) => { response.set('Cache-Control', 'no-store'); next(); });
   app.get('/api/order-intake', (request, response) => {
-    const { view, workDate, recipient } = request.query;
-    const orders = view === 'management' ? getOrderManagement(db, { workDate, recipient }) : getOrderIntake(db);
+    const { view, workDate, recipient, orderNumber } = request.query;
+    const orders = view === 'management' ? getOrderManagement(db, { workDate, recipient, orderNumber }) : getOrderIntake(db);
     response.json({ ...orders, packing: getOrderPacking(db).summary, running: intakeRunning });
   });
   app.get('/api/order-intake/packing', (_request, response) => response.json(getOrderPacking(db)));
