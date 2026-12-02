@@ -457,6 +457,118 @@ test('봇이 등록 상품을 수동 주문으로 저장한 뒤 웹의 임의 �
   for (const value of Object.values(shipping)) assert.ok(!apiTrace.includes(value), '도구와 API 기록에 배송 정보를 쓰지 않습니다.');
 });
 
+test('웹과 봇이 직접 교환의 접수부터 회수·정산·재출고·송장 연결까지 같은 상태를 사용합니다', async t => {
+  const trace = [], route = '/api/order-intake/exchanges';
+  const session = await boot(t, { botTrace: record => trace.push(record) });
+  const shipping = { recipient: '교환 원주문 수취인', phone: '010-9001-0884', baseAddress: '서울 가상구 테스트로 48', detailedAddress: '907호' };
+  const workDate = koreaDate(new Date()), month = workDate.slice(0, 7), sellPrice = 54000;
+  const { order: originalOrder } = await (await session.web('/api/order-intake/manual', json('POST', {
+    requestId: randomUUID(), workDate, shipping, product: { name: '원판매 쿠션 17cm', quantity: 2 }, paymentAmount: sellPrice,
+  }))).json();
+  let packing = await (await session.web('/api/order-intake/packing')).json();
+  await session.web('/api/order-intake/dispatch', json('POST', { expectedVersion: packing.version, boxIds: [], orderItemIds: [originalOrder.id] }));
+  const readOrder = orderNumber => tool('read_order_management', { workDate: null, recipient: null, orderNumber, offset: 0 });
+  const orderView = async orderNumber => (await (await session.web('/api/order-intake?' + new URLSearchParams({ view: 'management', orderNumber }))).json()).orders[0];
+  const readExchange = exchangeId => tool('read_direct_exchanges', { exchangeId, originalItemId: null, orderItemId: null });
+  const reason = '상담용 교환 내용', replacement = '교환 쿠션 15cm';
+  let exchange;
+  const created = await session.run(`${originalOrder.productOrderId} 원상품주문의 1개를 ${replacement}로 교환 접수해줘. 사유는 ${reason}이고 회수 확인 후 보낼 거야.`, [
+    readOrder(originalOrder.productOrderId),
+    result => {
+      assert.equal(result.rows[0].exchangeEligible, true);
+      assert.equal(result.rows[0].registeredQuantity, 2);
+      return tool('create_direct_exchange', { originalItemId: result.rows[0].id, originalBoxId: result.rows[0].registeredBoxes[0].id,
+        workDate, product: { name: replacement, quantity: 1 }, shipping: null, reason, releaseMode: 'after_return', recovery: 'pending' });
+    },
+    async result => {
+      exchange = result.exchange;
+      assert.equal(exchange.originalOrderId, originalOrder.orderId);
+      assert.match(exchange.orderId, /^X-/);
+      assert.equal(exchange.recovery, 'pending');
+      assert.equal(exchange.hasReason, true);
+      assert.ok(!Object.hasOwn(exchange, 'reason') && !Object.hasOwn(exchange, 'shipping'));
+      const child = await orderView(exchange.orderId);
+      assert.equal(child.exchangeId, exchange.id);
+      assert.equal(child.dispatchHeld, true);
+      return '직접 교환을 접수했습니다. 회수 확인 후 발송할 수 있습니다.';
+    },
+  ]);
+  assert.match(created.content, /직접 교환 접수 · X-/);
+  const exchangeRoute = `${route}/${exchange.id}`;
+  const { exchange: agreement } = await (await session.web(`${exchangeRoute}/movements`, json('POST', {
+    requestId: randomUUID(), kind: 'price_refunded', agreedAmount: 4000, settledAmount: null, settledDate: null,
+  }))).json();
+  const refund = agreement.movements.find(movement => movement.kind === 'price_refunded');
+  let dispatchDate;
+  const processed = await session.run(`${exchange.orderId} 교환품을 회수했어. 약정한 상품 차액 4천 원 환불을 ${workDate}에 실제 지급했어. `
+    + '같은 날 고객이 교환 배송비 3천 원 입금했고 반송 택배비 2천 원은 회사가 지급했어. 각각 기록한 뒤 교환품 하나만 포장해서 출고 등록하고 오늘 로젠 파일과 이번 달 정산을 알려줘.', [
+    readExchange(exchange.id),
+    result => {
+      assert.deepEqual(result.exchange.movements.map(entry => [entry.id, entry.kind, entry.settledAmount]), [[refund.id, 'price_refunded', null]]);
+      return tool('update_exchange_recovery', { exchangeId: exchange.id, recovery: 'received' });
+    },
+    result => {
+      assert.equal(result.exchange.recovery, 'received');
+      return tool('settle_exchange_movement', { exchangeId: exchange.id, movementId: refund.id, settledAmount: 4000, settledDate: workDate });
+    },
+    result => {
+      assert.equal(result.exchange.movements.find(item => item.id === refund.id).settledDate, workDate);
+      return tool('record_exchange_movement', { exchangeId: exchange.id, kind: 'shipping_received', agreedAmount: 3000, settledAmount: 3000, settledDate: workDate });
+    },
+    () => tool('record_exchange_movement', { exchangeId: exchange.id, kind: 'return_shipping_cost', agreedAmount: 2000, settledAmount: 2000, settledDate: workDate }),
+    () => tool('read_order_packing', { query: exchange.orderId, offset: 0 }),
+    result => {
+      assert.deepEqual(result.orders.map(order => [order.id, order.availableQuantity]), [[exchange.orderItemId, 1]]);
+      return tool('save_order_packing', { removeBoxIds: [], boxes: [{ items: [{ orderItemId: exchange.orderItemId, quantity: 1 }] }] });
+    },
+    result => tool('register_order_dispatch', { boxIds: [result.boxes[0].id], orderItemIds: [] }),
+    result => {
+      assert.equal(result.registeredCount, 1);
+      dispatchDate = result.date;
+      return tool('read_exchange_settlement', { month });
+    },
+    async result => {
+      const totals = await (await session.web(`${route}/settlement?month=${month}`)).json();
+      assert.deepEqual([result.productSalesAdjustment, result.shippingIncome, result.shippingExpense, result.movementCount], [-4000, 3000, 2000, 3]);
+      for (const field of ['productSalesAdjustment', 'shippingIncome', 'shippingExpense', 'movementCount']) assert.equal(result[field], totals[field]);
+      return tool('get_logen_export', { date: dispatchDate, registeredAt: null });
+    },
+    () => '회수 확인과 실제 입출금을 저장했습니다. 교환품 1개를 출고 등록했습니다.',
+  ]);
+  assert.match(processed.content, /교환 회수 상태 저장/);
+  assert.match(processed.content, /회사 부담 회수 배송비 기록/);
+  assert.match(processed.content, /로젠 등록 파일 받기/);
+  const { exchange: latest } = await (await session.web(exchangeRoute)).json();
+  assert.equal(latest.registeredQuantity, 1);
+  assert.equal((await orderView(originalOrder.orderId)).financial.paymentAmount, sellPrice);
+  assert.ok(!(await orderView(exchange.orderId)).financial.paymentAmount, '교환 접수 자체의 새 매출은 없어야 합니다.');
+  const logen = await session.web(`/api/shipping/logen-export?date=${dispatchDate}`);
+  const columns = XLSX.read(Buffer.from(await logen.arrayBuffer()), { type: 'buffer' });
+  const [, ...labels] = XLSX.utils.sheet_to_json(columns.Sheets.rus00, { header: 1 });
+  const replacementLabel = labels.find(row => row[5].includes(replacement));
+  assert.deepEqual([replacementLabel[0], replacementLabel[2], replacementLabel[3]],
+    [shipping.recipient, shipping.phone, `${shipping.baseAddress} ${shipping.detailedAddress}`]);
+
+  const trackingNumber = '990000001273';
+  const attachment = session.addAttachment(courierFile([{ trackingNumber, internalId: replacementLabel[13], productName: replacement,
+    recipient: shipping.recipient, phone: shipping.phone, address: `${shipping.baseAddress} ${shipping.detailedAddress}` }]));
+  const linked = await session.run(`이 로젠 출력완료 파일로 ${exchange.orderId} 교환품에 송장을 연결해줘.`, [
+    readOrder(exchange.orderId),
+    result => readExchange(result.rows[0].exchangeId),
+    () => tool('attach_exchange_tracking', { exchangeId: exchange.id }),
+    result => {
+      assert.equal(result.exchange.dispatchBoxes[0].trackingNumber, trackingNumber);
+      return '교환 상자의 새 송장을 연결했습니다.';
+    },
+  ], [attachment]);
+  assert.match(linked.content, /교환 송장 연결/);
+  const { exchange: persisted } = await (await session.web(exchangeRoute)).json();
+  assert.equal(persisted.dispatchBoxes[0].trackingNumber, trackingNumber);
+  const exchangeTrace = JSON.stringify(trace.filter(record => record.route?.startsWith(route) || record.tool?.includes('exchange')));
+  for (const value of [...Object.values(shipping), reason]) assert.ok(!exchangeTrace.includes(value));
+  for (const value of Object.values(shipping)) assert.ok(!linked.content.includes(value) && !processed.content.includes(value));
+});
+
 test('수집 주문 합포장과 낱개 분리는 봇과 웹에서 같은 상자와 잔여 수량을 사용합니다', async t => {
   const first = '202611270200000001', second = '202611270200000002';
   const order = (productOrderId, quantity) => ({

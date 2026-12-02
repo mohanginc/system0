@@ -51,7 +51,10 @@
             <h2 id="intake-title">수집한 주문 <span id="row-count">—</span></h2>
             <p id="intake-summary"></p>
           </div>
+        <div class="intake-actions">
+          <button id="exchange-settlement-button" type="button">교환 정산</button>
           <button id="retry-button" type="button" hidden>상품명 정리 재시도</button>
+        </div>
         </div>
         <form id="intake-search" class="intake-search" role="search" aria-label="저장된 주문 검색">
           <label class="intake-range" for="search-date">수집 작업일 <input id="search-date" type="date"></label>
@@ -125,6 +128,10 @@
         <h2 id="manual-order-title">수동 주문 입력</h2>
         <p id="manual-order-date" class="review-original"></p>
         <fieldset id="manual-order-fields">
+          <div id="exchange-origin-fields" class="intake-delivery-fields" hidden>
+            <p id="exchange-origin" class="review-original intake-field-wide"></p>
+            <label id="exchange-origin-box-field" class="intake-field intake-field-wide">원출고 상자 <select id="exchange-origin-box"></select></label>
+          </div>
           <div class="intake-delivery-fields">
             <label class="intake-field">수취인 <input id="manual-recipient" maxlength="100" autocomplete="off" required autofocus></label>
             <label class="intake-field">전화번호 <input id="manual-phone" type="tel" maxlength="40" autocomplete="off" required></label>
@@ -144,15 +151,85 @@
             <label id="manual-product-choice" class="intake-field">등록 상품 <select id="manual-product-barcode" required></select></label>
             <label id="manual-product-custom" class="intake-field intake-field-wide" hidden>상품·세트명 <input id="manual-product-name" maxlength="500" autocomplete="off" disabled></label>
             <label class="intake-field">수량 <input id="manual-product-quantity" type="number" min="1" step="1" value="1" required></label>
-            <label class="intake-field">입금액 (원) <input id="manual-payment-amount" type="number" min="0" step="1" required></label>
+            <label id="manual-payment-field" class="intake-field">입금액 (원) <input id="manual-payment-amount" type="number" min="0" step="1" required></label>
+            <label id="exchange-release-field" class="intake-field" hidden>발송 시점 <select id="exchange-release-mode" disabled>
+              <option value="after_return">회수 확인 후 발송</option>
+              <option value="ship_first">먼저 발송</option>
+            </select></label>
+            <label id="exchange-reason-field" class="intake-field intake-field-wide" hidden>교환 사유 <input id="exchange-reason" maxlength="500" disabled></label>
           </div>
           <p id="manual-order-error" role="alert" hidden></p>
           <div class="intake-actions">
             <button id="close-manual-order" type="button">닫기</button>
-            <button type="submit" class="primary">주문 저장</button>
+            <button id="save-manual-order" type="submit" class="primary">주문 저장</button>
           </div>
         </fieldset>
       </form>
+    </dialog>
+    <dialog id="exchange-management" class="intake-review exchange-management" aria-labelledby="exchange-management-title">
+      <h2 id="exchange-management-title">교환 관리</h2>
+      <p id="exchange-management-error" role="alert" hidden></p>
+      <p id="exchange-management-status" role="status" hidden></p>
+      <fieldset id="exchange-management-fields">
+        <ul id="exchange-history" class="exchange-history" hidden></ul>
+        <div id="exchange-details" hidden>
+          <div id="exchange-details-summary" class="exchange-summary"></div>
+          <form id="exchange-recovery-form" class="exchange-section">
+            <label class="intake-field">회수 상태 <select id="exchange-recovery">
+              <option value="pending">회수 대기</option>
+              <option value="received">회수 완료</option>
+              <option value="not_required">회수 없음</option>
+            </select></label>
+            <button type="submit">회수 상태 저장</button>
+          </form>
+          <form id="exchange-tracking-form" class="exchange-section" hidden>
+            <h3>교환 송장</h3>
+            <ul id="exchange-tracking-list" class="exchange-history"></ul>
+            <label class="intake-field">로젠 출력완료 파일 <input id="exchange-tracking-file" type="file" accept=".xls,.xlsx" required></label>
+            <button type="submit">로젠 출력 파일 연결</button>
+          </form>
+          <section class="exchange-section" aria-labelledby="exchange-movements-heading">
+            <h3 id="exchange-movements-heading">교환 입출금</h3>
+            <ul id="exchange-movement-list" class="exchange-history"></ul>
+            <form id="exchange-movement-form" class="intake-delivery-fields exchange-movement-form">
+              <label id="exchange-movement-kind-field" class="intake-field">항목 <select id="exchange-movement-kind">
+                <option value="price_received">상품 차액 수취</option>
+                <option value="price_refunded">상품 차액 환불</option>
+                <option value="shipping_received">고객 배송비 수취</option>
+                <option value="shipping_refunded">고객 배송비 환불</option>
+                <option value="outbound_shipping_cost">재발송 택배비</option>
+                <option value="return_shipping_cost">회수 택배비</option>
+              </select></label>
+              <label id="exchange-agreed-field" class="intake-field">예정 금액 (원) <input id="exchange-agreed-amount" type="number" min="1" step="1" required></label>
+              <label class="intake-field">실제 금액 (원) <input id="exchange-settled-amount" type="number" min="0" step="1"></label>
+              <label class="intake-field">실제 처리일 <input id="exchange-settled-date" type="date"></label>
+              <div class="intake-actions intake-field-wide">
+                <button id="exchange-movement-cancel" type="button" hidden>수정 취소</button>
+                <button id="exchange-movement-save" type="submit" class="primary">입출금 추가</button>
+              </div>
+            </form>
+          </section>
+        </div>
+        <div class="intake-actions">
+          <button id="exchange-history-back" type="button" hidden>교환 내역으로</button>
+          <button id="exchange-management-reload" type="button" hidden>새로고침</button>
+          <button id="close-exchange-management" type="button">닫기</button>
+        </div>
+      </fieldset>
+    </dialog>
+    <dialog id="exchange-settlement" class="intake-review" aria-labelledby="exchange-settlement-title">
+      <h2 id="exchange-settlement-title">교환 월별 정산</h2>
+      <form id="exchange-settlement-form" class="intake-actions">
+        <label class="intake-range">처리월 <input id="exchange-settlement-month" type="month" required></label>
+        <button type="submit">조회</button>
+      </form>
+      <p id="exchange-settlement-status" role="status"></p>
+      <dl id="exchange-settlement-totals" class="exchange-settlement-totals" hidden>
+        <div><dt>상품 매출 조정</dt><dd id="exchange-settlement-sales"></dd></div>
+        <div><dt>고객 배송비 수입</dt><dd id="exchange-settlement-income"></dd></div>
+        <div><dt>부담한 택배비</dt><dd id="exchange-settlement-expense"></dd></div>
+      </dl>
+      <div class="intake-actions"><button id="close-exchange-settlement" type="button">닫기</button></div>
     </dialog>
     <dialog id="order-review" class="intake-review" aria-labelledby="review-title">
       <form id="review-form">

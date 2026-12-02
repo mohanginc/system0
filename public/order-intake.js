@@ -1,4 +1,5 @@
 import { createPackingEditor, orderNumber } from './order-packing.js';
+import { createExchangeManager } from './order-exchange.js';
 
 const $ = id => document.getElementById(id);
 const count = value => Number(value || 0).toLocaleString('ko-KR');
@@ -18,6 +19,8 @@ let busy = false, editedName = null, barcodeOrder = null, editedDelivery = null,
 let pendingNaverFile = null, manualOrder = null, manualSubmission = null;
 const editor = createPackingEditor({ api, isBusy: () => busy, setBusy, message, renderOrders, reloadOrders: () => loadOrders(),
   onDispatch: () => { dispatchNavigation = true; } });
+const exchangeManager = createExchangeManager({ $, element, api, canUpdateOrders, setBusy, refreshAfterWrite });
+const orderLookup = number => new URLSearchParams({ orderNumber: number }).toString();
 
 function element(tag, text, className) {
   const node = document.createElement(tag);
@@ -66,6 +69,7 @@ function canUpdateOrders() {
 function orderStatus(order) {
   if (order.canceled) return ['판매채널 취소', 'attention'];
   if (order.state === 'closed') return ['판매채널 처리 완료', 'closed'];
+  if (order.exchangeAwaitingReturn) return ['회수 확인 후 발송', 'attention'];
   if (order.dispatchHeld) return ['system0 출고 보류', 'attention'];
   if (order.state === 'hold') return ['판매채널 보류', 'attention'];
   if (order.state === 'unverified') return ['주문 상태 미확인', 'attention'];
@@ -157,8 +161,9 @@ function renderOrderName(cell, order, number, editable) {
 
 function renderOrderActions(status, order, number, actions) {
   const group = element('div', '', 'intake-order-actions');
-  for (const { label, run, danger } of actions) {
+  for (const { label, run, danger, wide } of actions) {
     const button = element('button', label, danger ? 'intake-action intake-action-danger' : 'intake-action');
+    if (wide) button.classList.add('intake-action-wide');
     button.type = 'button';
     button.disabled = busy;
     button.setAttribute('aria-label', `${number} ${label}`);
@@ -246,6 +251,8 @@ function renderOrders() {
   const { summary, orders, providers, updatedAt, from, to, dispatchBoxes = [] } = ordersData;
   $('row-count').textContent = `${count(orders.length)}건`;
   const details = activeSearch ? [] : ['오늘 작업 주문과 이전 미출고 주문'];
+  const requestedOrder = new URLSearchParams(activeSearch).get('orderNumber');
+  if (requestedOrder) details.push(`주문번호 ${requestedOrder}`);
   if (updatedAt) details.push(`최근 수집 ${collectedAt(updatedAt)}`);
   if (from && to) details.push(`네이버 결제 기간 ${paidDate(from)}~${paidDate(to)}`);
   if (providers?.coupang?.updatedAt) details.push(`쿠팡 업로드 ${collectedAt(providers.coupang.updatedAt)}`);
@@ -281,10 +288,21 @@ function renderOrders() {
     const meta = element('div', '', 'intake-order-meta');
     meta.append(element('strong', providerNames[provider] || provider || '—'), element('small', number, 'intake-order-number'));
     if (order.workDate) meta.append(element('small', `작업일 ${order.workDate}`));
-    if (provider === 'manual' && orderActionHere && Number.isSafeInteger(order.financial?.paymentAmount)) {
+    if (provider === 'manual' && !order.exchangeId && orderActionHere && Number.isSafeInteger(order.financial?.paymentAmount)) {
       meta.append(element('small', `입금 ${count(order.financial.paymentAmount)}원`));
     }
     source.append(meta);
+    if (order.exchangeId) {
+      const originalNumber = order.exchangeOriginalProductOrderId || order.exchangeOriginalOrderId;
+      const link = element('a', `원주문 ${order.exchangeOriginalOrderId}`, 'intake-exchange-link');
+      link.href = `/?${orderLookup(originalNumber)}`;
+      link.addEventListener('click', event => {
+        if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+        event.preventDefault();
+        loadOrders(orderLookup(originalNumber));
+      });
+      source.append(element('span', '직접 교환', 'pack-kind pack-kind-split'), link);
+    }
     const shipping = box?.dispatched ? box.shipping : box?.shipping || order.shipping;
     const recipient = shipping?.recipient || (!box?.dispatched && (order.recipient || packingOrder?.recipient));
     const phone = shipping?.phone;
@@ -327,13 +345,15 @@ function renderOrders() {
     if (canReview) actions.push({ label: '바코드 연결', run: openBarcode });
     if (orderActionHere && order.canManuallyCancel) actions.push({ label: order.manuallyCanceled ? '취소 되돌리기' : '수동 취소', run: saveCancellation });
     if (orderActionHere && order.reviewVersion != null) actions.push({ label: '삭제', run: deleteOrder, danger: true });
+    if (orderActionHere && order.exchangeEligible) actions.push({ label: '교환 출고 만들기', run: openManualOrder, wide: true });
+    if (orderActionHere && (order.exchangeId || order.exchangeCount > 0)) actions.push({ label: order.exchangeId ? '교환 관리' : '교환 내역', run: exchangeManager.open, wide: true });
     if (actions.length) renderOrderActions(status, order, number, actions);
     const packing = row.insertCell();
     if (kind !== 'combined' && assigned.some(({ box }) => box.items.length > 1)) {
       packing.append(element('span', '합배송', 'pack-kind'));
     }
     packing.append(editor.picker(order.id, assigned, { canPick: (!split || last) && !dispatched && packingCurrent
-      && order.state !== 'closed' && !order.dispatchHeld && !order.manuallyCanceled }));
+      && order.state !== 'closed' && !order.dispatchHeld && !order.exchangeAwaitingReturn && !order.manuallyCanceled }));
     if (box?.hasDeliveryOverride) packing.append(element('small', '상자 배송 정보 별도 지정'));
     if (!dispatched && packingCurrent && !order.manuallyCanceled && box?.canEditDelivery) {
       const delivery = element('button', '상자 배송 정보', 'intake-edit intake-box-edit');
@@ -477,12 +497,43 @@ function switchManualProductKind() {
   $('manual-order-error').hidden = true;
 }
 
-async function openManualOrder() {
+function fillExchangeDestination() {
+  const box = manualOrder?.originBoxes.find(entry => String(entry.id) === $('exchange-origin-box').value);
+  const shipping = box?.shipping || manualOrder?.original?.shipping || {};
+  for (const [key, id] of Object.entries(deliveryFields)) $('manual-' + id.slice('delivery-'.length)).value = key === 'memo' ? '' : shipping[key] || '';
+  const max = box?.items.find(entry => entry.orderItemId === manualOrder.original.id)?.quantity ?? manualOrder.original.registeredQuantity;
+  $('manual-product-quantity').max = max;
+}
+
+async function openManualOrder(original = null) {
   const workDate = $('collection-date');
   if (!canUpdateOrders() || !workDate.reportValidity()) return;
-  const draft = manualOrder = { workDate: workDate.value };
+  const draft = manualOrder = { workDate: workDate.value, original, originBoxes: original
+    ? (ordersData.dispatchBoxes || []).filter(box => box.items.some(item => item.orderItemId === original.id)) : [] };
   $('manual-order-form').reset();
   $('manual-order-date').textContent = `작업일 ${draft.workDate}`;
+  $('manual-order-title').textContent = original ? '교환 출고 만들기' : '수동 주문 입력';
+  $('save-manual-order').textContent = original ? '교환 접수' : '주문 저장';
+  $('manual-payment-field').hidden = $('manual-payment-amount').disabled = Boolean(original);
+  $('exchange-origin-fields').hidden = $('exchange-release-field').hidden = $('exchange-reason-field').hidden = !original;
+  $('exchange-release-mode').disabled = $('exchange-reason').disabled = !original;
+  $('exchange-reason').required = Boolean(original);
+  $('manual-product-quantity').max = '';
+  if (original) {
+    $('exchange-origin').textContent = ['원주문 ' + orderNumber(original), original.cleanedName || original.productName].filter(Boolean).join(' · ');
+    const boxSelect = $('exchange-origin-box');
+    const multiple = draft.originBoxes.length > 1;
+    $('exchange-origin-box-field').hidden = !multiple;
+    boxSelect.required = multiple;
+    boxSelect.replaceChildren(...(multiple ? [new Option('상자 선택', '')] : []), ...draft.originBoxes.map(box => {
+      const { quantity } = box.items.find(item => item.orderItemId === original.id);
+      return new Option(`상자 ${box.id} · ${quantity}개${box.shipping?.detailedAddress ? ' · ' + box.shipping.detailedAddress : ''}`, box.id);
+    }));
+    boxSelect.value = multiple ? '' : String(draft.originBoxes[0]?.id || '');
+    fillExchangeDestination();
+  } else {
+    $('exchange-origin-box').required = false;
+  }
   switchManualProductKind();
   showManualProducts();
   $('manual-order-dialog').showModal();
@@ -499,7 +550,11 @@ async function saveManualOrder(event) {
     detailedAddress: value('detailed-address'), postalCode: value('postal-code'), memo: value('memo') };
   const product = $('manual-product-kind').value === 'barcode' ? { barcode: value('product-barcode') } : { name: value('product-name') };
   product.quantity = $('manual-product-quantity').valueAsNumber;
-  const payload = { workDate: manualOrder.workDate, shipping, product, paymentAmount: $('manual-payment-amount').valueAsNumber };
+  const original = manualOrder.original, originalBoxId = Number($('exchange-origin-box').value);
+  const payload = { workDate: manualOrder.workDate, shipping, product, ...(original ? {
+    originalItemId: original.id, ...(originalBoxId ? { originalBoxId } : {}), reason: $('exchange-reason').value.trim(),
+    releaseMode: $('exchange-release-mode').value,
+  } : { paymentAmount: $('manual-payment-amount').valueAsNumber }) };
   const signature = JSON.stringify(payload), errorNode = $('manual-order-error'), fields = $('manual-order-fields');
   if (manualSubmission?.signature !== signature) manualSubmission = { signature, requestId: crypto.randomUUID() };
 
@@ -508,19 +563,20 @@ async function saveManualOrder(event) {
   errorNode.hidden = true;
   message('');
   try {
-    const { order } = await api('/api/order-intake/manual', {
+    const { order, exchange } = await api(original ? '/api/order-intake/exchanges' : '/api/order-intake/manual', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ...payload, requestId: manualSubmission.requestId }),
     });
     manualSubmission = null;
     $('manual-order-dialog').close();
-    const search = order.workDate === koreaToday() ? '' : new URLSearchParams({ workDate: order.workDate }).toString();
+    const workDate = (exchange || order).workDate;
+    const search = workDate === koreaToday() ? '' : new URLSearchParams({ workDate }).toString();
     const refreshError = await refreshAfterWrite(search);
     if (activeSearch === search) {
-      $('search-date').value = search ? order.workDate : '';
+      $('search-date').value = search ? workDate : '';
       $('search-recipient').value = '';
     }
-    message([`수동 주문 ${order.orderId}을 저장했습니다.`, refreshError].filter(Boolean).join(' '), Boolean(refreshError));
+    message([exchange ? `교환 ${exchange.orderId}을 접수했습니다.` : `수동 주문 ${order.orderId}을 저장했습니다.`, refreshError].filter(Boolean).join(' '), Boolean(refreshError));
   } catch (error) {
     errorNode.textContent = error.message;
     errorNode.hidden = false;
@@ -774,7 +830,9 @@ $('naver-password-dialog').addEventListener('close', () => {
   $('naver-file-password').value = '';
   $('naver-password-filename').textContent = '';
 });
-$('manual-order-button').addEventListener('click', openManualOrder);
+$('manual-order-button').addEventListener('click', () => openManualOrder());
+$('exchange-settlement-button').addEventListener('click', () => exchangeManager.openSettlement(koreaToday().slice(0, 7)));
+$('exchange-origin-box').addEventListener('change', fillExchangeDestination);
 $('manual-product-kind').addEventListener('change', switchManualProductKind);
 $('manual-product-query').addEventListener('input', showManualProducts);
 $('manual-order-form').addEventListener('submit', saveManualOrder);
@@ -799,4 +857,5 @@ window.addEventListener('pageshow', event => {
   }
   loadOrders();
 });
-loadOrders();
+const linkedOrder = new URLSearchParams(window.location.search).get('orderNumber');
+loadOrders(linkedOrder ? orderLookup(linkedOrder) : '');

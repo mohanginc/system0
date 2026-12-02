@@ -20,6 +20,9 @@ import { productCatalog, addProduct, linkProductName, productCostHistory, addPro
 import { getOrderIntake, getOrderManagement, collectOrderIntake, normalizeOrderIntake, reviseOrderIntake, reviseOrderDelivery,
   reviseManualCancellation, deleteIntakeOrder, importCoupangOrders, importNaverOrderFile, createManualOrder } from './lib/order-intake.mjs';
 import { getOrderPacking, reviseOrderPacking, reviseBoxDelivery, registerOrderDispatch } from './lib/order-packing.mjs';
+import { createOrderExchange, getOrderExchange, listOrderExchanges, reviseExchangeRecovery, recordExchangeMovement,
+  settleExchangeMovement, exchangeSettlement } from './lib/order-exchanges.mjs';
+import { attachExchangeTracking } from './lib/exchange-tracking.mjs';
 import { CARRIERS, unlockNaverFiles, classifyInvoiceFiles, prepareInvoiceFile, importInvoiceFiles, savedInvoiceInputs, listInvoiceRuns, listInvoiceDrafts, reviseInvoiceItems,
   exportInvoices, downloadInvoices, invoiceFileOrderIds, latestInvoice, refreshInvoiceStatus, refreshOutsideInvoiceStatus,
   invoiceView, invoiceSourceView, invoiceDateRunIds, checkInvoiceDate, applyInvoiceTrackingReview, confirmInvoiceTracking, lookupInvoiceOrder } from './lib/invoices.mjs';
@@ -133,6 +136,8 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
   const coupangUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024, files: 1, fields: 1, fieldSize: 40 },
     fileFilter: excelFileFilter }).single('file');
   const naverOrderUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024, files: 1, fields: 2, fieldSize: 1020 },
+    fileFilter: excelFileFilter }).single('file');
+  const exchangeTrackingUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024, files: 1, fields: 0 },
     fileFilter: excelFileFilter }).single('file');
   const invoiceUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024, files: 100, fields: 3 },
     fileFilter: excelFileFilter }).fields([{ name: 'naverFiles', maxCount: 50 }, { name: 'courierFiles', maxCount: 50 }, { name: 'files', maxCount: 50 }]);
@@ -480,6 +485,42 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
       response.status(409).json({ error: error.message });
     }
   });
+  const exchangePath = '/api/order-intake/exchanges';
+  const exchangeId = raw => typeof raw === 'string' && /^[1-9]\d*$/.test(raw) ? Number(raw) : NaN;
+  const handleExchange = operation => (request, response) => {
+    try { response.json(operation(request)); }
+    catch (error) {
+      if (![400, 404, 409].includes(error.status)) throw error;
+      response.status(error.status).json({ error: error.message, ...(error.code ? { code: error.code } : {}) });
+    }
+  };
+  const writeExchange = operation => handleExchange(request => audit.write(request, () => operation(request,
+    (orderItemIds, fields) => audit.scope(request, { orderItemIds, ...fields }))));
+  app.get(exchangePath + '/settlement', handleExchange(request => exchangeSettlement(db, request.query.month)));
+  app.get(exchangePath, handleExchange(request => {
+    const { originalItemId, orderItemId } = request.query;
+    return { exchanges: listOrderExchanges(db, { originalItemId: originalItemId === undefined ? undefined : exchangeId(originalItemId),
+      orderItemId: orderItemId === undefined ? undefined : exchangeId(orderItemId) }) };
+  }));
+  app.get(exchangePath + '/:id', handleExchange(request => ({ exchange: getOrderExchange(db, exchangeId(request.params.id)) })));
+  work('post', exchangePath, 'exchange.create', writeExchange((request, onTarget) => createOrderExchange(db, request.body || {}, onTarget)));
+  work('patch', exchangePath + '/:id/recovery', 'exchange.recovery', writeExchange((request, onTarget) => ({
+    exchange: reviseExchangeRecovery(db, exchangeId(request.params.id), request.body || {}, onTarget),
+  })));
+  work('post', exchangePath + '/:id/movements', 'exchange.movement.create', writeExchange((request, onTarget) =>
+    recordExchangeMovement(db, exchangeId(request.params.id), request.body || {}, onTarget)));
+  work('patch', exchangePath + '/:id/movements/:movementId', 'exchange.movement.settle', writeExchange((request, onTarget) => ({
+    exchange: settleExchangeMovement(db, exchangeId(request.params.id), exchangeId(request.params.movementId), request.body || {}, onTarget),
+  })));
+  work('post', exchangePath + '/:id/tracking', 'exchange.tracking', exchangeTrackingUpload, writeExchange((request, onTarget) => {
+    const id = exchangeId(request.params.id), before = getOrderExchange(db, id);
+    const targets = [before.originalItemId, before.orderItemId];
+    onTarget(targets, { details: { exchangeId: id } });
+    const result = attachExchangeTracking(db, id, request.file);
+    onTarget(targets, { dispatchBoxIds: result.boxIds, unchanged: !result.attached,
+      details: { exchangeId: id, attached: result.attached, unchanged: result.unchanged } });
+    return { exchange: getOrderExchange(db, id), ...result };
+  }));
   work('post', '/api/order-intake/normalize', 'order.name.normalize', runIntake(request => normalizeOrderIntake(db,
     { ...intakeOptions, onNaming: orderItemIds => audit.scope(request, { orderItemIds, unchanged: !orderItemIds.length }) })));
   work('post', '/api/order-intake/dispatch', 'dispatch.register', (request, response) => {

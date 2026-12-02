@@ -6,7 +6,8 @@ import vm from 'node:vm';
 
 const read = name => readFileSync(new URL('../public/' + name, import.meta.url), 'utf8');
 const packingSource = read('order-packing.js').replace(/^export /gm, '');
-const intakeSource = read('order-intake.js').replace(/^import .*\n/, '');
+const exchangeSource = read('order-exchange.js').replace(/^export /gm, '');
+const intakeSource = read('order-intake.js').replace(/^import .*\n/gm, '');
 const isChannelHeading = row => row.classList.contains('intake-channel-row');
 
 class Node {
@@ -62,6 +63,10 @@ function render(orders, boxes, { packingOrders = orders, scopeOrderIds, dispatch
   vm.runInContext(`const { createPackingEditor, orderNumber } = (() => {
       ${packingSource}
       return { createPackingEditor, orderNumber };
+    })();
+    const { createExchangeManager } = (() => {
+      ${exchangeSource}
+      return { createExchangeManager };
     })();
     ${intakeSource.slice(0, end)}
     ordersData = { orders, dispatchBoxes, summary: {} };
@@ -156,6 +161,96 @@ test('수동 주문 폼에서 등록 상품과 임의 세트를 선택하고 실
   assert.deepEqual(writes[2].product, { name: '쿠션 + 손수건 세트', quantity: 1 });
   assert.notEqual(writes[2].requestId, writes[1].requestId);
   assert.match(readOrders()[1].cells[4].textContent, /바코드 없음/);
+});
+
+test('직접 교환은 출고한 원주문에서 상자 배송지를 선택하고 회수와 입출금을 공용 API로 저장한다', async () => {
+  const source = { ...order(1, 0, 0), orderId: '원주문번호', registeredQuantity: 2, exchangeEligible: true };
+  const boxes = [17, 18].map(id => ({ ...box(id, [source.id, 1]), shipping: {
+    recipient: '가상 수취인', phone: '0500-0000-0001', baseAddress: '서울특별시 가상구', detailedAddress: `가상동 ${id}호`, memo: '이전 배송 메모',
+  } }));
+  const child = { ...order(10, 1, 0), orderId: '교환번호', provider: 'manual', exchangeId: 3,
+    exchangeOriginalOrderId: source.orderId, exchangeOriginalProductOrderId: source.productOrderId, exchangeAwaitingReturn: true };
+  const writes = [];
+  let exchange = { id: child.exchangeId, orderId: child.orderId, originalOrderId: source.orderId, productName: '가상 교환 세트',
+    workDate: '2025-12-01', quantity: 1, registeredQuantity: 0, releaseMode: 'after_return', reason: '옵션 변경',
+    recovery: 'pending', version: '1', movements: [], dispatchBoxes: [] };
+  const path = '/api/order-intake/exchanges';
+  const api = async (route, options) => {
+    const ok = value => ({ ok: true, json: async () => value });
+    if (route === '/api/products') return ok({ products: [] });
+    if (route === path + '/3' && !options.method) return ok({ exchange });
+    if (route === path + '/settlement?month=2025-12') return ok({ productSalesAdjustment: -1000, shippingIncome: 2500, shippingExpense: 3000, movementCount: 3 });
+    if (options.method) {
+      const body = JSON.parse(options.body);
+      writes.push({ route, body });
+      if (route.endsWith('/recovery')) exchange = { ...exchange, recovery: body.recovery, version: '2' };
+      if (route.endsWith('/movements')) exchange = { ...exchange, movements: [{ id: 1, version: '1', ...body }] };
+      if (route.endsWith('/movements/1')) exchange = { ...exchange, movements: exchange.movements.map(movement => ({ ...movement, ...body, version: '2' })) };
+      return ok({ exchange });
+    }
+    if (route === '/api/order-intake/packing') return ok({ orders: [child], boxes: [] });
+    return ok({ orders: [child], summary: {} });
+  };
+  const { get, rows, readOrders, run } = render([source], [], { dispatchBoxes: boxes, fetch: api });
+  const value = (id, text) => { get(id).value = text; };
+  for (const id of ['manual-order-form', 'exchange-movement-form', 'exchange-tracking-form']) get(id).reset = () => {};
+  for (const id of ['manual-order-dialog', 'exchange-management', 'exchange-settlement']) {
+    get(id).showModal = () => { get(id).open = true; };
+    get(id).close = () => { get(id).open = false; };
+  }
+  get('collection-date').reportValidity = () => true;
+  value('collection-date', exchange.workDate);
+  value('manual-product-query', '');
+  const create = rows.flatMap(row => descendants(row, node => node.tagName === 'button' && node.textContent === '교환 출고 만들기'));
+  assert.equal(create.length, 1);
+  await create[0].listeners.click();
+  assert.ok(get('exchange-origin-box').required);
+  value('exchange-origin-box', '18');
+  run('fillExchangeDestination()');
+  assert.equal(get('manual-detailed-address').value, '가상동 18호');
+  assert.equal(get('manual-memo').value, '');
+  assert.ok(get('manual-payment-amount').disabled);
+  value('manual-product-kind', 'name');
+  value('manual-product-name', '가상 교환 세트');
+  value('exchange-reason', exchange.reason);
+  value('exchange-release-mode', 'after_return');
+  get('manual-product-quantity').valueAsNumber = 1;
+  await run('saveManualOrder({ preventDefault() {} })');
+  assert.equal(writes[0].route, path);
+  assert.deepEqual(writes[0].body.product, { name: '가상 교환 세트', quantity: 1 });
+  assert.equal(writes[0].body.originalItemId, 1);
+  assert.equal(writes[0].body.originalBoxId, 18);
+  assert.equal(writes[0].body.shipping.detailedAddress, '가상동 18호');
+  assert.ok(!Object.hasOwn(writes[0].body, 'paymentAmount'));
+  const row = readOrders()[0];
+  assert.match(row.cells[0].textContent, /직접 교환.*원주문/);
+  assert.equal(descendants(row, node => node.tagName === 'a')[0].href, '/?orderNumber=test-order-1');
+  const button = descendants(row, node => node.tagName === 'button' && node.textContent === '교환 관리')[0];
+  await button.listeners.click();
+  value('exchange-recovery', 'received');
+  await get('exchange-recovery-form').listeners.submit({ preventDefault() {} });
+  assert.deepEqual(writes[1], { route: path + '/3/recovery', body: { expectedVersion: '1', recovery: 'received' } });
+  value('exchange-movement-kind', 'price_received');
+  get('exchange-agreed-amount').valueAsNumber = 5000;
+  value('exchange-settled-amount', '');
+  value('exchange-settled-date', '');
+  await get('exchange-movement-form').listeners.submit({ preventDefault() {} });
+  assert.equal(writes[2].route, path + '/3/movements');
+  assert.equal(writes[2].body.agreedAmount, 5000);
+  assert.equal(writes[2].body.settledAmount, null);
+  assert.match(get('exchange-movement-list').textContent, /상품 차액 수취.*5,000원.*처리 전/);
+  const settle = descendants(get('exchange-movement-list'), node => node.tagName === 'button' && node.textContent === '처리 확인')[0];
+  settle.listeners.click();
+  value('exchange-settled-amount', '4500');
+  get('exchange-settled-amount').valueAsNumber = 4500;
+  value('exchange-settled-date', '2025-12-02');
+  await get('exchange-movement-form').listeners.submit({ preventDefault() {} });
+  assert.deepEqual(writes[3], { route: path + '/3/movements/1', body: { expectedVersion: '1', settledAmount: 4500, settledDate: '2025-12-02' } });
+  assert.match(get('exchange-movement-list').textContent, /예정 5,000원.*실제 4,500원/);
+  await run("exchangeManager.openSettlement('2025-12')");
+  assert.equal(get('exchange-settlement-sales').textContent, '-1,000원');
+  assert.equal(get('exchange-settlement-income').textContent, '2,500원');
+  assert.equal(get('exchange-settlement-expense').textContent, '3,000원');
 });
 
 test('분리배송은 상자별 수량과 그룹을 표시하며 주문 건수나 편집 버튼을 중복시키지 않는다', () => {

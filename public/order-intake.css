@@ -77,6 +77,9 @@
   font-size: 11px; line-height: 18px; white-space: normal; word-break: keep-all;
 }
 .intake-action-danger { color: #8c293e; }
+.intake-action-wide { grid-column: 1 / -1; }
+.intake-exchange-link { display: block; width: fit-content; color: var(--navy); text-decoration: underline; overflow-wrap: anywhere; }
+.intake-table .intake-exchange-link { font-size: 11px; }
 .intake-table .intake-edit { min-height: 40px; padding-inline: 9px; }
 .intake-table .intake-box-edit { margin-top: 4px; }
 .intake-empty { padding: 22px 20px; margin: 0; border-top: 1px solid var(--border); color: #5f626b; font-size: 13px; }
@@ -87,7 +90,7 @@
 .intake-review .intake-actions { justify-content: flex-end; margin-top: 16px; }
 .intake-review p { font-size: 12px; line-height: 1.65; overflow-wrap: anywhere; }
 .review-original { color: #5f626b; }
-#review-error, #delivery-error, #naver-password-error, #manual-order-error { color: #8c293e; }
+#review-error, #delivery-error, #naver-password-error, #manual-order-error, #exchange-management-error { color: #8c293e; }
 .intake-delivery-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .intake-delivery-fields .intake-field { margin: 0; }
 .intake-field-wide { grid-column: 1 / -1; }
@@ -96,6 +99,23 @@
 .manual-order-dialog input, .manual-order-dialog select { min-width: 0; width: 100%; }
 .manual-order-product { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--border); }
 .manual-order-product option { font-weight: 400; }
+#exchange-origin-fields { margin-bottom: 12px; }
+.exchange-management { width: min(620px, calc(100% - 32px)); max-height: calc(100% - 32px); }
+.exchange-management h2, .exchange-management h3, .exchange-summary p { margin: 0 0 6px; }
+.exchange-management h3 { font-size: 14px; }
+.exchange-section { padding-top: 12px; margin-top: 12px; border-top: 1px solid var(--border); }
+#exchange-recovery-form { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; }
+#exchange-recovery-form .intake-field { margin: 0; }
+.exchange-history { list-style: none; margin: 0; padding: 0; }
+.exchange-history li { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; padding: 7px 0; font-size: 12px; }
+.exchange-history li + li { border-top: 1px solid var(--border); }
+.exchange-movement-form { margin-top: 8px; }
+.exchange-movement-form .intake-actions { margin-top: 2px; }
+.exchange-management input, .exchange-movement-form select { width: 100%; min-width: 0; }
+#exchange-settlement-form { justify-content: flex-start; }
+.exchange-settlement-totals { margin: 10px 0 0; display: grid; gap: 7px; font-size: 13px; }
+.exchange-settlement-totals > div { display: flex; justify-content: space-between; gap: 12px; }
+.exchange-settlement-totals dd { margin: 0; font-weight: 700; }
 .intake-hold { display: flex; align-items: center; gap: 6px; width: fit-content; margin-top: 14px; font-size: 12px; }
 .intake-table .pack-group { --pack-group-border: var(--navy); }
 .intake-table .pack-group-split { --pack-group-border: var(--pink); }
