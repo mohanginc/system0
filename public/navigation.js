@@ -1,9 +1,9 @@
 (() => {
   const pages = [
     ['/', '주문 수집 및 관리'],
-    ['/product-names', '상품명 정리'],
-    ['/invoices.html', '송장 처리'],
     ['/shipping-board.html', '출고 보드'],
+    ['/invoices.html', '송장 처리'],
+    ['/product-names', '상품명 정리'],
     ['/products.html', '상품·바코드'],
     ['/llm-usage.html', 'AI 호출 내역'],
   ];
