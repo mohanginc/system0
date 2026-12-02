@@ -38,6 +38,7 @@
           <input id="naver-file" type="file" accept=".xls,.xlsx" hidden>
           <input id="coupang-file" type="file" accept=".xlsx" hidden>
         </div>
+        <button id="manual-order-button" type="button">수동 주문 입력</button>
       </div>
     </div>
     <div id="intake-message" class="message" role="status" hidden></div>
@@ -112,6 +113,40 @@
           <button id="cancel-naver-password" type="button">닫기</button>
           <button type="submit" class="primary">파일 업로드</button>
         </div>
+      </form>
+    </dialog>
+    <dialog id="manual-order-dialog" class="intake-review manual-order-dialog" aria-labelledby="manual-order-title">
+      <form id="manual-order-form">
+        <h2 id="manual-order-title">수동 주문 입력</h2>
+        <p id="manual-order-date" class="review-original"></p>
+        <fieldset id="manual-order-fields">
+          <div class="intake-delivery-fields">
+            <label class="intake-field">수취인 <input id="manual-recipient" maxlength="100" autocomplete="off" required autofocus></label>
+            <label class="intake-field">전화번호 <input id="manual-phone" type="tel" maxlength="40" autocomplete="off" required></label>
+            <label class="intake-field intake-field-wide">기본 주소 <input id="manual-base-address" maxlength="300" autocomplete="off" required></label>
+            <label class="intake-field">상세 주소 <input id="manual-detailed-address" maxlength="300" autocomplete="off"></label>
+            <label class="intake-field">우편번호 <input id="manual-postal-code" inputmode="numeric" maxlength="12" autocomplete="off"></label>
+            <label class="intake-field intake-field-wide">배송메시지 <textarea id="manual-memo" maxlength="500" rows="2"></textarea></label>
+          </div>
+          <div class="intake-delivery-fields manual-order-product">
+            <label class="intake-field intake-field-wide">상품 유형
+              <select id="manual-product-kind">
+                <option value="barcode">등록 상품</option>
+                <option value="name">바코드 없는 상품·세트</option>
+              </select>
+            </label>
+            <label id="manual-product-search" class="intake-field">상품명·바코드 검색 <input id="manual-product-query" type="search" maxlength="500" autocomplete="off"></label>
+            <label id="manual-product-choice" class="intake-field">등록 상품 <select id="manual-product-barcode" required></select></label>
+            <label id="manual-product-custom" class="intake-field intake-field-wide" hidden>상품·세트명 <input id="manual-product-name" maxlength="500" autocomplete="off" disabled></label>
+            <label class="intake-field">수량 <input id="manual-product-quantity" type="number" min="1" step="1" value="1" required></label>
+            <label class="intake-field">입금액 (원) <input id="manual-payment-amount" type="number" min="0" step="1" required></label>
+          </div>
+          <p id="manual-order-error" role="alert" hidden></p>
+          <div class="intake-actions">
+            <button id="close-manual-order" type="button">닫기</button>
+            <button type="submit" class="primary">주문 저장</button>
+          </div>
+        </fieldset>
       </form>
     </dialog>
     <dialog id="order-review" class="intake-review" aria-labelledby="review-title">

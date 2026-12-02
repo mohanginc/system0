@@ -7,7 +7,7 @@ const collectedAt = value => new Intl.DateTimeFormat('ko-KR', {
 }).format(new Date(value));
 const paidDate = value => new Intl.DateTimeFormat('ko-KR', { timeZone: 'Asia/Seoul', dateStyle: 'medium' }).format(new Date(value));
 const koreaToday = () => new Date(Date.now() + 9 * 60 * 60 * 1000).toISOString().slice(0, 10);
-const providerNames = { naver: '네이버', coupang: '쿠팡' };
+const providerNames = { naver: '네이버', coupang: '쿠팡', manual: '수동 주문' };
 const providerIcons = { naver: 'N', coupang: 'C' };
 const mixedChannels = Symbol('mixed channels');
 const deliveryFields = {
@@ -15,7 +15,7 @@ const deliveryFields = {
   detailedAddress: 'delivery-detailed-address', postalCode: 'delivery-postal-code', memo: 'delivery-memo',
 };
 let busy = false, editedName = null, barcodeOrder = null, editedDelivery = null, ordersData = null, activeSearch = '', dispatchNavigation = false;
-let pendingNaverFile = null;
+let pendingNaverFile = null, manualOrder = null, manualSubmission = null;
 const editor = createPackingEditor({ api, isBusy: () => busy, setBusy, message, renderOrders, reloadOrders: () => loadOrders(),
   onDispatch: () => { dispatchNavigation = true; } });
 
@@ -281,6 +281,9 @@ function renderOrders() {
     const meta = element('div', '', 'intake-order-meta');
     meta.append(element('strong', providerNames[provider] || provider || '—'), element('small', number, 'intake-order-number'));
     if (order.workDate) meta.append(element('small', `작업일 ${order.workDate}`));
+    if (provider === 'manual' && orderActionHere && Number.isSafeInteger(order.financial?.paymentAmount)) {
+      meta.append(element('small', `입금 ${count(order.financial.paymentAmount)}원`));
+    }
     source.append(meta);
     const shipping = box?.dispatched ? box.shipping : box?.shipping || order.shipping;
     const recipient = shipping?.recipient || (!box?.dispatched && (order.recipient || packingOrder?.recipient));
@@ -452,6 +455,82 @@ async function runIntake(action, { file, selectedDate, naverPassword } = {}) {
   }
 }
 
+function showManualProducts() {
+  const select = $('manual-product-barcode'), selected = select.value;
+  const productKey = value => value.normalize('NFC').toLowerCase().replace(/\s+/gu, '');
+  const query = productKey($('manual-product-query').value);
+  const matches = (manualOrder.products || []).filter(({ name, barcode }) => productKey(name).includes(query) || barcode.includes(query));
+  const placeholder = manualOrder.catalogError ? '상품 목록을 불러오지 못했습니다.'
+    : !manualOrder.products ? '등록 상품을 불러오는 중…'
+      : matches.length ? '상품 선택' : '일치하는 등록 상품 없음';
+  select.replaceChildren(new Option(placeholder, ''),
+    ...matches.map(({ name, barcode }) => new Option(`${name} · ${barcode}`, barcode)));
+  select.value = matches.some(({ barcode }) => barcode === selected) ? selected : '';
+}
+
+function switchManualProductKind() {
+  const registered = $('manual-product-kind').value === 'barcode';
+  $('manual-product-search').hidden = $('manual-product-choice').hidden = !registered;
+  $('manual-product-query').disabled = $('manual-product-barcode').disabled = !registered;
+  $('manual-product-custom').hidden = $('manual-product-name').disabled = registered;
+  $('manual-product-name').required = !registered;
+  $('manual-order-error').hidden = true;
+}
+
+async function openManualOrder() {
+  const workDate = $('collection-date');
+  if (!canUpdateOrders() || !workDate.reportValidity()) return;
+  const draft = manualOrder = { workDate: workDate.value };
+  $('manual-order-form').reset();
+  $('manual-order-date').textContent = `작업일 ${draft.workDate}`;
+  switchManualProductKind();
+  showManualProducts();
+  $('manual-order-dialog').showModal();
+  try { ({ products: draft.products } = await api('/api/products')); }
+  catch { draft.catalogError = true; }
+  if (manualOrder === draft) showManualProducts();
+}
+
+async function saveManualOrder(event) {
+  event.preventDefault();
+  if (busy || !manualOrder) return;
+  const value = id => $(`manual-${id}`).value.trim();
+  const shipping = { recipient: value('recipient'), phone: value('phone'), baseAddress: value('base-address'),
+    detailedAddress: value('detailed-address'), postalCode: value('postal-code'), memo: value('memo') };
+  const product = $('manual-product-kind').value === 'barcode' ? { barcode: value('product-barcode') } : { name: value('product-name') };
+  product.quantity = $('manual-product-quantity').valueAsNumber;
+  const payload = { workDate: manualOrder.workDate, shipping, product, paymentAmount: $('manual-payment-amount').valueAsNumber };
+  const signature = JSON.stringify(payload), errorNode = $('manual-order-error'), fields = $('manual-order-fields');
+  if (manualSubmission?.signature !== signature) manualSubmission = { signature, requestId: crypto.randomUUID() };
+
+  setBusy(true);
+  fields.disabled = true;
+  errorNode.hidden = true;
+  message('');
+  try {
+    const { order } = await api('/api/order-intake/manual', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...payload, requestId: manualSubmission.requestId }),
+    });
+    manualSubmission = null;
+    $('manual-order-dialog').close();
+    const search = order.workDate === koreaToday() ? '' : new URLSearchParams({ workDate: order.workDate }).toString();
+    const refreshError = await refreshAfterWrite(search);
+    if (activeSearch === search) {
+      $('search-date').value = search ? order.workDate : '';
+      $('search-recipient').value = '';
+    }
+    message([`수동 주문 ${order.orderId}을 저장했습니다.`, refreshError].filter(Boolean).join(' '), Boolean(refreshError));
+  } catch (error) {
+    errorNode.textContent = error.message;
+    errorNode.hidden = false;
+  } finally {
+    fields.disabled = false;
+    setBusy(false);
+    if (!$('manual-order-dialog').open) $('manual-order-button').focus();
+  }
+}
+
 async function saveOrderName(draft) {
   if (editedName !== draft || !canUpdateOrders()) return;
   const cleanedName = draft.value.trim();
@@ -492,7 +571,8 @@ async function openBarcode(order) {
     barcodeOrder = order;
     $('review-original').textContent = [order.productName || order.originalName, order.optionName, orderNumber(order)].filter(Boolean).join(' · ');
     const automatic = order.skuBarcode && !order.manualSkuBarcode ? ` · ${order.skuBarcode}` : '';
-    $('review-barcode').replaceChildren(new Option(`상품명으로 자동 연결${automatic}`, ''),
+    const unselected = order.provider === 'manual' ? '바코드 없음' : `상품명으로 자동 연결${automatic}`;
+    $('review-barcode').replaceChildren(new Option(unselected, ''),
       ...products.map(product => new Option(`${product.barcode} · ${product.name}`, product.barcode)));
     $('review-barcode').value = order.manualSkuBarcode || '';
     $('review-error').hidden = true;
@@ -657,6 +737,16 @@ $('naver-password-dialog').addEventListener('close', () => {
   pendingNaverFile = null;
   $('naver-file-password').value = '';
   $('naver-password-filename').textContent = '';
+});
+$('manual-order-button').addEventListener('click', openManualOrder);
+$('manual-product-kind').addEventListener('change', switchManualProductKind);
+$('manual-product-query').addEventListener('input', showManualProducts);
+$('manual-order-form').addEventListener('submit', saveManualOrder);
+$('close-manual-order').addEventListener('click', () => $('manual-order-dialog').close());
+$('manual-order-dialog').addEventListener('cancel', event => { if (busy) event.preventDefault(); });
+$('manual-order-dialog').addEventListener('close', () => {
+  manualOrder = null;
+  $('manual-order-form').reset();
 });
 $('retry-button').addEventListener('click', () => runIntake('normalize'));
 $('review-form').addEventListener('submit', saveBarcode);

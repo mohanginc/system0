@@ -18,7 +18,7 @@ import { createNaverClient } from './lib/naver.mjs';
 import { previewShippingBoard } from './lib/shipping-preview.mjs';
 import { productCatalog, addProduct, linkProductName, productCostHistory, addProductCost } from './lib/products.mjs';
 import { getOrderIntake, getOrderManagement, collectOrderIntake, normalizeOrderIntake, reviseOrderIntake, reviseOrderDelivery,
-  reviseManualCancellation, deleteIntakeOrder, importCoupangOrders, importNaverOrderFile } from './lib/order-intake.mjs';
+  reviseManualCancellation, deleteIntakeOrder, importCoupangOrders, importNaverOrderFile, createManualOrder } from './lib/order-intake.mjs';
 import { getOrderPacking, reviseOrderPacking, reviseBoxDelivery, registerOrderDispatch } from './lib/order-packing.mjs';
 import { CARRIERS, unlockNaverFiles, classifyInvoiceFiles, prepareInvoiceFile, importInvoiceFiles, savedInvoiceInputs, listInvoiceRuns, listInvoiceDrafts, reviseInvoiceItems,
   exportInvoices, downloadInvoices, invoiceFileOrderIds, latestInvoice, refreshInvoiceStatus, refreshOutsideInvoiceStatus,
@@ -470,6 +470,16 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
     if (Object.keys(request.body || {}).some(key => key !== 'workDate')) throw new Error('수집 작업일을 확인해 주세요.');
     return importCoupangOrders(db, { client: ai, model, file: request.file, workDate: request.body?.workDate, onCollected: onCollected(request) });
   }));
+  work('post', '/api/order-intake/manual', 'order.create.manual', (request, response) => {
+    if (intakeRunning) return response.status(409).json({ error: '주문 수집·상품명 정리가 진행 중입니다.' });
+    try {
+      response.json(audit.write(request, () => createManualOrder(db, request.body || {},
+        (id, created) => audit.scope(request, { orderItemIds: [id], unchanged: !created }))));
+    } catch (error) {
+      if (error.status !== 409) throw error;
+      response.status(409).json({ error: error.message });
+    }
+  });
   work('post', '/api/order-intake/normalize', 'order.name.normalize', runIntake(request => normalizeOrderIntake(db,
     { ...intakeOptions, onNaming: orderItemIds => audit.scope(request, { orderItemIds, unchanged: !orderItemIds.length }) })));
   work('post', '/api/order-intake/dispatch', 'dispatch.register', (request, response) => {

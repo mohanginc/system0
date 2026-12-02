@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
@@ -52,7 +53,10 @@ function render(orders, boxes, { packingOrders = orders, scopeOrderIds, dispatch
   get('intake-table').tHead = { rows: [{ cells: ['채널', '원본', '정리', '수량', '상태', '상자에 담기'].map(textContent => ({ textContent })) }] };
   const context = vm.createContext({ document: { getElementById: get, createElement: tag => new Node(tag),
     createDocumentFragment: () => new Node('fragment'), querySelectorAll: () => [] },
-    window: { confirm: () => true }, AbortSignal, URLSearchParams, fetch, orders, boxes, packingOrders, scopeOrderIds, dispatchBoxes });
+    window: { confirm: () => true }, AbortSignal, URLSearchParams, crypto: { randomUUID },
+    Option: class extends Node {
+      constructor(text, value) { super('option'); this.textContent = text; this.value = value; }
+    }, fetch, orders, boxes, packingOrders, scopeOrderIds, dispatchBoxes });
   const end = intakeSource.indexOf("$('collection-date').value = koreaToday();");
   assert.ok(end > 0);
   vm.runInContext(`const { createPackingEditor, orderNumber } = (() => {
@@ -63,7 +67,7 @@ function render(orders, boxes, { packingOrders = orders, scopeOrderIds, dispatch
     ordersData = { orders, dispatchBoxes, summary: {} };
     editor.setState({ orders: packingOrders, boxes }, scopeOrderIds);`, context);
   const readOrders = () => get('intake-rows').children.filter(row => !isChannelHeading(row));
-  return { rows: readOrders(), count: get('row-count').textContent, get, readOrders,
+  return { rows: readOrders(), count: get('row-count').textContent, get, readOrders, run: code => vm.runInContext(code, context),
     rerender(nextOrders) {
       context.nextOrders = nextOrders;
       vm.runInContext('ordersData = { ...ordersData, orders: nextOrders }; renderOrders();', context);
@@ -77,6 +81,82 @@ const box = (id, ...items) => ({ id, items: items.map(([orderItemId, quantity]) 
 const descendants = (node, predicate) => [node, ...node.children.flatMap(child => descendants(child, predicate))].filter(predicate);
 const orderRows = (rows, id) => rows.filter(row => row.cells[0].textContent.includes(`test-order-${id}`));
 const badges = rows => rows.flatMap(row => descendants(row, el => el.classList.contains('pack-kind')).map(el => el.textContent));
+
+test('수동 주문 폼에서 등록 상품과 임의 세트를 선택하고 실패 후 같은 요청으로 다시 저장한다', async () => {
+  const barcode = '8800000000003', workDate = '2025-12-01', writes = [], saved = [], gets = [];
+  const ok = value => ({ ok: true, json: async () => value });
+  const api = async (route, options) => {
+    if (route === '/api/products') return ok({ products: [{ barcode, name: '등록 바코드 상품' }, { barcode: '8800000000010', name: '다른 상품' }] });
+    if (route === '/api/order-intake/manual') {
+      const body = JSON.parse(options.body);
+      writes.push(body);
+      if (writes.length === 1) throw new Error('연결이 끊겼습니다.');
+      const item = { ...order(saved.length + 1, body.product.quantity, 0), provider: 'manual', orderId: `M-${saved.length + 1}`,
+        workDate: body.workDate, shipping: body.shipping, cleanedName: body.product.name || '등록 바코드 상품',
+        skuBarcode: body.product.barcode ?? null, financial: { paymentAmount: body.paymentAmount } };
+      saved.push(item);
+      return ok({ order: item });
+    }
+    gets.push(route);
+    if (route === '/api/order-intake/packing') return ok({ orders: saved, boxes: [] });
+    return ok({ orders: saved, summary: {} });
+  };
+  const { get, readOrders, run } = render([], [], { fetch: api });
+  const value = (id, text) => { get(id).value = text; };
+  get('collection-date').reportValidity = () => true;
+  value('collection-date', workDate);
+  get('manual-order-form').reset = () => {
+    for (const name of ['product-query', 'product-barcode', 'detailed-address', 'postal-code']) value(`manual-${name}`, '');
+    value('manual-product-kind', 'barcode');
+  };
+  const dialog = get('manual-order-dialog');
+  dialog.showModal = () => { dialog.open = true; };
+  dialog.close = () => { dialog.open = false; };
+  const submit = () => run('saveManualOrder({ preventDefault() {} })');
+  const fill = () => {
+    value('manual-recipient', '  가상 수취인  ');
+    value('manual-phone', '0500-0000-0001');
+    value('manual-base-address', '서울특별시 가상구');
+    value('manual-memo', '문 앞');
+    get('manual-product-quantity').valueAsNumber = 1;
+    get('manual-payment-amount').valueAsNumber = 20000;
+  };
+
+  await run('openManualOrder()');
+  assert.ok(dialog.open);
+  assert.ok(get('manual-order-date').textContent.includes(workDate));
+  value('manual-product-query', '등록바코드');
+  run('showManualProducts()');
+  assert.deepEqual(get('manual-product-barcode').children.map(option => option.value), ['', barcode]);
+  value('manual-product-query', barcode);
+  run('showManualProducts()');
+  assert.deepEqual(get('manual-product-barcode').children.map(option => option.value), ['', barcode]);
+  value('manual-product-barcode', barcode);
+  fill();
+  await submit();
+  assert.ok(dialog.open);
+  assert.equal(get('manual-recipient').value, '  가상 수취인  ');
+  assert.equal(get('manual-order-error').hidden, false);
+  await submit();
+  assert.equal(dialog.open, false);
+  assert.deepEqual(writes[0], writes[1]);
+  assert.deepEqual(writes[1].product, { barcode, quantity: 1 });
+  assert.equal(writes[1].shipping.recipient, '가상 수취인');
+  assert.deepEqual(gets, [`/api/order-intake?workDate=${workDate}&view=management`, '/api/order-intake/packing']);
+  assert.match(readOrders()[0].cells[0].textContent, /수동 주문.*입금 20,000원/);
+
+  await run('openManualOrder()');
+  value('manual-product-kind', 'name');
+  run('switchManualProductKind()');
+  assert.ok(get('manual-product-barcode').disabled);
+  assert.ok(!get('manual-product-name').disabled);
+  value('manual-product-name', '쿠션 + 손수건 세트');
+  fill();
+  await submit();
+  assert.deepEqual(writes[2].product, { name: '쿠션 + 손수건 세트', quantity: 1 });
+  assert.notEqual(writes[2].requestId, writes[1].requestId);
+  assert.match(readOrders()[1].cells[4].textContent, /바코드 없음/);
+});
 
 test('분리배송은 상자별 수량과 그룹을 표시하며 주문 건수나 편집 버튼을 중복시키지 않는다', () => {
   const { rows, count } = render([{ ...order(1, 3, 2), reviewVersion: '1' }, order(2, 1, 0), order(3, 1, 1), order(4, 2, 2)],

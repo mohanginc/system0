@@ -382,6 +382,81 @@ test('봇은 네이버 취소를 확인한 뒤 출고 가능 상자와 웹의 �
   assert.doesNotMatch(JSON.stringify(session.modelRequests), new RegExp(ids.join('|')));
 });
 
+test('봇이 등록 상품을 수동 주문으로 저장한 뒤 웹의 임의 세트와 함께 포장·출고하고 로젠 파일을 확인합니다', async t => {
+  const trace = [], barcode = '1234567890128', name = '수동 주문 가상 쿠션', setName = '가상 선물 세트 · 컵 1개와 수건 2장';
+  const shipping = { recipient: '임의 주문 가상 수령인', phone: '010-9001-0001', baseAddress: '서울 가상구 테스트로 25',
+    detailedAddress: '302호', postalCode: '12345', memo: '가상 주문은 문 앞에 놓아 주세요' };
+  const workDate = '2026-11-30';
+  const session = await boot(t, { botTrace: record => trace.push(record) });
+  await session.web('/api/products', json('POST', { barcode, name }), 201);
+  const route = '/api/order-intake/manual';
+  const { order: webOrder } = await (await session.web(route, json('POST', {
+    requestId: randomUUID(), workDate, shipping, product: { name: setName, quantity: 1 }, paymentAmount: 18000,
+  }))).json();
+  let botOrder, dispatchDate;
+  const input = { workDate, shipping, product: { barcode, quantity: 2 }, paymentAmount: 56000 };
+  const reply = await session.run(`${workDate} 작업에 ${name} 2개, 입금 56000원 수동 주문을 올려줘. 수취인 ${shipping.recipient}, `
+    + `전화 ${shipping.phone}, 주소 ${shipping.baseAddress} ${shipping.detailedAddress}, 우편번호 ${shipping.postalCode}, 메모 ${shipping.memo}. `
+    + `${webOrder.orderId}의 선물 세트와 한 상자에 넣어 출고 등록하고 로젠 파일도 링크해줘.`, [
+    tool('search_product_catalog', { search: name }),
+    result => {
+      assert.deepEqual(result.products.map(product => product.barcode), [barcode]);
+      return tool('create_manual_order', input);
+    },
+    async result => {
+      botOrder = result;
+      assert.match(result.orderId, /^M-/);
+      assert.deepEqual([result.productName, result.skuBarcode, result.quantity, result.paymentAmount], [name, barcode, 2, 56000]);
+      assert.ok(!Object.hasOwn(result, 'shipping'));
+      const orders = (await (await session.web(`/api/order-intake?view=management&workDate=${workDate}`)).json()).orders;
+      const stored = orders.find(order => order.id === botOrder.id);
+      assert.deepEqual(stored.shipping, shipping);
+      assert.equal(stored.financial.paymentAmount, 56000);
+      assert.equal(orders.find(order => order.id === webOrder.id).skuBarcode, null);
+      return tool('create_manual_order', { ...input, shipping: { ...shipping, memo: ' ' + shipping.memo + ' ' } });
+    },
+    result => {
+      assert.equal(result.alreadyCompleted, true);
+      assert.equal(result.id, botOrder.id);
+      return tool('read_order_packing', { query: null, offset: 0 });
+    },
+    result => {
+      assert.deepEqual(result.orders.map(order => order.id), [webOrder.id, botOrder.id]);
+      assert.equal(new Set(result.orders.map(order => order.destinationGroup)).size, 1);
+      return tool('save_order_packing', { removeBoxIds: [], boxes: [{ items: [
+        { orderItemId: botOrder.id, quantity: 2 }, { orderItemId: webOrder.id, quantity: 1 },
+      ] }] });
+    },
+    result => tool('register_order_dispatch', { boxIds: [result.boxes[0].id], orderItemIds: [] }),
+    result => {
+      assert.equal(result.registeredCount, 1);
+      assert.equal(result.registeredQuantity, 3);
+      dispatchDate = result.date;
+      return tool('get_logen_export', { date: dispatchDate, registeredAt: null });
+    },
+    result => {
+      assert.equal(result.boxCount, 1);
+      return '수동 주문을 저장하고 합포장 상자 1개를 출고 등록했습니다.';
+    },
+  ]);
+  assert.match(reply.content, /수동 주문 등록 · M-/);
+  const link = reply.content.match(/\[로젠 등록 파일 받기\]\((https:\/\/system0\.example\/api\/shipping\/logen-export\?[^)]+)\)/);
+  assert.ok(link, reply.content);
+  assert.ok(!reply.content.includes(shipping.phone) && !reply.content.includes(shipping.baseAddress));
+  const download = new URL(link[1]);
+  assert.equal(download.searchParams.get('date'), dispatchDate);
+  const bytes = Buffer.from(await (await session.web(download.pathname + download.search)).arrayBuffer());
+  const book = XLSX.read(bytes, { type: 'buffer' });
+  const [, row, extra] = XLSX.utils.sheet_to_json(book.Sheets.rus00, { header: 1 });
+  assert.equal(extra, undefined);
+  assert.deepEqual([row[0], row[2], row[3], row[6]], [shipping.recipient, shipping.phone,
+    `${shipping.baseAddress} ${shipping.detailedAddress}`, shipping.memo]);
+  assert.ok(row[5].includes(name) && row[5].includes(setName));
+  assert.deepEqual(session.calls.filter(call => call.route === route).map(call => [call.method, call.status]), [['POST', 200], ['POST', 200]]);
+  const apiTrace = JSON.stringify(trace.filter(record => record.route === route || record.tool === 'create_manual_order'));
+  for (const value of Object.values(shipping)) assert.ok(!apiTrace.includes(value), '도구와 API 기록에 배송 정보를 쓰지 않습니다.');
+});
+
 test('수집 주문 합포장과 낱개 분리는 봇과 웹에서 같은 상자와 잔여 수량을 사용합니다', async t => {
   const first = '202611270200000001', second = '202611270200000002';
   const order = (productOrderId, quantity) => ({
