@@ -6,6 +6,18 @@
 .intake-range input[type=date] { width: 143px; }
 .intake-search { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 0 20px 14px; }
 .intake-search input[type=search] { width: 152px; }
+.intake-freeze-option { display: inline-flex; align-items: center; gap: 6px; margin-inline-start: auto; font-size: 12px; white-space: nowrap; cursor: pointer; }
+.intake-freeze-option input { margin: 0; }
+.intake-sticky-toolbar { display: flow-root; }
+:root:has(.intake-frozen) { scroll-padding-top: var(--intake-frozen-height); }
+.intake-frozen:not(.intake-frozen-compact) > .header { position: sticky; top: 0; z-index: 4; }
+.intake-frozen:not(.intake-frozen-compact) .intake-sticky-toolbar {
+  position: sticky; top: var(--intake-header-height); z-index: 3; background: var(--canvas);
+}
+.intake-frozen #intake-results { overflow: clip; }
+.intake-frozen .intake-sticky-results {
+  position: sticky; top: var(--intake-results-top); z-index: 2; background: var(--canvas);
+}
 .order-intake button.primary { background: var(--navy); border-color: var(--navy); }
 .order-intake button.primary:hover:not(:disabled) { background: #243155; }
 .intake-results-heading { flex-direction: row; align-items: center; flex-wrap: wrap; padding: 16px 20px; }
@@ -14,7 +26,10 @@
 #intake-summary { margin: 5px 0 0; font-size: 12px; color: #5f626b; line-height: 1.6; }
 #intake-summary:empty { display: none; }
 .intake-table { min-width: 0; }
-.intake-table thead th { padding: 10px 12px; }
+.intake-table thead th { position: static; padding: 10px 12px; }
+@media (min-width: 721px) {
+  .intake-frozen .intake-table thead th { position: sticky; top: var(--intake-columns-top); }
+}
 .intake-table thead th:first-child { width: 24%; }
 .intake-table thead th:nth-child(2) { width: 18%; }
 .intake-table thead th:nth-child(3) { width: 24%; }

@@ -12,50 +12,55 @@
   <script src="/order-intake.js" type="module"></script>
 </head>
 <body class="order-intake">
-  <header class="header">
+  <header class="header" id="intake-header">
     <a class="brand" href="/" aria-label="system0 홈"><img class="brand-mark" src="/assets/brand-star.svg" alt="" width="34" height="56"> system0</a>
     <nav class="app-nav" aria-label="업무 메뉴"></nav>
   </header>
   <main>
-    <div class="intake-heading">
-      <h1>주문 수집 및 관리</h1>
-      <div class="intake-collection-controls">
-        <label class="intake-range" for="collection-date">수집 작업일 <input id="collection-date" type="date" required></label>
-        <div class="intake-actions" role="group" aria-label="네이버 주문 조회">
-          <div class="intake-range"><label for="collection-range">결제 기간</label>
-            <select id="collection-range">
-              <option value="7">최근 7일</option>
-              <option value="30">최근 30일</option>
-              <option value="90">최근 90일</option>
-              <option value="180">최근 180일</option>
-            </select>
+    <div class="intake-sticky-toolbar" id="intake-sticky-toolbar">
+      <div class="intake-heading">
+        <h1>주문 수집 및 관리</h1>
+        <div class="intake-collection-controls">
+          <label class="intake-range" for="collection-date">수집 작업일 <input id="collection-date" type="date" required></label>
+          <div class="intake-actions" role="group" aria-label="네이버 주문 조회">
+            <div class="intake-range"><label for="collection-range">결제 기간</label>
+              <select id="collection-range">
+                <option value="7">최근 7일</option>
+                <option value="30">최근 30일</option>
+                <option value="90">최근 90일</option>
+                <option value="180">최근 180일</option>
+              </select>
+            </div>
+            <button id="collect-button" class="primary" type="button">네이버 주문 가져오기</button>
           </div>
-          <button id="collect-button" class="primary" type="button">네이버 주문 가져오기</button>
+          <div class="intake-actions" role="group" aria-label="주문 파일 업로드">
+            <button id="naver-button" type="button">네이버 파일 업로드</button>
+            <button id="coupang-button" type="button">쿠팡 파일 업로드</button>
+            <input id="naver-file" type="file" accept=".xls,.xlsx" hidden>
+            <input id="coupang-file" type="file" accept=".xlsx" hidden>
+          </div>
+          <button id="manual-order-button" type="button">수동 주문 입력</button>
         </div>
-        <div class="intake-actions" role="group" aria-label="주문 파일 업로드">
-          <button id="naver-button" type="button">네이버 파일 업로드</button>
-          <button id="coupang-button" type="button">쿠팡 파일 업로드</button>
-          <input id="naver-file" type="file" accept=".xls,.xlsx" hidden>
-          <input id="coupang-file" type="file" accept=".xlsx" hidden>
-        </div>
-        <button id="manual-order-button" type="button">수동 주문 입력</button>
       </div>
+      <div id="intake-message" class="message" role="status" hidden></div>
     </div>
-    <div id="intake-message" class="message" role="status" hidden></div>
     <section class="review-card" aria-labelledby="intake-title" aria-busy="true" id="intake-results">
-      <div class="review-heading intake-results-heading">
-        <div>
-          <h2 id="intake-title">수집한 주문 <span id="row-count">—</span></h2>
-          <p id="intake-summary"></p>
+      <div class="intake-sticky-results" id="intake-sticky-results">
+        <div class="review-heading intake-results-heading">
+          <div>
+            <h2 id="intake-title">수집한 주문 <span id="row-count">—</span></h2>
+            <p id="intake-summary"></p>
+          </div>
+          <button id="retry-button" type="button" hidden>상품명 정리 재시도</button>
         </div>
-        <button id="retry-button" type="button" hidden>상품명 정리 재시도</button>
+        <form id="intake-search" class="intake-search" role="search" aria-label="저장된 주문 검색">
+          <label class="intake-range" for="search-date">수집 작업일 <input id="search-date" type="date"></label>
+          <label class="intake-range" for="search-recipient">수취인 <input id="search-recipient" type="search" maxlength="100" autocomplete="off"></label>
+          <button type="submit">검색</button>
+          <button id="reset-search" type="button" hidden>기본 목록으로</button>
+          <label class="intake-freeze-option"><input id="intake-freeze" type="checkbox"> 상단 틀 고정</label>
+        </form>
       </div>
-      <form id="intake-search" class="intake-search" role="search" aria-label="저장된 주문 검색">
-        <label class="intake-range" for="search-date">수집 작업일 <input id="search-date" type="date"></label>
-        <label class="intake-range" for="search-recipient">수취인 <input id="search-recipient" type="search" maxlength="100" autocomplete="off"></label>
-        <button type="submit">검색</button>
-        <button id="reset-search" type="button" hidden>기본 목록으로</button>
-      </form>
       <form id="pack-form">
         <fieldset id="pick-controls" disabled>
           <table id="intake-table" class="intake-table" hidden>

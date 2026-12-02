@@ -700,7 +700,43 @@ async function deleteOrder(order) {
   } finally { setBusy(false); }
 }
 
+function initIntakeFreeze() {
+  const toggle = $('intake-freeze'), storageKey = 'system0:intake-freeze';
+  const page = document.body, layout = document.documentElement;
+  const header = $('intake-header'), toolbar = $('intake-sticky-toolbar'), results = $('intake-sticky-results');
+  const columns = $('intake-table').tHead;
+  const height = element => element.getBoundingClientRect().height;
+  const desktopColumns = window.matchMedia('(min-width: 721px)');
+  const updateOffsets = () => {
+    if (!toggle.checked) return;
+    const headerHeight = height(header), toolbarHeight = height(toolbar), resultsHeight = height(results);
+    const columnsHeight = desktopColumns.matches ? height(columns) : 0;
+    const compact = headerHeight + toolbarHeight + resultsHeight + columnsHeight > window.innerHeight - 144;
+    const resultsTop = compact ? 0 : headerHeight + toolbarHeight;
+    const columnsTop = resultsTop + resultsHeight;
+    page.classList.toggle('intake-frozen-compact', compact);
+    layout.style.setProperty('--intake-header-height', `${headerHeight}px`);
+    layout.style.setProperty('--intake-results-top', `${resultsTop}px`);
+    layout.style.setProperty('--intake-columns-top', `${columnsTop}px`);
+    layout.style.setProperty('--intake-frozen-height', `${columnsTop + columnsHeight}px`);
+  };
+  try { toggle.checked = localStorage.getItem(storageKey) === '1'; } catch { /* 설정을 저장할 수 없는 브라우저에서도 전환을 지원합니다. */ }
+  const apply = () => {
+    updateOffsets();
+    page.classList.toggle('intake-frozen', toggle.checked);
+  };
+  toggle.addEventListener('change', () => {
+    apply();
+    try { localStorage.setItem(storageKey, toggle.checked ? '1' : '0'); } catch { /* 이 탭에서는 계속 사용할 수 있습니다. */ }
+  });
+  const observer = new ResizeObserver(updateOffsets);
+  for (const element of [header, toolbar, results, columns]) observer.observe(element);
+  window.addEventListener('resize', updateOffsets);
+  apply();
+}
+
 $('collection-date').value = koreaToday();
+initIntakeFreeze();
 $('intake-search').addEventListener('submit', event => {
   event.preventDefault();
   const search = new URLSearchParams();
