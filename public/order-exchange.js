@@ -69,8 +69,10 @@ export function createExchangeManager({ $, element, api, canUpdateOrders, setBus
     }));
     const boxes = exchange.dispatchBoxes || [];
     $('exchange-tracking-form').hidden = !boxes.length;
-    $('exchange-tracking-list').replaceChildren(...boxes.map(({ id, trackingNumber }) =>
-      element('li', `상자 ${id} · ${trackingNumber || '송장 연결 전'}`)));
+    $('exchange-tracking-list').replaceChildren(...boxes.map(({ id, dispatchNumber, trackingNumber }) => {
+      const title = dispatchNumber ? `출고 상자 ${dispatchNumber}` : `상자 ${id}`;
+      return element('li', `${title} · ${trackingNumber || '송장 연결 전'}`);
+    }));
     editMovement();
   }
 

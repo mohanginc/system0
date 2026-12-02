@@ -522,7 +522,9 @@ test('웹과 봇이 직접 교환의 접수부터 회수·정산·재출고·송
     requestId: randomUUID(), workDate, shipping, product: { name: '원판매 쿠션 17cm', quantity: 2 }, paymentAmount: sellPrice,
   }))).json();
   let packing = await (await session.web('/api/order-intake/packing')).json();
-  await session.web('/api/order-intake/dispatch', json('POST', { expectedVersion: packing.version, boxIds: [], orderItemIds: [originalOrder.id] }));
+  const originalDispatch = await (await session.web('/api/order-intake/dispatch', json('POST', {
+    expectedVersion: packing.version, boxIds: [], orderItemIds: [originalOrder.id],
+  }))).json();
   const readOrder = orderNumber => tool('read_order_management', { workDate: null, recipient: null, orderNumber, offset: 0 });
   const orderView = async orderNumber => (await (await session.web('/api/order-intake?' + new URLSearchParams({ view: 'management', orderNumber }))).json()).orders[0];
   const readExchange = exchangeId => tool('read_direct_exchanges', { exchangeId, originalItemId: null, orderItemId: null });
@@ -533,6 +535,7 @@ test('웹과 봇이 직접 교환의 접수부터 회수·정산·재출고·송
     result => {
       assert.equal(result.rows[0].exchangeEligible, true);
       assert.equal(result.rows[0].registeredQuantity, 2);
+      assert.equal(result.rows[0].registeredBoxes[0].dispatchNumber, originalDispatch.dispatchBoxes[0].dispatchNumber);
       return tool('create_direct_exchange', { originalItemId: result.rows[0].id, originalBoxId: result.rows[0].registeredBoxes[0].id,
         workDate, product: { name: replacement, quantity: 1 }, shipping: null, reason, releaseMode: 'after_return', recovery: 'pending' });
     },
@@ -555,7 +558,7 @@ test('웹과 봇이 직접 교환의 접수부터 회수·정산·재출고·송
     requestId: randomUUID(), kind: 'price_refunded', agreedAmount: 4000, settledAmount: null, settledDate: null,
   }))).json();
   const refund = agreement.movements.find(movement => movement.kind === 'price_refunded');
-  let dispatchDate;
+  let dispatchDate, exchangeDispatchNumber;
   const processed = await session.run(`${exchange.orderId} 교환품을 회수했어. 약정한 상품 차액 4천 원 환불을 ${workDate}에 실제 지급했어. `
     + '같은 날 고객이 교환 배송비 3천 원 입금했고 반송 택배비 2천 원은 회사가 지급했어. 각각 기록한 뒤 교환품 하나만 포장해서 출고 등록하고 오늘 로젠 파일과 이번 달 정산을 알려줘.', [
     readExchange(exchange.id),
@@ -581,6 +584,7 @@ test('웹과 봇이 직접 교환의 접수부터 회수·정산·재출고·송
     result => {
       assert.equal(result.registeredCount, 1);
       dispatchDate = result.date;
+      exchangeDispatchNumber = result.dispatchBoxes[0].dispatchNumber;
       return tool('read_exchange_settlement', { month });
     },
     async result => {
@@ -613,6 +617,7 @@ test('웹과 봇이 직접 교환의 접수부터 회수·정산·재출고·송
     result => readExchange(result.rows[0].exchangeId),
     () => tool('attach_exchange_tracking', { exchangeId: exchange.id }),
     result => {
+      assert.equal(result.exchange.dispatchBoxes[0].dispatchNumber, exchangeDispatchNumber);
       assert.equal(result.exchange.dispatchBoxes[0].trackingNumber, trackingNumber);
       return '교환 상자의 새 송장을 연결했습니다.';
     },
@@ -676,7 +681,7 @@ test('수집 주문 합포장과 낱개 분리는 봇과 웹에서 같은 상자
   const firstBoxes = split.boxes.filter(box => box.items.some(item => item.orderItemId === firstId));
   const [deliveryBox, sibling] = firstBoxes;
   const splitAddress = '서울 가상 상자 배송 주소';
-  let dispatchedDate;
+  let dispatchedDate, firstDispatch;
   const dispatched = await session.run(`${first}의 상자 ${deliveryBox.id} 기본주소만 ${splitAddress}로 바꾸고 그 상자를 출고 등록해줘. 출고보드와 수집 잔여도 확인해줘.`, [
     tool('read_order_packing', { offset: 0, query: first }),
     result => {
@@ -695,12 +700,17 @@ test('수집 주문 합포장과 낱개 분리는 봇과 웹에서 같은 상자
     result => {
       assert.equal(result.registeredCount, 1);
       assert.equal(result.registeredQuantity, 1);
+      assert.equal(result.dispatchBoxes.length, 1);
       dispatchedDate = result.date;
+      firstDispatch = result.dispatchBoxes[0];
+      assert.match(firstDispatch.dispatchNumber, /^\d{8}-\d{3,}$/);
+      assert.equal(firstDispatch.dispatchNumber.split('-')[0], dispatchedDate.replaceAll('-', ''));
       return tool('get_shipping_board', { date: dispatchedDate, batchId: null, registeredAt: null, search: null });
     },
     result => {
       assert.equal(result.registered.boxCount, 1);
       assert.equal(result.registered.quantity, 1);
+      assert.deepEqual(result.registered.groups[0].dispatchNumbers, [firstDispatch.dispatchNumber]);
       return tool('read_collected_orders', { offset: 0, query: first });
     },
     result => {
@@ -710,6 +720,7 @@ test('수집 주문 합포장과 낱개 분리는 봇과 웹에서 같은 상자
   ]);
   assert.match(dispatched.content, /상자 배송 정보 저장/);
   assert.match(dispatched.content, /출고 등록 · 상자 1개/);
+  assert.ok(dispatched.content.includes(`출고번호 ${firstDispatch.dispatchNumber}`));
   assert.ok(dispatched.content.includes('/shipping-board.html?date=' + dispatchedDate));
   const waiting = await (await session.web(route)).json();
   const final = await (await session.web('/api/order-intake/dispatch', json('POST', {
@@ -723,6 +734,7 @@ test('수집 주문 합포장과 낱개 분리는 봇과 웹에서 같은 상자
     result => {
       assert.deepEqual(result.rows[0].registeredBoxes.map(box => [box.number, box.quantity]).sort(),
         [[deliveryBox.id, 1], [sibling.id, 1]].sort());
+      assert.equal(result.rows[0].registeredBoxes.find(box => box.id === firstDispatch.id).dispatchNumber, firstDispatch.dispatchNumber);
       assert.ok(!JSON.stringify(result).includes(splitAddress));
       return '등록된 분리배송 상자는 두 개입니다.';
     },

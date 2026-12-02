@@ -263,7 +263,7 @@ function renderOrders() {
   const rows = document.createDocumentFragment(), headers = [...$('intake-table').tHead.rows[0].cells];
   const retiredIds = new Set(dispatchBoxes.map(box => box.packingBoxId).filter(id => id != null));
   const historicalBoxes = dispatchBoxes.map(box => ({ ...box, dispatched: true,
-    title: box.packingBoxId == null ? `출고 상자 ${box.id}` : `상자 ${box.packingBoxId}` }));
+    title: box.packingBoxId != null && !box.dispatchNumber ? `상자 ${box.packingBoxId}` : `출고 상자 ${box.dispatchNumber || box.id}` }));
   const boxes = [...historicalBoxes, ...editor.visibleBoxes().filter(box => !retiredIds.has(box.id))];
   for (const { order, assigned, kind, first, last, reviewHere, orderActionHere, hasHistory, quantity, channel, startsChannel }
     of ordersByChannel(orders, boxes, ordersData.provider)) {
@@ -527,7 +527,8 @@ async function openManualOrder(original = null) {
     boxSelect.required = multiple;
     boxSelect.replaceChildren(...(multiple ? [new Option('상자 선택', '')] : []), ...draft.originBoxes.map(box => {
       const { quantity } = box.items.find(item => item.orderItemId === original.id);
-      return new Option(`상자 ${box.id} · ${quantity}개${box.shipping?.detailedAddress ? ' · ' + box.shipping.detailedAddress : ''}`, box.id);
+      const title = box.dispatchNumber ? `출고 상자 ${box.dispatchNumber}` : `상자 ${box.id}`;
+      return new Option(`${title} · ${quantity}개${box.shipping?.detailedAddress ? ' · ' + box.shipping.detailedAddress : ''}`, box.id);
     }));
     boxSelect.value = multiple ? '' : String(draft.originBoxes[0]?.id || '');
     fillExchangeDestination();

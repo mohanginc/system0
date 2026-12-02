@@ -1,10 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import * as XLSX from 'xlsx';
 import { openDatabase } from '../lib/database.mjs';
-import { collectOrderIntake, getOrderIntake } from '../lib/order-intake.mjs';
+import { collectOrderIntake, getOrderIntake, getOrderManagement } from '../lib/order-intake.mjs';
 import { getOrderPacking, registerOrderDispatch, registeredOrderQuantities, reviseOrderPacking } from '../lib/order-packing.mjs';
 import { shippingBoard, shippingDates } from '../lib/shipping.mjs';
 import { reportHandlers } from '../lib/discord-report-tools.mjs';
+import { dispatchBoxId } from '../lib/dispatch-reference.mjs';
+import { logenExport } from '../lib/logen-export.mjs';
 
 const address = { name: '가상 수취인', tel2: '0500-0000-0001', baseAddress: '가상시 가상로 17', detailedAddress: '101호', zipCode: '01234' };
 const line = (id, productName, quantity, shippingAddress = address) => ({
@@ -36,7 +39,8 @@ test('출고 등록은 합포장과 미배정 잔여량을 별도 상자로 이�
   assert.equal(registeredOrderQuantities(db).size, 0); assert.deepEqual(getOrderPacking(db), planned);
 
   const registered = registerOrderDispatch(db, selected);
-  assert.deepEqual(registered, { date: shippingBoard(db).date, registeredCount: 2, registeredQuantity: 4 });
+  assert.deepEqual([registered.date, registered.registeredCount, registered.registeredQuantity, registered.dispatchBoxes.length],
+    [shippingBoard(db).date, 2, 4, 2]);
   assert.deepEqual(registeredOrderQuantities(db), new Map([[first, 2], [alias, 1], [cover, 1]]));
   const remaining = getOrderPacking(db);
   assert.deepEqual(remaining.boxes.map(box => box.id), [split]);
@@ -80,6 +84,39 @@ test('출고 등록은 합포장과 미배정 잔여량을 별도 상자로 이�
   assert.deepEqual(shippingDates(db, registered.date.slice(0, 7)).days, [
     { date: registered.date, batchCount: 0, registeredCount: 3, invoiceState: 'unavailable' },
   ]);
+});
+
+test('새 출고 상자만 한국 날짜별 순번을 받고 기존 번호와 로젠 연결 번호를 보존한다', async t => {
+  const day = '2026-12-02';
+  t.mock.timers.enable({ apis: ['Date'], now: new Date(day + 'T00:00:00Z') });
+  const db = openDatabase(':memory:');
+  t.after(() => db.close());
+  await collect(db, Array.from({ length: 5 }, (_, index) => line(index + 1, '가상 순번 상품', 1)));
+  const pending = getOrderPacking(db).orders.map(order => order.id);
+  const ship = orderItemIds => registerOrderDispatch(db, { expectedVersion: getOrderPacking(db).version, boxIds: [], orderItemIds });
+  const legacyId = ship([pending[0]]).dispatchBoxes[0].id;
+  db.prepare('UPDATE order_dispatch_boxes SET dispatch_number = NULL WHERE id = ?').run(legacyId);
+  const legacy = db.prepare('SELECT * FROM order_dispatch_boxes WHERE id = ?').get(legacyId);
+
+  const morning = ship(pending.slice(1, 3));
+  assert.deepEqual(morning.dispatchBoxes.map(box => box.dispatchNumber), ['20261202-001', '20261202-002']);
+  assert.throws(() => ship([pending[1]]), { status: 409 });
+  t.mock.timers.setTime(Date.parse(day + 'T06:00:00Z'));
+  const afternoon = ship([pending[3]]);
+  assert.equal(afternoon.dispatchBoxes[0].dispatchNumber, '20261202-003');
+  t.mock.timers.setTime(Date.parse(day + 'T15:01:00Z'));
+  const nextDay = ship([pending[4]]);
+  assert.equal(nextDay.dispatchBoxes[0].dispatchNumber, '20261203-001');
+  assert.deepEqual(db.prepare('SELECT * FROM order_dispatch_boxes WHERE id = ?').get(legacyId), legacy);
+
+  const boxes = getOrderManagement(db, { workDate: day }).dispatchBoxes;
+  assert.equal(boxes.find(box => box.id === legacyId).dispatchNumber, undefined);
+  assert.equal(boxes.find(box => box.id === nextDay.dispatchBoxes[0].id).dispatchNumber, '20261203-001');
+  const board = shippingBoard(db, day).registered;
+  assert.deepEqual(board.groups.flatMap(group => group.shipments.map(shipment => shipment.dispatchNumber)),
+    [undefined, '20261202-001', '20261202-002', '20261202-003']);
+  const [, ...labels] = XLSX.utils.sheet_to_json(XLSX.read(logenExport(db, day).buffer, { type: 'buffer' }).Sheets.rus00, { header: 1, raw: true });
+  assert.deepEqual(labels.map(row => dispatchBoxId(row[13])), board.boxes.map(box => box.id));
 });
 
 test('쿠션 단품 8상자와 손수건 합포장 1상자를 표시하며 각 상자는 목록에 한 번만 나온다', async t => {

@@ -168,6 +168,7 @@ test('직접 교환은 출고한 원주문에서 상자 배송지를 선택하�
   const boxes = [17, 18].map(id => ({ ...box(id, [source.id, 1]), shipping: {
     recipient: '가상 수취인', phone: '0500-0000-0001', baseAddress: '서울특별시 가상구', detailedAddress: `가상동 ${id}호`, memo: '이전 배송 메모',
   } }));
+  boxes[1].dispatchNumber = '20261202-001';
   const child = { ...order(10, 1, 0), orderId: '교환번호', provider: 'manual', exchangeId: 3,
     exchangeOriginalOrderId: source.orderId, exchangeOriginalProductOrderId: source.productOrderId, exchangeAwaitingReturn: true };
   const writes = [];
@@ -205,6 +206,8 @@ test('직접 교환은 출고한 원주문에서 상자 배송지를 선택하�
   assert.equal(create.length, 1);
   await create[0].listeners.click();
   assert.ok(get('exchange-origin-box').required);
+  assert.deepEqual(get('exchange-origin-box').children.map(option => option.textContent),
+    ['상자 선택', '상자 17 · 1개 · 가상동 17호', '출고 상자 20261202-001 · 1개 · 가상동 18호']);
   value('exchange-origin-box', '18');
   run('fillExchangeDestination()');
   assert.equal(get('manual-detailed-address').value, '가상동 18호');
@@ -226,7 +229,10 @@ test('직접 교환은 출고한 원주문에서 상자 배송지를 선택하�
   assert.match(row.cells[0].textContent, /직접 교환.*원주문/);
   assert.equal(descendants(row, node => node.tagName === 'a')[0].href, '/?orderNumber=test-order-1');
   const button = descendants(row, node => node.tagName === 'button' && node.textContent === '교환 관리')[0];
+  exchange.dispatchBoxes = [{ id: 20, trackingNumber: '123456789000' }, { id: 21, dispatchNumber: '20261202-002' }];
   await button.listeners.click();
+  assert.deepEqual(get('exchange-tracking-list').children.map(node => node.textContent),
+    ['상자 20 · 123456789000', '출고 상자 20261202-002 · 송장 연결 전']);
   value('exchange-recovery', 'received');
   await get('exchange-recovery-form').listeners.submit({ preventDefault() {} });
   assert.deepEqual(writes[1], { route: path + '/3/recovery', body: { expectedVersion: '1', recovery: 'received' } });
@@ -458,7 +464,7 @@ test('등록한 합배송·분리배송은 읽기 전용으로 남고 부분 출
   const shippedShipping = { ...shipping, recipient: '등록 수취인', phone: '010-0000-1200', baseAddress: '성남시 가상길 12' };
   const shared = { ...box(6, [2, 1], [3, 2]), packingBoxId: 13, shipping };
   const first = { ...box(4, [1, 1]), packingBoxId: 11, shipping };
-  const second = { ...box(5, [1, 1]), packingBoxId: 12, shipping: shippedShipping, hasDeliveryOverride: true };
+  const second = { ...box(5, [1, 1]), packingBoxId: 12, dispatchNumber: '20261202-001', shipping: shippedShipping, hasDeliveryOverride: true };
   const partial = { ...order(1, 2, 1), registeredQuantity: 2, availableQuantity: 1, canEditDelivery: false, shipping };
   const shipped = [2, 3].map(id => ({ ...order(id, 0, 0), registeredQuantity: id - 1, canEditDelivery: false }));
   const { rows, count, get } = render([partial, ...shipped], [{ ...box(4, [1, 1]), canEditDelivery: true, shipping }],
@@ -468,7 +474,11 @@ test('등록한 합배송·분리배송은 읽기 전용으로 남고 부분 출
   const split = orderRows(rows, 1);
   assert.equal(split.length, 4);
   assert.deepEqual(split.map(row => row.cells[3].textContent), ['1개', '1개', '1개', '1개']);
-  for (const id of [4, 11, 12]) assert.match(split.map(row => row.cells[5].textContent).join(' '), new RegExp(`상자 ${id} · 1개`));
+  const boxLabels = split.map(row => row.cells[5].textContent).join(' ');
+  assert.match(boxLabels, /상자 4 · 1개/);
+  assert.match(boxLabels, /상자 11 · 1개/);
+  assert.match(boxLabels, /출고 상자 20261202-001 · 1개/);
+  assert.doesNotMatch(boxLabels, /상자 12 · 1개/);
   assert.ok(badges(split).includes('분리배송'));
   const old = split.filter(row => row.cells[4].textContent === '출고 등록');
   assert.equal(old.length, 2);
@@ -492,7 +502,7 @@ test('등록한 합배송·분리배송은 읽기 전용으로 남고 부분 출
   assert.equal(candidates.length, 2);
   const candidateLabels = candidates.map(candidate => candidate.textContent).join(' ');
   assert.match(candidateLabels, /상자 4 · 1개/);
-  assert.doesNotMatch(candidateLabels, /상자 1[123]/);
+  assert.doesNotMatch(candidateLabels, /상자 1[123]|20261202-001/);
 
   const unpacked = { ...partial, allocatedQuantity: 0, availableQuantity: 2 };
   const unassigned = render([unpacked], [], { dispatchBoxes: [first, second] }).rows;

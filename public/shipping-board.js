@@ -158,6 +158,9 @@ function renderGroup(group, open, view = 'confirmed') {
     const data = [shipment.recipient || '미등록', shipment.phone || '미등록', shipment.neighborhood || '지역 정보 없음',
       shipment.channels?.join(' · ') || '—'];
     for (const value of data) row.insertCell().append(canceled ? element('s', value) : value);
+    if (registered && shipment.dispatchNumber) {
+      row.cells[0].append(element('br'), element('small', `출고 상자 ${shipment.dispatchNumber}`));
+    }
     if (canceled || hold) {
       row.classList.add(canceled ? 'is-canceled' : 'is-hold');
       row.cells[0].append(element('small', canceled ? shipment.dispatchReason || '취소 완료' : '보류', 'dispatch-status'));
