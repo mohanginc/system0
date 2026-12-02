@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as XLSX from 'xlsx';
-import { collectOrderIntake } from '../lib/order-intake.mjs';
+import { collectOrderIntake, importCoupangOrders } from '../lib/order-intake.mjs';
 import { getOrderPacking, registerOrderDispatch, reviseOrderPacking } from '../lib/order-packing.mjs';
 import { listWorkAuditByRequest } from '../lib/work-audit.mjs';
 import { createApp } from '../server.mjs';
@@ -17,6 +17,53 @@ function order(item, productName, quantity, { shippingAddress = address, memo = 
     sourcePayload: { content: { order: { orderId },
       productOrder: { shippingAddress, shippingMemo: memo, remainQuantity: quantity, remainProductAmount: price } } } };
 }
+
+test('동일 SKU의 로젠 품명은 상자별 상품과 실제 쿠팡 표기를 유지한다', async t => {
+  const name = '완전밀착 새싹(면100수) D타입 High(13cm)', markedName = '[coupang] ' + name;
+  const shared = { ...address, name: '합포장 수취인', baseAddress: address.baseAddress + ' ' + address.detailedAddress, detailedAddress: '', zipCode: '' };
+  const separate = { ...address, name: '네이버 수취인' }, unmarked = { ...address, name: '원본에 쿠팡 표기가 섞인 네이버 수취인' };
+  const orders = [order(1, name, 1, { shippingAddress: separate }), order(2, name, 2, { shippingAddress: shared }),
+    order(3, markedName, 1, { shippingAddress: unmarked })];
+  const naver = { listNewOrders: async () => ({ orders }) };
+  const client = { responses: { async create(request) {
+    return { output_text: JSON.stringify({ items: JSON.parse(request.input).map(({ id, productName }) => ({
+      id, cleanedName: productName, needsAttention: false, note: '',
+    })) }) };
+  } } };
+  const app = createApp({ databasePath: ':memory:', naver, apiKey: '', client, discordConfig: null });
+  const server = await new Promise(resolve => { const listener = app.listen(0, '127.0.0.1', () => resolve(listener)); });
+  const db = app.locals.db;
+  t.after(async () => { await new Promise(resolve => server.close(resolve)); db.close(); });
+
+  const file = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(file, XLSX.utils.aoa_to_sheet([
+    ['주문번호', '묶음배송번호', '옵션ID', '등록상품명', '구매수(수량)', '수취인이름', '수취인주소', '수취인전화번호', '운송장번호', '출고일(발송일)'],
+    ...['쿠팡 수취인 1', '쿠팡 수취인 2', '쿠팡 수취인 3', shared.name].map((recipient, index) =>
+      [`100${index}`, `200${index}`, '3000', markedName, 1, recipient, shared.baseAddress, shared.tel1, '', '']),
+  ]), '가상 쿠팡');
+  await collectOrderIntake(db, { naver, client, model: 'mock-model' });
+  await importCoupangOrders(db, { client, model: 'mock-model',
+    file: { originalname: '쿠팡.xlsx', buffer: XLSX.write(file, { type: 'buffer', bookType: 'xlsx' }) } });
+  const initial = getOrderPacking(db);
+  assert.equal(new Set(initial.orders.map(item => item.skuBarcode)).size, 1);
+  assert.ok(initial.orders[0].skuBarcode);
+  const mixed = initial.orders.filter(item => item.recipient === shared.name);
+  assert.deepEqual(mixed.map(item => item.provider).sort(), ['coupang', 'naver']);
+  const remaining = initial.orders.filter(item => !mixed.includes(item));
+  const packed = reviseOrderPacking(db, { expectedVersion: initial.version, removeBoxIds: [],
+    boxes: [{ items: mixed.map(item => ({ orderItemId: item.id, quantity: item.quantity })) }] });
+  const { date } = registerOrderDispatch(db, { expectedVersion: packed.version, boxIds: [packed.boxes[0].id], orderItemIds: remaining.map(item => item.id) });
+  const response = await fetch(`http://127.0.0.1:${server.address().port}/api/shipping/logen-export?date=${date}`);
+  assert.equal(response.status, 200);
+  const workbook = XLSX.read(Buffer.from(await response.arrayBuffer()), { type: 'buffer' });
+  const [header, ...rows] = XLSX.utils.sheet_to_json(workbook.Sheets.rus00, { header: 1, raw: true });
+  const names = new Map(rows.map(row => [row[0], row[header.indexOf('원상품명')]]));
+  assert.equal(names.get(separate.name), name);
+  assert.equal(names.get(unmarked.name), name);
+  assert.deepEqual([...names].filter(([recipient]) => recipient.startsWith('쿠팡 수취인')).map(([, itemName]) => itemName),
+    [markedName, markedName, markedName]);
+  assert.deepEqual(names.get(shared.name).split(' + ').sort(), [markedName, name + ' ×2'].sort());
+});
 
 test('로젠 다운로드는 rus00 시트 형식으로 확정 상자만 출력하고 작업 상태와 주문 원본을 보존한다', async t => {
   const orders = [order(1, '쿠션', 3, { memo: '문 앞에 놓아 주세요', price: 24000 }),
