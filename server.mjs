@@ -18,7 +18,7 @@ import { createNaverClient } from './lib/naver.mjs';
 import { previewShippingBoard } from './lib/shipping-preview.mjs';
 import { productCatalog, addProduct, linkProductName, productCostHistory, addProductCost } from './lib/products.mjs';
 import { getOrderIntake, getOrderManagement, collectOrderIntake, normalizeOrderIntake, reviseOrderIntake, reviseOrderDelivery,
-  reviseManualCancellation, deleteIntakeOrder, importCoupangOrders } from './lib/order-intake.mjs';
+  reviseManualCancellation, deleteIntakeOrder, importCoupangOrders, importNaverOrderFile } from './lib/order-intake.mjs';
 import { getOrderPacking, reviseOrderPacking, reviseBoxDelivery, registerOrderDispatch } from './lib/order-packing.mjs';
 import { CARRIERS, unlockNaverFiles, classifyInvoiceFiles, prepareInvoiceFile, importInvoiceFiles, savedInvoiceInputs, listInvoiceRuns, listInvoiceDrafts, reviseInvoiceItems,
   exportInvoices, downloadInvoices, invoiceFileOrderIds, latestInvoice, refreshInvoiceStatus, refreshOutsideInvoiceStatus,
@@ -131,6 +131,8 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
   const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024, files: 100, fields: 0 },
     fileFilter: excelFileFilter });
   const coupangUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024, files: 1, fields: 1, fieldSize: 40 },
+    fileFilter: excelFileFilter }).single('file');
+  const naverOrderUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024, files: 1, fields: 2, fieldSize: 1020 },
     fileFilter: excelFileFilter }).single('file');
   const invoiceUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024, files: 100, fields: 3 },
     fileFilter: excelFileFilter }).fields([{ name: 'naverFiles', maxCount: 50 }, { name: 'courierFiles', maxCount: 50 }, { name: 'files', maxCount: 50 }]);
@@ -459,6 +461,11 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
   const onCollected = request => orderItemIds => audit.scope(request, { orderItemIds, committed: true });
   work('post', '/api/order-intake/collect', 'order.collect.naver', runIntake(request => collectOrderIntake(db,
     { ...intakeOptions, lookbackDays: request.body?.lookbackDays, workDate: request.body?.workDate, onCollected: onCollected(request) })));
+  work('post', '/api/order-intake/naver-file', 'order.collect.naver_file', naverOrderUpload, runIntake(request => {
+    if (Object.keys(request.body || {}).some(key => !['workDate', 'naverPassword'].includes(key))) throw new Error('네이버 파일의 작업일과 암호를 확인해 주세요.');
+    return importNaverOrderFile(db, { client: ai, model, file: request.file, workDate: request.body?.workDate,
+      naverPassword: request.body?.naverPassword, onCollected: onCollected(request) });
+  }));
   work('post', '/api/order-intake/coupang', 'order.collect.coupang', coupangUpload, runIntake(request => {
     if (Object.keys(request.body || {}).some(key => key !== 'workDate')) throw new Error('수집 작업일을 확인해 주세요.');
     return importCoupangOrders(db, { client: ai, model, file: request.file, workDate: request.body?.workDate, onCollected: onCollected(request) });
@@ -580,8 +587,10 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
       ? (uploadErrors[error.code] || '파일 업로드 요청을 읽지 못했습니다. 선택한 파일과 입력 내용을 확인해 주세요.')
       : error instanceof SyntaxError ? '요청 내용을 읽을 수 없습니다.' : error.message;
     const auditFailure = error.code === 'audit_write_failed';
+    const naverPasswordError = ['naver_order_password_required', 'naver_order_password_invalid'].includes(error.code);
     const body = { error: message || '작업에 실패했습니다.',
-      ...(error.discordWorkflow ? { code: error.code, ...(error.request ? { request: error.request } : {}) } : {}) };
+      ...(error.discordWorkflow ? { code: error.code, ...(error.request ? { request: error.request } : {}) }
+        : naverPasswordError ? { code: error.code } : {}) };
     if (_request.workAudit) _request.workAudit.errorCode = error.code;
     response.status(error.discordWorkflow ? error.httpStatus : auditFailure ? 500 : 400).json(body);
   });

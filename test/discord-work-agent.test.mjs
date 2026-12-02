@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import * as XLSX from 'xlsx';
+import officeCrypto from 'officecrypto-tool';
 import { createDiscordHandler } from '../lib/discord-bot.mjs';
 import { courierFile, naverFile, sourceFile } from './fixtures/weekend-invoices.mjs';
 
@@ -36,7 +37,7 @@ function workbookRows(bytes) {
   return XLSX.utils.sheet_to_json(book.Sheets['주문'], { header: 1 });
 }
 
-async function boot(t, options = {}) {
+async function boot(t, { botNaverPassword, botTrace, ...options } = {}) {
   const calls = [], modelRequests = [];
   const bytes = workbookBytes(original);
   const cdn = new Map([[attachmentUrl, bytes]]);
@@ -95,7 +96,7 @@ async function boot(t, options = {}) {
     assert.equal(requestUrl.origin, baseUrl, '실제 외부 URL에는 요청하지 않습니다.');
     return fetch(url, options).then(response => { call.status = response.status; return response; });
   };
-  const handle = createDiscordHandler({ config: { ...config, baseUrl }, fetcher });
+  const handle = createDiscordHandler({ config: { ...config, baseUrl, naverPassword: botNaverPassword }, fetcher, trace: botTrace });
   let eventId = 777777777777777770n;
   const run = (message, actions, attachments = []) => {
     steps = actions;
@@ -178,6 +179,60 @@ test('봇이 쿠팡 첨부 엑셀을 웹과 같은 주문 수집에 저장합니
   const stored = await (await session.web('/api/order-intake')).json();
   assert.deepEqual(stored.orders.map(order => [order.provider, order.orderId, order.quantity]), [['coupang', '000100', 2]]);
   assert.ok(!JSON.stringify(session.modelRequests).includes('가상 배송지'));
+});
+
+test('봇이 암호화한 네이버 주문 파일을 수집하고 같은 작업일을 웹에서 조회합니다', async t => {
+  const botNaverPassword = 'fake-configured-excel-password';
+  const workDate = '2026-11-27', productOrderId = '202611270100000181';
+  const trace = [];
+  const session = await boot(t, { botNaverPassword, botTrace: record => trace.push(record) });
+  const naverWorkbook = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(naverWorkbook, XLSX.utils.aoa_to_sheet([
+    ['스마트스토어 발주발송관리'],
+    ['상품주문번호', '주문번호', '상품명', '옵션정보', '수취인명', '수취인연락처1', '통합배송지', '수량',
+      '주문상태', '주문세부상태', '결제일', '송장번호', '발송처리일'],
+    [productOrderId, '202611270100000180', ...original[1], '발송대기', '발주확인', '2026-11-26 17:00:00', '', ''],
+  ]), '발주발송관리');
+  const bytes = XLSX.write(naverWorkbook, { type: 'buffer', bookType: 'xlsx' });
+  const encrypted = password => session.addAttachment({ name: '스마트스토어_전체주문발주발송관리.xlsx',
+    buffer: officeCrypto.encrypt(bytes, { password }) });
+  const importFile = tool('import_naver_order_file', { workDate });
+  const result = await session.run('첨부한 스마트스토어 주문을 11월 27일 작업으로 수집하고 저장한 주문을 확인해줘.', [
+    importFile,
+    imported => {
+      assert.equal(imported.collection.added, 1);
+      assert.equal(imported.rows[0].provider, 'naver');
+      assert.equal(imported.rows[0].cleanedName, cleanedName);
+      return tool('read_order_management', { workDate, orderNumber: productOrderId, recipient: null, offset: 0 });
+    },
+    found => {
+      assert.equal(found.matchingRows, 1);
+      assert.equal(found.rows[0].workDate, workDate);
+      return '네이버 상품주문 1건을 11월 27일 작업에 저장했습니다.';
+    },
+  ], [encrypted(botNaverPassword)]);
+  assert.match(result.content, /네이버 주문 저장/);
+  const web = await (await session.web('/api/order-intake?view=management&workDate=' + workDate)).json();
+  assert.deepEqual(web.orders.map(order => [order.provider, order.productOrderId, order.workDate, order.cleanedName, order.quantity]),
+    [['naver', productOrderId, workDate, cleanedName, 2]]);
+
+  const blocked = await session.run('이 네이버 주문 파일도 지금 작업에 넣어줘.', [
+    importFile,
+    failure => {
+      assert.equal(failure.ok, false);
+      assert.deepEqual(failure.webTarget, { page: 'intake' });
+      assert.match(failure.reason, /암호/);
+      return '웹에서 파일 암호를 입력해 주세요.';
+    },
+  ], [encrypted('different-excel-password')]);
+  assert.match(blocked.content, /암호/);
+  assert.ok(blocked.content.includes('(https://system0.example/)'));
+  assert.ok(!JSON.stringify(session.modelRequests).includes(botNaverPassword));
+  assert.ok(!JSON.stringify(trace).includes(botNaverPassword));
+  assert.ok(trace.some(record => record.stage === 'api.result' && record.code === 'naver_order_password_invalid'));
+  assert.deepEqual(session.calls.filter(call => call.route === '/api/order-intake/naver-file')
+    .map(({ method, status }) => [method, status]), [['POST', 200], ['POST', 400]]);
+  assert.ok(!session.calls.some(call => ['/api/import', '/api/invoices/import', '/api/order-intake/collect'].includes(call.route)));
 });
 
 test('봇은 지정 작업일에 넣고 수취인으로 저장 주문을 찾은 뒤 웹과 같은 배송 수정 API를 쓴다', async t => {

@@ -1,6 +1,7 @@
 .intake-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; margin: 0 0 18px; color: var(--navy); }
 .intake-heading h1 { margin: 0; font-size: 25px; letter-spacing: -.6px; }
 .intake-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.intake-collection-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 16px; }
 .intake-range { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: 12px; }
 .intake-range input[type=date] { width: 143px; }
 .intake-search { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 0 20px 14px; }
@@ -71,7 +72,7 @@
 .intake-review .intake-actions { justify-content: flex-end; margin-top: 16px; }
 .intake-review p { font-size: 12px; line-height: 1.65; overflow-wrap: anywhere; }
 .review-original { color: #5f626b; }
-#review-error, #delivery-error { color: #8c293e; }
+#review-error, #delivery-error, #naver-password-error { color: #8c293e; }
 .intake-delivery-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .intake-delivery-fields .intake-field { margin: 0; }
 .intake-field-wide { grid-column: 1 / -1; }

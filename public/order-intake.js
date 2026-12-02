@@ -15,6 +15,7 @@ const deliveryFields = {
   detailedAddress: 'delivery-detailed-address', postalCode: 'delivery-postal-code', memo: 'delivery-memo',
 };
 let busy = false, editedName = null, barcodeOrder = null, editedDelivery = null, ordersData = null, activeSearch = '', dispatchNavigation = false;
+let pendingNaverFile = null;
 const editor = createPackingEditor({ api, isBusy: () => busy, setBusy, message, renderOrders, reloadOrders: () => loadOrders(),
   onDispatch: () => { dispatchNavigation = true; } });
 
@@ -31,7 +32,8 @@ async function api(route, options = {}) {
   const data = await response.json();
   if (!response.ok) {
     const message = data.error || '주문을 처리하지 못했습니다.';
-    throw Object.assign(new Error(data.requestId ? message + ' (요청 ID ' + data.requestId + ')' : message), { status: response.status });
+    throw Object.assign(new Error(data.requestId ? message + ' (요청 ID ' + data.requestId + ')' : message),
+      { status: response.status, code: data.code });
   }
   return data;
 }
@@ -48,7 +50,7 @@ function setBusy(value, collectLabel = '네이버 주문 가져오기') {
   busy = value;
   $('intake-results').setAttribute('aria-busy', String(value));
   $('collect-button').textContent = collectLabel;
-  for (const control of document.querySelectorAll('.intake-heading button, .intake-heading input, .intake-heading select, #intake-search button, #intake-search input, #retry-button, #order-review button, #order-review select, #order-delivery button, #order-delivery input, #order-delivery textarea, .intake-name-edit, .intake-name-editor input, .intake-name-editor button, .intake-order-actions button')) {
+  for (const control of document.querySelectorAll('.intake-heading button, .intake-heading input, .intake-heading select, #intake-search button, #intake-search input, #retry-button, #naver-password-dialog button, #naver-password-dialog input, #order-review button, #order-review select, #order-delivery button, #order-delivery input, #order-delivery textarea, .intake-name-edit, .intake-name-editor input, .intake-name-editor button, .intake-order-actions button')) {
     control.disabled = value;
   }
   editor.syncControls();
@@ -391,12 +393,16 @@ async function loadOrders(search = activeSearch) {
   finally { setBusy(false); }
 }
 
-async function runIntake(action, file) {
+async function runIntake(action, { file, selectedDate, naverPassword } = {}) {
   if (!canUpdateOrders()) return;
   const naver = action === 'collect';
   const dateInput = $('collection-date');
-  if ((naver || file) && !dateInput.reportValidity()) return;
-  const workDate = dateInput.value;
+  if ((naver || file) && selectedDate === undefined && !dateInput.reportValidity()) return;
+  const workDate = selectedDate ?? dateInput.value;
+  const passwordDialog = $('naver-password-dialog');
+  const passwordError = $('naver-password-error');
+  const retryingNaverFile = action === 'naver-file' && passwordDialog.open;
+  if (retryingNaverFile) passwordError.hidden = true;
   setBusy(true, naver ? '주문 수집 중…' : '네이버 주문 가져오기');
   message(action === 'normalize' ? '미정리 상품명을 정리하고 있습니다.' : '주문을 가져오고 상품명을 정리하고 있습니다.');
   try {
@@ -405,8 +411,14 @@ async function runIntake(action, file) {
       options.headers = { 'Content-Type': 'application/json' };
       options.body = JSON.stringify({ lookbackDays: Number($('collection-range').value), workDate });
     }
-    if (file) { options.body = new FormData(); options.body.append('file', file); options.body.append('workDate', workDate); }
+    if (file) {
+      options.body = new FormData();
+      options.body.append('file', file);
+      options.body.append('workDate', workDate);
+      if (naverPassword !== undefined) options.body.append('naverPassword', naverPassword);
+    }
     const data = await api(`/api/order-intake/${action}`, options);
+    if (retryingNaverFile) passwordDialog.close();
     const showCollectionDate = (naver || file) && workDate !== koreaToday();
     const search = showCollectionDate ? new URLSearchParams({ workDate }).toString() : activeSearch;
     const packingError = await refreshAfterWrite(search);
@@ -423,8 +435,21 @@ async function runIntake(action, file) {
     message([result || !data.namingError ? summary : '', data.namingError, packingError].filter(Boolean).join(' '),
       Boolean(data.namingError || packingError));
   } catch (error) {
+    if (action === 'naver-file' && ['naver_order_password_required', 'naver_order_password_invalid'].includes(error.code)) {
+      pendingNaverFile = { file, selectedDate: workDate };
+      $('naver-password-filename').textContent = file.name;
+      passwordError.textContent = error.message;
+      passwordError.hidden = false;
+      message('');
+      if (!passwordDialog.open) passwordDialog.showModal();
+      return;
+    }
+    if (retryingNaverFile) passwordDialog.close();
     message(error.name === 'TimeoutError' ? '작업이 지연되고 있습니다. 잠시 뒤 화면을 새로고침해 결과를 확인해 주세요.' : error.message, true);
-  } finally { setBusy(false); }
+  } finally {
+    setBusy(false);
+    if (passwordDialog.open) $('naver-file-password').focus();
+  }
 }
 
 async function saveOrderName(draft) {
@@ -609,11 +634,29 @@ $('reset-search').addEventListener('click', () => {
   loadOrders('');
 });
 $('collect-button').addEventListener('click', () => runIntake('collect'));
-$('coupang-button').addEventListener('click', () => { if (canUpdateOrders() && $('collection-date').reportValidity()) $('coupang-file').click(); });
-$('coupang-file').addEventListener('change', event => {
-  const [file] = event.target.files;
-  event.target.value = '';
-  if (file) runIntake('coupang', file);
+for (const [provider, action] of [['naver', 'naver-file'], ['coupang', 'coupang']]) {
+  const input = $(`${provider}-file`);
+  $(`${provider}-button`).addEventListener('click', () => { if (canUpdateOrders() && $('collection-date').reportValidity()) input.click(); });
+  input.addEventListener('change', () => {
+    const [file] = input.files;
+    input.value = '';
+    if (file) runIntake(action, { file });
+  });
+}
+$('naver-password-form').addEventListener('submit', event => {
+  event.preventDefault();
+  if (!pendingNaverFile || busy) return;
+  const passwordInput = $('naver-file-password');
+  const naverPassword = passwordInput.value;
+  passwordInput.value = '';
+  runIntake('naver-file', { ...pendingNaverFile, naverPassword });
+});
+$('cancel-naver-password').addEventListener('click', () => $('naver-password-dialog').close());
+$('naver-password-dialog').addEventListener('cancel', event => { if (busy) event.preventDefault(); });
+$('naver-password-dialog').addEventListener('close', () => {
+  pendingNaverFile = null;
+  $('naver-file-password').value = '';
+  $('naver-password-filename').textContent = '';
 });
 $('retry-button').addEventListener('click', () => runIntake('normalize'));
 $('review-form').addEventListener('submit', saveBarcode);

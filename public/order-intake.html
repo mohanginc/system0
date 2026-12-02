@@ -19,19 +19,25 @@
   <main>
     <div class="intake-heading">
       <h1>주문 수집 및 관리</h1>
-      <div class="intake-actions">
+      <div class="intake-collection-controls">
         <label class="intake-range" for="collection-date">수집 작업일 <input id="collection-date" type="date" required></label>
-        <div class="intake-range"><label for="collection-range">결제 기간</label>
-          <select id="collection-range">
-            <option value="7">최근 7일</option>
-            <option value="30">최근 30일</option>
-            <option value="90">최근 90일</option>
-            <option value="180">최근 180일</option>
-          </select>
+        <div class="intake-actions" role="group" aria-label="네이버 주문 조회">
+          <div class="intake-range"><label for="collection-range">결제 기간</label>
+            <select id="collection-range">
+              <option value="7">최근 7일</option>
+              <option value="30">최근 30일</option>
+              <option value="90">최근 90일</option>
+              <option value="180">최근 180일</option>
+            </select>
+          </div>
+          <button id="collect-button" class="primary" type="button">네이버 주문 가져오기</button>
         </div>
-        <button id="collect-button" class="primary" type="button">네이버 주문 가져오기</button>
-        <button id="coupang-button" type="button">쿠팡 파일 업로드</button>
-        <input id="coupang-file" type="file" accept=".xlsx" hidden>
+        <div class="intake-actions" role="group" aria-label="주문 파일 업로드">
+          <button id="naver-button" type="button">네이버 파일 업로드</button>
+          <button id="coupang-button" type="button">쿠팡 파일 업로드</button>
+          <input id="naver-file" type="file" accept=".xls,.xlsx" hidden>
+          <input id="coupang-file" type="file" accept=".xlsx" hidden>
+        </div>
       </div>
     </div>
     <div id="intake-message" class="message" role="status" hidden></div>
@@ -96,6 +102,18 @@
         </div>
       </fieldset>
     </section>
+    <dialog id="naver-password-dialog" class="intake-review" aria-labelledby="naver-password-title">
+      <form id="naver-password-form">
+        <h2 id="naver-password-title">네이버 파일 암호</h2>
+        <p id="naver-password-filename" class="review-original"></p>
+        <label class="intake-field">파일 암호 <input id="naver-file-password" type="password" maxlength="255" autocomplete="off" required></label>
+        <p id="naver-password-error" role="alert" hidden></p>
+        <div class="intake-actions">
+          <button id="cancel-naver-password" type="button">닫기</button>
+          <button type="submit" class="primary">파일 업로드</button>
+        </div>
+      </form>
+    </dialog>
     <dialog id="order-review" class="intake-review" aria-labelledby="review-title">
       <form id="review-form">
         <h2 id="review-title">바코드 연결</h2>
