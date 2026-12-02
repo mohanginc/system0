@@ -83,7 +83,10 @@ async function boot(t, options = {}) {
   const fetcher = (url, options) => {
     const requestUrl = new URL(url);
     const call = { route: requestUrl.pathname, method: options?.method || 'GET' };
-    if (call.route === '/api/shipping/logen-export') call.format = requestUrl.searchParams.get('format');
+    if (call.route === '/api/shipping/logen-export') {
+      call.format = requestUrl.searchParams.get('format');
+      if (requestUrl.searchParams.has('registeredAt')) call.registeredAt = requestUrl.searchParams.get('registeredAt');
+    }
     calls.push(call);
     if (cdn.has(url)) {
       assert.equal(options.redirect, 'error');
@@ -208,36 +211,68 @@ test('봇은 지정 작업일에 넣고 수취인으로 저장 주문을 찾은 
   assert.ok(!JSON.stringify(session.modelRequests).includes(formerAddress));
 });
 
-test('봇은 로젠 등록 파일의 요약만 읽고 로그인해서 받는 링크를 보냅니다', async t => {
-  const productOrderId = '202611270400000001', address = '서울 가상구 비공개로 17';
+test('봇은 오전·오후 로젠 파일의 요약만 읽고 날짜 전체와 각 작업의 다운로드 링크를 안내합니다', async t => {
+  const date = '2026-11-27', morning = date + 'T00:27:00.000Z', afternoon = date + 'T06:02:00.000Z';
+  const address = '서울 가상구 비공개로 17';
+  const ids = ['202611270400000001', '202611270400000002'];
+  t.mock.timers.enable({ apis: ['Date'], now: new Date(morning) });
   const session = await boot(t, { naver: { async listNewOrders() {
-    return { from: '2026-11-20T00:00:00Z', to: '2026-11-27T00:00:00Z', orders: [{
-      productOrderId, orderId: '202611270400000002', productName: original[1][0], originalName: original[1][0],
+    return { from: '2026-11-20T00:00:00Z', to: date + 'T00:00:00Z', orders: ids.map(productOrderId => ({
+      productOrderId, orderId: productOrderId, productName: original[1][0], originalName: original[1][0],
       optionName: original[1][1], quantity: 2, status: 'PAYED', placeOrderStatus: 'NOT_YET',
       sourcePayload: { content: { productOrder: { shippingAddress: {
         name: original[1][2], tel1: original[1][3], baseAddress: address, detailedAddress: '가상 101호', zipCode: '01234',
       } } } },
-    }] };
+    })) };
   } } });
   await session.web('/api/order-intake/collect', json('POST', {}));
-  const packing = await (await session.web('/api/order-intake/packing')).json();
-  const dispatched = await (await session.web('/api/order-intake/dispatch', json('POST', {
-    expectedVersion: packing.version, boxIds: [], orderItemIds: [packing.orders[0].id],
-  }))).json();
-  const { date } = dispatched;
-  const result = await session.run(date + ' 출고 등록분을 로젠에 올릴 파일로 줘.', [
-    tool('get_logen_export', { date }),
+  for (const [registeredAt, productOrderId] of [[morning, ids[0]], [afternoon, ids[1]]]) {
+    t.mock.timers.setTime(Date.parse(registeredAt));
+    const packing = await (await session.web('/api/order-intake/packing')).json();
+    await session.web('/api/order-intake/dispatch', json('POST', { expectedVersion: packing.version,
+      boxIds: [], orderItemIds: [packing.orders.find(order => order.productOrderId === productOrderId).id],
+    }));
+  }
+  const result = await session.run(date + ' 로젠에 올릴 오전·오후 출고 파일을 따로 주고 날짜 전체 파일 링크도 줘.', [
+    tool('get_shipping_board', { date, batchId: null, registeredAt: null, search: null }),
     result => {
-      assert.deepEqual(result, { ok: true, date, boxCount: 1, display: `로젠 등록 파일 · ${date} · 1상자`,
+      assert.deepEqual(result.dispatchJobs.map(job => job.registeredAt), [afternoon, morning]);
+      return tool('get_logen_export', { date, registeredAt: result.dispatchJobs[1].registeredAt });
+    },
+    result => {
+      assert.equal(result.boxCount, 1);
+      assert.deepEqual(result.webTarget, { page: 'logen-export', date, registeredAt: morning });
+      return tool('get_logen_export', { date, registeredAt: afternoon });
+    },
+    result => {
+      assert.equal(result.boxCount, 1);
+      assert.deepEqual(result.webTarget, { page: 'logen-export', date, registeredAt: afternoon });
+      return tool('get_logen_export', { date, registeredAt: null });
+    },
+    result => {
+      assert.deepEqual(result, { ok: true, date, boxCount: 2, display: `로젠 등록 파일 · ${date} · 2상자`,
         webTarget: { page: 'logen-export', date } });
-      return '출고 등록한 1상자를 확인했습니다.';
+      return '오전·오후 각 1상자와 날짜 전체 2상자를 확인했습니다.';
     },
   ]);
   assert.deepEqual(session.calls.filter(call => call.route === '/api/shipping/logen-export'), [
+    { route: '/api/shipping/logen-export', method: 'GET', format: 'summary', registeredAt: morning, status: 200 },
+    { route: '/api/shipping/logen-export', method: 'GET', format: 'summary', registeredAt: afternoon, status: 200 },
     { route: '/api/shipping/logen-export', method: 'GET', format: 'summary', status: 200 },
   ]);
-  assert.match(result.content, /출고 등록한 1상자를 확인했습니다/);
-  assert.ok(result.content.includes(`[로젠 등록 파일 받기](https://system0.example/api/shipping/logen-export?date=${date})`));
+  assert.match(result.content, /오전·오후 각 1상자와 날짜 전체 2상자를 확인했습니다/);
+  const links = [...result.content.matchAll(/\]\((https:\/\/system0\.example\/api\/shipping\/logen-export\?[^)]+)\)/g)]
+    .map(match => new URL(match[1]));
+  assert.equal(links.length, 3);
+  for (const [registeredAt, expected] of [[morning, ids.slice(0, 1)], [afternoon, ids.slice(1)], [null, ids]]) {
+    const link = links.find(value => value.searchParams.get('registeredAt') === registeredAt);
+    assert.ok(link);
+    assert.equal(link.searchParams.get('date'), date);
+    const file = await session.web(link.pathname + link.search);
+    const workbook = XLSX.read(Buffer.from(await file.arrayBuffer()), { type: 'buffer' });
+    const [, ...rows] = XLSX.utils.sheet_to_json(workbook.Sheets.rus00, { header: 1 });
+    assert.deepEqual(rows.map(row => row[15]), expected);
+  }
   assert.equal(result.files, undefined);
   assert.doesNotMatch(JSON.stringify(session.modelRequests), /가상 101호|01234/);
 });

@@ -8,9 +8,9 @@ const setupEnd = source.indexOf("$('previous-month').addEventListener(");
 assert.ok(setupEnd > 0);
 const settle = () => new Promise(resolve => setImmediate(resolve));
 function deferred() { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; }
-function harness(apiStub, document) {
+function harness(apiStub, document, globals = {}) {
   const rendered = [], calendars = [], notifications = [];
-  const context = vm.createContext({ console, URLSearchParams, apiStub, rendered, calendars, notifications, document });
+  const context = vm.createContext({ console, URLSearchParams, apiStub, rendered, calendars, notifications, document, ...globals });
   vm.runInContext(source.slice(0, setupEnd), context);
   vm.runInContext(`
     selectedDate = '2026-11-14'; calendarMonth = '2026-11';
@@ -100,6 +100,38 @@ test('작업 목록에서 기존 파일·등록 출고·전체를 각각 선택�
     assert.deepEqual(Object.fromEntries(new URL(requests.at(-1), 'http://test').searchParams), { date: '2026-11-14', ...query });
     assert.deepEqual(pressed(), [title]);
   }
+});
+
+test('로젠 다운로드는 표시 중인 등록 작업의 시각을 보내고 전체 작업에서만 날짜 전체를 받는다', async () => {
+  const date = '2026-11-14', registeredAt = '2026-11-14T06:58:00.000Z';
+  const filename = '로젠_업로드_2026-11-14_155800-000.xlsx', calls = [], downloads = [];
+  const button = { textContent: '로젠 업로드 엑셀 다운로드' };
+  const document = {
+    getElementById: () => button, body: { append() {} },
+    createElement: () => ({ click() { downloads.push(this.download); }, remove() {} }),
+  };
+  const h = harness(async route => ({ ...boardFor(route), registered: { boxCount: 5 } }), document, {
+    URL, AbortSignal, registeredAt, setTimeout: callback => callback(),
+    fetch: async route => {
+      const params = Object.fromEntries(new URL(route, 'http://test').searchParams);
+      calls.push(params);
+      return new Response(new Blob(['workbook']), { headers: {
+        'content-disposition': "attachment; filename*=UTF-8''" + encodeURIComponent(params.registeredAt ? filename : '로젠_업로드_2026-11-14.xlsx'),
+      } });
+    },
+  });
+  h.run('selectJob({ registeredAt })'); await settle();
+  await h.run('downloadLogenWorkbook()');
+
+  h.run("selectedRegisteredAt = '2026-11-14T02:14:00.000Z'");
+  await h.run('downloadLogenWorkbook()');
+
+  h.run('selectJob({ batchId: 7 })'); await settle();
+  await h.run('downloadLogenWorkbook()');
+  h.run('selectJob()'); await settle();
+  await h.run('downloadLogenWorkbook()');
+  assert.deepEqual(calls, [{ date, registeredAt }, { date }]);
+  assert.deepEqual(downloads, [filename, '로젠_업로드_2026-11-14.xlsx']);
 });
 
 test('달력이 늦어도 월 이동을 막지 않고 이전 월 응답으로 현재 달력을 덮어쓰지 않는다', async () => {

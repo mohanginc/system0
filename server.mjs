@@ -407,9 +407,10 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
       return response.status(409).json({ error: '네이버 취소 상태를 확인 중입니다. 확인 결과가 나온 뒤 로젠 엑셀을 받아 주세요.' });
     }
     try {
-      const output = logenExport(db, request.query.date, request.query.format);
-      if (request.query.format === 'summary') return response.json(output);
-      audit.scope(request, { dispatchBoxIds: output.boxIds });
+      const { date, format, registeredAt } = request.query;
+      const output = logenExport(db, date, format, registeredAt);
+      if (format === 'summary') return response.json(output);
+      audit.scope(request, { dispatchBoxIds: output.boxIds, ...(registeredAt ? { details: { registeredAt } } : {}) });
       response.attachment(output.filename).type(output.contentType).send(output.buffer);
     } catch (error) {
       if (error.status === 404 || error.status === 409) return response.status(error.status).json({ error: error.message });

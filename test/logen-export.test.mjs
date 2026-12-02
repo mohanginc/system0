@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import * as XLSX from 'xlsx';
 import { collectOrderIntake } from '../lib/order-intake.mjs';
 import { getOrderPacking, registerOrderDispatch, reviseOrderPacking } from '../lib/order-packing.mjs';
+import { listWorkAuditByRequest } from '../lib/work-audit.mjs';
 import { createApp } from '../server.mjs';
 
 const headings = ['송화주', '핸드폰', '전화번호', '주소', '선착불', '원상품명', '비고', '우편번호', '수량',
@@ -83,4 +84,77 @@ test('로젠 다운로드는 rus00 시트 형식으로 확정 상자만 출력�
   const blocked = await fetch(url);
   assert.equal(blocked.status, 409);
   assert.match((await blocked.json()).error, /전화번호/);
+});
+
+test('같은 날 오전·오후 작업의 로젠 엑셀은 각각 출고 가능한 상자만 담고 날짜 전체 파일도 유지한다', async t => {
+  const date = '2026-12-01', morning = date + 'T00:27:00.000Z', afternoon = date + 'T06:02:01.123Z';
+  t.mock.timers.enable({ apis: ['Date'], now: new Date(morning) });
+  const names = ['오전 정상', '오전 취소', '오후 정상 A', '오후 정상 B'];
+  const orders = names.map((name, index) => order(index + 1, name, 1, { shippingAddress: { ...address, name } }));
+  const canceledId = orders[1].productOrderId;
+  const naver = {
+    listNewOrders: async () => ({ orders }),
+    queryProductOrders: async ids => ids.map(productOrderId => productOrderId === canceledId
+      ? { productOrderId, orderId, status: 'CANCELED', claimStatus: 'CANCEL_DONE', remainQuantity: 0 }
+      : { productOrderId, orderId, status: 'PAYED', remainQuantity: 1 }),
+  };
+  const app = createApp({ databasePath: ':memory:', naver, apiKey: '', client: null, discordConfig: null });
+  const server = await new Promise(resolve => { const listener = app.listen(0, '127.0.0.1', () => resolve(listener)); });
+  const db = app.locals.db;
+  t.after(async () => { await new Promise(resolve => server.close(resolve)); db.close(); });
+  const shipping = 'http://127.0.0.1:' + server.address().port + '/api/shipping/';
+
+  await collectOrderIntake(db, { naver });
+  function register(selected) {
+    const packing = getOrderPacking(db), ids = new Set(selected.map(item => item.productOrderId));
+    registerOrderDispatch(db, { expectedVersion: packing.version, boxIds: [],
+      orderItemIds: packing.orders.filter(item => ids.has(item.productOrderId)).map(item => item.id) });
+  }
+  register(orders.slice(0, 2));
+  t.mock.timers.setTime(Date.parse(afternoon));
+  register(orders.slice(2));
+  const check = await fetch(shipping + 'cancellations/check', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ date }),
+  });
+  assert.equal(check.status, 200);
+  const { board } = await check.json();
+  assert.deepEqual(board.dispatchJobs, [{ registeredAt: afternoon, boxCount: 2 }, { registeredAt: morning, boxCount: 2 }]);
+  assert.equal(board.registered.canceledBoxCount, 1);
+
+  const url = shipping + 'logen-export?date=' + date;
+  const references = new Map();
+  for (const [registeredAt, expected, suffix] of [
+    [morning, [names[0]], '_092700-000'],
+    [afternoon, names.slice(2), '_150201-123'],
+    [null, [names[0], ...names.slice(2)], ''],
+  ]) {
+    const exportUrl = registeredAt ? url + '&registeredAt=' + encodeURIComponent(registeredAt) : url;
+    const filename = '로젠_업로드_' + date + suffix + '.xlsx';
+    const summary = await fetch(exportUrl + '&format=summary');
+    assert.equal(summary.status, 200);
+    assert.deepEqual(await summary.json(), { date, boxCount: expected.length, filename });
+    const response = await fetch(exportUrl);
+    assert.equal(response.status, 200);
+    assert.equal(decodeURIComponent(response.headers.get('content-disposition').split("filename*=UTF-8''")[1]), filename);
+    const workbook = XLSX.read(Buffer.from(await response.arrayBuffer()), { type: 'buffer' });
+    const [header, ...rows] = XLSX.utils.sheet_to_json(workbook.Sheets.rus00, { header: 1, raw: true });
+    assert.deepEqual(header, headings);
+    assert.deepEqual(rows.map(row => row[0]).sort(), expected);
+    const [event] = listWorkAuditByRequest(db, response.headers.get('x-request-id'));
+    assert.equal(event.details.registeredAt ?? null, registeredAt);
+    assert.deepEqual(event.targets.map(target => target.productOrderId).sort(),
+      orders.filter(item => expected.includes(item.sourcePayload.content.productOrder.shippingAddress.name))
+        .map(item => item.productOrderId).sort());
+    for (const row of rows) {
+      if (registeredAt) references.set(row[0], row[13]);
+      else assert.equal(row[13], references.get(row[0]), '같은 상자는 전체 파일에서도 같은 주문번호를 사용합니다.');
+    }
+  }
+
+  for (const invalid of ['bad', '2026-12-02T00:27:00.000Z', date + 'T00:27:00.001Z']) {
+    const response = await fetch(url + '&registeredAt=' + encodeURIComponent(invalid));
+    assert.equal(response.status, 400);
+    const [event] = listWorkAuditByRequest(db, response.headers.get('x-request-id'));
+    assert.deepEqual(event.targets, []);
+  }
 });

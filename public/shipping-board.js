@@ -13,6 +13,8 @@ const formatTime = value => new Date(value).toLocaleString('ko-KR', { timeZone: 
 const invoiceState = state => ['unavailable', 'pending', 'complete'].includes(state) ? state : 'unavailable';
 const registeredTotal = entry => entry?.totalBoxCount ?? entry?.boxCount ?? 0;
 const allJobsSelected = () => selectedBatchId === null && selectedRegisteredAt === null;
+const canDownloadLogen = () => selectedBatchId === null && boardData?.selectedBatchId === null && boardData.date === selectedDate
+  && (boardData.selectedRegisteredAt ?? null) === selectedRegisteredAt && boardData.registered?.boxCount > 0;
 const jobTime = (value, hour12 = false, detail = {}) => new Date(value).toLocaleTimeString('ko-KR', {
   timeZone: 'Asia/Seoul', hour: hour12 ? 'numeric' : '2-digit', minute: '2-digit', hour12, ...detail,
 });
@@ -192,7 +194,7 @@ function renderBoard(data) {
   for (const group of data.groups) groups.append(renderGroup(group, open.has(group.key)));
   $('shipment-groups').replaceChildren(groups);
   $('registered-section').hidden = !totalRegistered;
-  $('logen-export-button').hidden = !allJobsSelected() || !registered?.boxCount;
+  $('logen-export-button').hidden = !canDownloadLogen();
   $('check-cancellations-button').hidden = !allJobsSelected() || !registered?.naverBoxCount;
   const dispatchLabels = dispatchStatusLabels(registered);
   $('registered-count').textContent = dispatchLabels.length
@@ -267,12 +269,14 @@ async function refreshPreview() {
   } finally { setBusy(false); }
 }
 async function downloadLogenWorkbook() {
-  if (busy || mode !== 'confirmed' || !allJobsSelected() || boardData?.date !== selectedDate || !boardData?.registered?.boxCount) return;
-  const date = boardData.date, button = $('logen-export-button'), label = button.textContent;
+  if (busy || mode !== 'confirmed' || !canDownloadLogen()) return;
+  const { date, selectedRegisteredAt: registeredAt } = boardData;
+  const button = $('logen-export-button'), label = button.textContent;
   setBusy(true); message('');
   button.textContent = '엑셀 준비 중…';
   try {
     const query = new URLSearchParams({ date });
+    if (registeredAt) query.set('registeredAt', registeredAt);
     const response = await fetch(`/api/shipping/logen-export?${query}`, { cache: 'no-store', signal: AbortSignal.timeout(30000) });
     if (!response.ok) {
       const error = await response.json().catch(() => ({}));
@@ -280,7 +284,8 @@ async function downloadLogenWorkbook() {
     }
     const disposition = response.headers.get('content-disposition') || '';
     const encoded = disposition.match(/filename\*=UTF-8''([^;]+)/i);
-    const filename = encoded ? decodeURIComponent(encoded[1]) : `로젠_업로드_${date}.xlsx`;
+    const jobSuffix = registeredAt ? `_${jobTime(registeredAt, false, { second: '2-digit' }).replaceAll(':', '')}-${registeredAt.slice(20, 23)}` : '';
+    const filename = encoded ? decodeURIComponent(encoded[1]) : `로젠_업로드_${date}${jobSuffix}.xlsx`;
     const link = element('a'), url = URL.createObjectURL(await response.blob());
     link.href = url; link.download = filename;
     document.body.append(link); link.click(); link.remove();
