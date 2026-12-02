@@ -6,6 +6,7 @@ import vm from 'node:vm';
 const read = name => readFileSync(new URL('../public/' + name, import.meta.url), 'utf8');
 const packingSource = read('order-packing.js').replace(/^export /gm, '');
 const intakeSource = read('order-intake.js').replace(/^import .*\n/, '');
+const isChannelHeading = row => row.classList.contains('intake-channel-row');
 
 class Node {
   constructor(tagName) {
@@ -61,11 +62,12 @@ function render(orders, boxes, { packingOrders = orders, scopeOrderIds, dispatch
     ${intakeSource.slice(0, end)}
     ordersData = { orders, dispatchBoxes, summary: {} };
     editor.setState({ orders: packingOrders, boxes }, scopeOrderIds);`, context);
-  return { rows: get('intake-rows').children, count: get('row-count').textContent, get,
+  const readOrders = () => get('intake-rows').children.filter(row => !isChannelHeading(row));
+  return { rows: readOrders(), count: get('row-count').textContent, get, readOrders,
     rerender(nextOrders) {
       context.nextOrders = nextOrders;
       vm.runInContext('ordersData = { ...ordersData, orders: nextOrders }; renderOrders();', context);
-      return get('intake-rows').children;
+      return readOrders();
     } };
 }
 
@@ -104,6 +106,42 @@ test('분리배송은 상자별 수량과 그룹을 표시하며 주문 건수�
   assert.ok(combined[1].classList.contains('pack-group-end'));
 });
 
+test('네이버와 쿠팡 주문을 순서대로 묶고 여러 채널의 합배송과 수동 취소를 함께 표시한다', () => {
+  const manuallyCanceled = { ...order(1, 2, 2), manuallyCanceled: true };
+  const marketCanceled = { ...order(2, 0, 0), state: 'closed', canceled: true };
+  const coupang = { ...order(3, 1, 0), provider: 'coupang', orderId: 'test-order-3' };
+  const naverInMixedBox = order(4, 1, 1);
+  const coupangInMixedBox = { ...order(5, 1, 1), provider: 'coupang', orderId: 'test-order-5' };
+  const orders = [coupang, coupangInMixedBox, marketCanceled, manuallyCanceled, naverInMixedBox];
+  const { count, get, rerender } = render(orders, [box(11, [1, 1]), box(12, [1, 1]), box(13, [4, 1], [5, 1])]);
+  const all = get('intake-rows').children;
+  const headings = all.filter(isChannelHeading);
+  assert.equal(count, '5건');
+  assert.deepEqual(headings.map(row => row.textContent.trim().replace(/^[NC]\s+/, '')), ['네이버', '쿠팡', '여러 판매채널 합배송']);
+  assert.deepEqual(headings.slice(0, 2).map(row =>
+    descendants(row, el => el.classList.contains('intake-channel-icon'))[0]?.textContent), ['N', 'C']);
+
+  const naverRows = all.slice(all.indexOf(headings[0]) + 1, all.indexOf(headings[1]));
+  const split = orderRows(naverRows, 1);
+  assert.equal(split.length, 2);
+  assert.ok(split[0].classList.contains('pack-group-start') && split[1].classList.contains('pack-group-end'));
+  assert.ok(split.every(row => row.classList.contains('intake-manual-canceled')));
+  assert.ok(!orderRows(naverRows, 2)[0].classList.contains('intake-manual-canceled'));
+
+  const coupangRows = all.slice(all.indexOf(headings[1]) + 1, all.indexOf(headings[2]));
+  assert.equal(coupangRows.length, 1);
+  assert.equal(orderRows(coupangRows, 3).length, 1);
+  const mixed = all.slice(all.indexOf(headings[2]) + 1);
+  assert.equal(mixed.length, 2);
+  assert.ok(mixed.every(row => row.classList.contains('pack-group-combined')));
+  assert.ok(mixed[0].classList.contains('pack-group-start') && mixed[1].classList.contains('pack-group-end'));
+  assert.equal(orderRows(mixed, 4).length, 1);
+  assert.equal(orderRows(mixed, 5).length, 1);
+
+  const restored = rerender(orders.map(item => item === manuallyCanceled ? { ...item, manuallyCanceled: false } : item));
+  assert.ok(orderRows(restored, 1).every(row => !row.classList.contains('intake-manual-canceled')));
+});
+
 test('목록에서 이름만 저장하고 취소 또는 저장 충돌을 행에서 처리한다', async () => {
   let saved = { ...order(1, 1, 0), reviewVersion: '2', productName: '주문 원본 상품명', manualSkuBarcode: '0000000000000' };
   const writes = [];
@@ -120,8 +158,8 @@ test('목록에서 이름만 저장하고 취소 또는 저장 충돌을 행에�
     } else assert.match(route, /^\/api\/order-intake\?view=management$/);
     return { ok: true, json: async () => ({ orders: [saved], summary: {} }) };
   };
-  const { get } = render([saved], [], { fetch: api });
-  const cell = () => get('intake-rows').children[0].cells[2];
+  const { readOrders } = render([saved], [], { fetch: api });
+  const cell = () => readOrders()[0].cells[2];
   const find = (parent, css) => descendants(parent, node => node.classList.contains(css))[0];
   const [summary, meta] = cell().children;
   assert.ok(summary.classList.contains('intake-name-summary'));
@@ -149,7 +187,7 @@ test('목록에서 이름만 저장하고 취소 또는 저장 충돌을 행에�
   await form.listeners.submit({ preventDefault() {} });
   assert.deepEqual(writes, [{ route: '/api/order-intake/orders/1', body: { cleanedName: '수정된 제품명', expected: '2' } }]);
   assert.match(cell().textContent, /수정된 제품명.*0000000000000/);
-  assert.match(get('intake-rows').children[0].cells[1].textContent, /주문 원본 상품명/);
+  assert.match(readOrders()[0].cells[1].textContent, /주문 원본 상품명/);
   assert.equal(find(cell(), 'intake-name-editor'), undefined);
 
   const stale = edit('보관할 편집 내용');

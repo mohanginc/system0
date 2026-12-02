@@ -8,6 +8,8 @@ const collectedAt = value => new Intl.DateTimeFormat('ko-KR', {
 const paidDate = value => new Intl.DateTimeFormat('ko-KR', { timeZone: 'Asia/Seoul', dateStyle: 'medium' }).format(new Date(value));
 const koreaToday = () => new Date(Date.now() + 9 * 60 * 60 * 1000).toISOString().slice(0, 10);
 const providerNames = { naver: '네이버', coupang: '쿠팡' };
+const providerIcons = { naver: 'N', coupang: 'C' };
+const mixedChannels = Symbol('mixed channels');
 const deliveryFields = {
   recipient: 'delivery-recipient', phone: 'delivery-phone', baseAddress: 'delivery-base-address',
   detailedAddress: 'delivery-detailed-address', postalCode: 'delivery-postal-code', memo: 'delivery-memo',
@@ -199,12 +201,42 @@ function ordersByBox(orders, boxes) {
       group.push({ ...entry, kind: 'combined' });
     }
   }
-  return groups.flatMap(group => {
+  return groups.map(group => {
     const firstActive = group.findIndex(({ assigned }) => !assigned[0]?.box.dispatched);
     return group.map((entry, index) => ({ ...entry, first: index === 0, last: index === group.length - 1,
       reviewHere: entry.kind !== 'split' || index === firstActive,
       orderActionHere: entry.kind !== 'split' || index === Math.max(0, firstActive) }));
   });
+}
+
+function ordersByChannel(orders, boxes, fallbackProvider) {
+  const providerFor = order => order.provider || (fallbackProvider === 'all' ? '' : fallbackProvider) || '';
+  const priority = channel => channel === 'naver' ? 0 : channel === 'coupang' ? 1 : channel === mixedChannels ? 3 : 2;
+  const channels = new Map();
+  for (const group of ordersByBox(orders, boxes)) {
+    const provider = providerFor(group[0].order);
+    const channel = group.every(entry => providerFor(entry.order) === provider) ? provider : mixedChannels;
+    if (!channels.has(channel)) channels.set(channel, []);
+    channels.get(channel).push(...group);
+  }
+  return [...channels].sort(([left], [right]) => priority(left) - priority(right))
+    .flatMap(([channel, entries]) => entries.map((entry, index) => ({ ...entry, channel, startsChannel: index === 0 })));
+}
+
+function channelHeading(channel, columnCount) {
+  const row = element('tr', '', 'intake-channel-row'), cell = element('th', '');
+  cell.colSpan = columnCount;
+  const heading = element('div', '', 'intake-channel-heading');
+  if (Object.hasOwn(providerIcons, channel)) {
+    const icon = element('span', providerIcons[channel], `intake-channel-icon intake-channel-icon-${channel}`);
+    icon.setAttribute('aria-hidden', 'true');
+    heading.append(icon);
+  }
+  const label = channel === mixedChannels ? '여러 판매채널 합배송' : providerNames[channel] || channel || '기타 판매채널';
+  heading.append(element('strong', label));
+  cell.append(heading);
+  row.append(cell);
+  return row;
 }
 
 function renderOrders() {
@@ -224,8 +256,11 @@ function renderOrders() {
   const historicalBoxes = dispatchBoxes.map(box => ({ ...box, dispatched: true,
     title: box.packingBoxId == null ? `출고 상자 ${box.id}` : `상자 ${box.packingBoxId}` }));
   const boxes = [...historicalBoxes, ...editor.visibleBoxes().filter(box => !retiredIds.has(box.id))];
-  for (const { order, assigned, kind, first, last, reviewHere, orderActionHere, hasHistory, quantity } of ordersByBox(orders, boxes)) {
+  for (const { order, assigned, kind, first, last, reviewHere, orderActionHere, hasHistory, quantity, channel, startsChannel }
+    of ordersByChannel(orders, boxes, ordersData.provider)) {
+    if (startsChannel) rows.append(channelHeading(channel, headers.length));
     const row = document.createElement('tr');
+    if (order.manuallyCanceled) row.classList.add('intake-manual-canceled');
     if (kind) {
       row.classList.add('pack-group', `pack-group-${kind}`);
       if (first) row.classList.add('pack-group-start');
