@@ -99,10 +99,16 @@ test('수집은 원본과 상품 금액을 기록하고 재수집·부분취소�
   assert.equal(review.groups[0].skuBarcode, barcode);
   assert.equal(review.orders[0].cost.totalCost, 18000);
   await json(reviewPath, body('PATCH', { cleanedName: '오래된 이름', expected: order.reviewVersion }), 409);
+  const editedName = '목록에서 바꾼 상품명';
+  const { orders: [edited] } = await json(reviewPath, body('PATCH', { cleanedName: editedName, expected: review.orders[0].reviewVersion }));
+  assert.equal(edited.cleanedName, editedName);
+  assert.equal(edited.manualSkuBarcode, barcode);
+  assert.equal(edited.productName, order.productName);
+  assert.equal(edited.optionName, order.optionName);
   await json(costs, body('POST', { effectiveDate: '2026-11-15', unitCostKrw: 10000 }), 201);
   const again = await collect();
   assert.equal(again.collection.unchanged, 1);
-  assert.equal(again.orders[0].cleanedName, '직원 검수 상품');
+  assert.equal(again.orders[0].cleanedName, editedName);
   assert.equal(again.orders[0].cost.unitCost, 9000);
   phase = 'partial';
   time += 1000;
@@ -118,7 +124,7 @@ test('수집은 원본과 상품 금액을 기록하고 재수집·부분취소�
   assert.equal((await collect()).summary.quantity, 0);
   assert.equal(db.prepare('SELECT state FROM order_intake_items').get().state, 'closed');
   assert.equal(db.prepare('SELECT count(*) AS count FROM order_intake_snapshots').get().count, 3);
-  assert.equal(db.prepare('SELECT count(*) AS count FROM order_intake_reviews').get().count, 1);
+  assert.equal(db.prepare('SELECT count(*) AS count FROM order_intake_reviews').get().count, 2);
 });
 
 test('상품명 정리 실패 후 같은 주문을 다시 읽지 않고 정리하며 조회 실패가 이전 저장을 덮지 않는다', async t => {

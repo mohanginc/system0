@@ -12,7 +12,7 @@ const deliveryFields = {
   recipient: 'delivery-recipient', phone: 'delivery-phone', baseAddress: 'delivery-base-address',
   detailedAddress: 'delivery-detailed-address', postalCode: 'delivery-postal-code', memo: 'delivery-memo',
 };
-let busy = false, reviewedOrder = null, editedDelivery = null, ordersData = null, activeSearch = '', dispatchNavigation = false;
+let busy = false, editedName = null, barcodeOrder = null, editedDelivery = null, ordersData = null, activeSearch = '', dispatchNavigation = false;
 const editor = createPackingEditor({ api, isBusy: () => busy, setBusy, message, renderOrders, reloadOrders: () => loadOrders(),
   onDispatch: () => { dispatchNavigation = true; } });
 
@@ -46,7 +46,7 @@ function setBusy(value, collectLabel = '네이버 주문 가져오기') {
   busy = value;
   $('intake-results').setAttribute('aria-busy', String(value));
   $('collect-button').textContent = collectLabel;
-  for (const control of document.querySelectorAll('.intake-heading button, .intake-heading input, .intake-heading select, #intake-search button, #intake-search input, #retry-button, #order-review button, #order-review input, #order-review select, #order-delivery button, #order-delivery input, #order-delivery textarea, .intake-cancel, .intake-order-actions .item-delete')) {
+  for (const control of document.querySelectorAll('.intake-heading button, .intake-heading input, .intake-heading select, #intake-search button, #intake-search input, #retry-button, #order-review button, #order-review select, #order-delivery button, #order-delivery input, #order-delivery textarea, .intake-name-edit, .intake-name-editor input, .intake-name-editor button, .intake-order-actions button')) {
     control.disabled = value;
   }
   editor.syncControls();
@@ -69,6 +69,103 @@ function orderStatus(order) {
   if (!order.skuBarcode) return ['바코드 없음', 'attention'];
   if (order.namingStatus === 'attention') return ['상품명 확인 필요', 'attention'];
   return order.namingStatus === 'confirmed' ? ['검수 완료', 'confirmed'] : ['정리 완료', 'confirmed'];
+}
+
+function openNameEdit(order) {
+  if (!canUpdateOrders()) return;
+  if (editedName && editedName.value !== editedName.original && !window.confirm('저장하지 않은 상품명이 있습니다. 다른 주문을 수정할까요?')) return;
+  const original = order.cleanedName || '';
+  editedName = { id: order.id, expected: order.reviewVersion, original, value: original, error: '' };
+  renderOrders();
+  $(`intake-name-${order.id}`)?.focus();
+}
+
+function closeNameEdit(id) {
+  if (busy) return;
+  editedName = null;
+  renderOrders();
+  $(`intake-name-edit-${id}`)?.focus();
+}
+
+function renderOrderName(cell, order, number, editable) {
+  const draft = editable && editedName?.id === order.id ? editedName : null;
+  if (draft) {
+    const form = element('form', '', 'intake-name-editor');
+    const input = element('input', '', 'intake-name-input');
+    input.id = `intake-name-${order.id}`;
+    input.type = 'text';
+    input.value = draft.value;
+    input.maxLength = 500;
+    input.autocomplete = 'off';
+    input.required = true;
+    input.disabled = busy;
+    input.setAttribute('aria-label', `${number} 정리된 제품명`);
+    const error = element('small', draft.error, 'intake-name-error');
+    error.id = `intake-name-error-${order.id}`;
+    error.hidden = !draft.error;
+    error.setAttribute('role', 'alert');
+    input.setAttribute('aria-describedby', error.id);
+    input.addEventListener('input', () => {
+      draft.value = input.value;
+      draft.error = '';
+      error.hidden = true;
+    });
+    form.addEventListener('keydown', event => {
+      if (event.key !== 'Escape' || event.isComposing) return;
+      event.preventDefault();
+      closeNameEdit(order.id);
+    });
+    const controls = element('div', '', 'intake-name-controls');
+    const save = element('button', '저장', 'primary'), cancel = element('button', '취소');
+    save.type = 'submit';
+    cancel.type = 'button';
+    save.disabled = cancel.disabled = busy;
+    cancel.addEventListener('click', () => closeNameEdit(order.id));
+    controls.append(save, cancel);
+    form.append(input, controls, error);
+    form.addEventListener('submit', event => {
+      event.preventDefault();
+      return saveOrderName(draft);
+    });
+    cell.append(form);
+  } else {
+    const summary = element('div', '', 'intake-name-summary');
+    summary.append(element('strong', order.cleanedName || '—', 'intake-cleaned-product'));
+    if (editable) {
+      const edit = element('button', order.cleanedName ? '수정' : '입력', 'intake-name-edit');
+      edit.id = `intake-name-edit-${order.id}`;
+      edit.type = 'button';
+      edit.disabled = busy;
+      edit.setAttribute('aria-label', `${number} 정리된 제품명 ${edit.textContent}`);
+      edit.addEventListener('click', () => openNameEdit(order));
+      summary.append(edit);
+    }
+    cell.append(summary);
+  }
+  if (order.skuBarcode) cell.append(element('small', order.skuBarcode, 'sku-barcode'));
+}
+
+function renderOrderActions(status, order, number, actions) {
+  const menu = element('details', '', 'intake-order-actions');
+  menu.setAttribute('name', 'intake-order-actions');
+  const toggle = element('summary', '주문 작업', 'intake-actions-toggle');
+  toggle.setAttribute('aria-label', `${number} 주문 작업`);
+  toggle.addEventListener('click', event => { if (busy) event.preventDefault(); });
+  const list = element('div', '', 'intake-action-list');
+  for (const { label, run, danger } of actions) {
+    const button = element('button', label, danger ? 'intake-action intake-action-danger item-delete' : 'intake-action');
+    button.type = 'button';
+    button.disabled = busy;
+    button.setAttribute('aria-label', `${number} ${label}`);
+    button.addEventListener('click', () => {
+      menu.open = false;
+      toggle.focus();
+      return run(order);
+    });
+    list.append(button);
+  }
+  menu.append(toggle, list);
+  status.append(menu);
 }
 
 function ordersByBox(orders, boxes) {
@@ -145,6 +242,8 @@ function renderOrders() {
     const provider = order.provider || ordersData.provider, number = orderNumber(order);
     const source = row.insertCell(), packingOrder = editor.order(order.id);
     const packingCurrent = order.state !== 'pending' || packingOrder?.quantity === order.quantity;
+    const canReview = reviewHere && !dispatched && packingCurrent && order.state !== 'closed'
+      && !order.manuallyCanceled && order.quantity > 0 && order.reviewVersion != null;
     if (kind && first) source.append(element('span', split ? '분리배송' : '합배송', split ? 'pack-kind pack-kind-split' : 'pack-kind'));
     const meta = element('div', '', 'intake-order-meta');
     meta.append(element('strong', providerNames[provider] || provider || '—'), element('small', number, 'intake-order-number'));
@@ -172,8 +271,7 @@ function renderOrders() {
     original.textContent = order.productName || order.originalName;
     if (order.optionName) original.append(element('small', order.optionName));
     const cleaned = row.insertCell();
-    cleaned.append(element('strong', order.cleanedName || '—', 'intake-cleaned-product'));
-    if (order.skuBarcode) cleaned.append(element('small', order.skuBarcode, 'sku-barcode'));
+    renderOrderName(cleaned, order, number, canReview);
     const quantityCell = row.insertCell();
     quantityCell.classList.add('intake-quantity');
     quantityCell.textContent = `${count(quantity ?? (dispatched ? order.registeredQuantity : order.quantity))}개`;
@@ -188,44 +286,12 @@ function renderOrders() {
     status.append(labels);
     if (registered && !dispatched && reviewHere) status.append(element('small', `등록 ${count(order.registeredQuantity)}개 · 남음 ${count(order.quantity)}개`));
     if (!dispatched && order.namingNote) status.append(element('small', order.namingNote));
-    const canReview = reviewHere && !dispatched && packingCurrent && order.state !== 'closed' && !order.manuallyCanceled && order.quantity > 0;
-    const canCancel = orderActionHere && order.canManuallyCancel;
-    const canDelete = orderActionHere && order.reviewVersion != null;
-    if (canReview || canCancel || canDelete) {
-      const actions = element('div', '', 'intake-order-actions');
-      if (canReview) {
-        const review = element('button', '검수', 'intake-edit');
-        review.type = 'button';
-        review.setAttribute('aria-label', `${number} 상품주문 검수`);
-        review.addEventListener('click', () => openReview(order));
-        actions.append(review);
-      }
-      if (canReview && order.canEditDelivery) {
-        const delivery = element('button', split || box?.canEditDelivery ? '주문 배송 정보' : '배송 정보', 'intake-edit');
-        delivery.type = 'button';
-        delivery.setAttribute('aria-label', `${number} 배송 정보 수정`);
-        delivery.addEventListener('click', () => openDelivery(order));
-        actions.append(delivery);
-      }
-      if (canCancel) {
-        const action = order.manuallyCanceled ? '취소 되돌리기' : '수동 취소';
-        const cancel = element('button', action, 'intake-edit intake-cancel');
-        cancel.type = 'button';
-        cancel.disabled = busy;
-        cancel.setAttribute('aria-label', `${number} ${action}`);
-        cancel.addEventListener('click', () => saveCancellation(order));
-        actions.append(cancel);
-      }
-      if (canDelete) {
-        const remove = element('button', '삭제', 'delete-button item-delete');
-        remove.type = 'button';
-        remove.disabled = busy;
-        remove.setAttribute('aria-label', `${number} 상품주문 삭제`);
-        remove.addEventListener('click', () => deleteOrder(order));
-        actions.append(remove);
-      }
-      status.append(actions);
-    }
+    const actions = [];
+    if (canReview && order.canEditDelivery) actions.push({ label: split || box?.canEditDelivery ? '주문 배송 정보' : '배송 정보', run: openDelivery });
+    if (canReview) actions.push({ label: '바코드 연결', run: openBarcode });
+    if (orderActionHere && order.canManuallyCancel) actions.push({ label: order.manuallyCanceled ? '취소 되돌리기' : '수동 취소', run: saveCancellation });
+    if (orderActionHere && order.reviewVersion != null) actions.push({ label: '삭제', run: deleteOrder, danger: true });
+    if (actions.length) renderOrderActions(status, order, number, actions);
     const packing = row.insertCell();
     if (kind !== 'combined' && assigned.some(({ box }) => box.items.length > 1)) {
       packing.append(element('span', '합배송', 'pack-kind'));
@@ -330,15 +396,45 @@ async function runIntake(action, file) {
   } finally { setBusy(false); }
 }
 
-async function openReview(order) {
+async function saveOrderName(draft) {
+  if (editedName !== draft || !canUpdateOrders()) return;
+  const cleanedName = draft.value.trim();
+  if (!cleanedName) {
+    draft.error = '정리된 제품명을 입력해 주세요.';
+    renderOrders();
+    $(`intake-name-${draft.id}`)?.focus();
+    return;
+  }
+  setBusy(true);
+  message('');
+  try {
+    const data = await api(`/api/order-intake/orders/${draft.id}`, {
+      method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cleanedName, expected: draft.expected }),
+    });
+    const updated = data.orders.find(order => order.id === draft.id);
+    if (updated) ordersData.orders = ordersData.orders.map(order => order.id === updated.id ? { ...order, ...updated } : order);
+    editedName = null;
+    const refreshError = await refreshAfterWrite();
+    if (refreshError) editor.setState(null);
+    message(['상품명을 저장했습니다.', refreshError].filter(Boolean).join(' '), Boolean(refreshError));
+  } catch (error) {
+    draft.error = error.message;
+  } finally {
+    setBusy(false);
+    renderOrders();
+    $(editedName ? `intake-name-${draft.id}` : `intake-name-edit-${draft.id}`)?.focus();
+  }
+}
+
+async function openBarcode(order) {
   if (!canUpdateOrders()) return;
   setBusy(true);
   message('');
   try {
     const { products } = await api('/api/products');
-    reviewedOrder = order;
+    barcodeOrder = order;
     $('review-original').textContent = [order.productName || order.originalName, order.optionName, orderNumber(order)].filter(Boolean).join(' · ');
-    $('review-name').value = order.cleanedName || '';
     const automatic = order.skuBarcode && !order.manualSkuBarcode ? ` · ${order.skuBarcode}` : '';
     $('review-barcode').replaceChildren(new Option(`상품명으로 자동 연결${automatic}`, ''),
       ...products.map(product => new Option(`${product.barcode} · ${product.name}`, product.barcode)));
@@ -349,22 +445,20 @@ async function openReview(order) {
   $('order-review').showModal();
 }
 
-async function saveReview(event) {
+async function saveBarcode(event) {
   event.preventDefault();
-  if (busy || !reviewedOrder) return;
-  const cleanedName = $('review-name').value.trim();
-  if (!cleanedName) return;
+  if (busy || !barcodeOrder) return;
   const skuBarcode = $('review-barcode').value;
   setBusy(true);
   $('review-error').hidden = true;
   try {
-    await api(`/api/order-intake/orders/${reviewedOrder.id}`, {
+    await api(`/api/order-intake/orders/${barcodeOrder.id}`, {
       method: 'PATCH', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ cleanedName, skuBarcode, expected: reviewedOrder.reviewVersion }),
+      body: JSON.stringify({ skuBarcode, expected: barcodeOrder.reviewVersion }),
     });
     const packingError = await refreshAfterWrite();
     $('order-review').close();
-    message(`검수 내용을 저장했습니다.${packingError ? ` ${packingError}` : ''}`, Boolean(packingError));
+    message(`바코드 연결을 저장했습니다.${packingError ? ` ${packingError}` : ''}`, Boolean(packingError));
   } catch (error) { $('review-error').textContent = error.message; $('review-error').hidden = false; }
   finally { setBusy(false); }
 }
@@ -491,7 +585,7 @@ $('coupang-file').addEventListener('change', event => {
   if (file) runIntake('coupang', file);
 });
 $('retry-button').addEventListener('click', () => runIntake('normalize'));
-$('review-form').addEventListener('submit', saveReview);
+$('review-form').addEventListener('submit', saveBarcode);
 $('close-review').addEventListener('click', () => $('order-review').close());
 $('order-review').addEventListener('cancel', event => { if (busy) event.preventDefault(); });
 $('delivery-form').addEventListener('submit', saveDelivery);
