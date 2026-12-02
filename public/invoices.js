@@ -72,10 +72,14 @@ function refreshControls() {
     : exportable ? `등록용 엑셀 대상 ${count(exportable)}건` : '새로 등록할 주문이 없습니다.';
 }
 function setBusy(value) { busy = value; $('run-section').setAttribute('aria-busy', String(value)); refreshControls(); }
+function invoiceApiError(data, fallback) {
+  const message = data.error || fallback;
+  return new Error(data.requestId ? message + ' (요청 ID ' + data.requestId + ')' : message);
+}
 async function api(url, options = {}) {
   const response = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(options.method ? 300000 : 30000), ...options });
   const data = await response.json();
-  if (!response.ok) throw new Error(data.error || '송장 업무를 처리하지 못했습니다. 다시 시도해 주세요.');
+  if (!response.ok) throw invoiceApiError(data, '송장 업무를 처리하지 못했습니다. 다시 시도해 주세요.');
   return data;
 }
 function allowDiscard() { return !isDirty() || window.confirm('저장하지 않은 검토 내용이 있습니다. 변경 내용을 버리고 이동할까요?'); }
@@ -764,7 +768,7 @@ async function downloadRegistrationExcel() {
   try {
     const response = await fetch(`/api/invoices/${current.run.id}/file`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ mode: 'export', expectedVersion: current.viewVersion }), cache: 'no-store', signal: AbortSignal.timeout(60000) });
-    if (!response.ok) { const data = await response.json(); throw new Error(data.error || '엑셀을 만들지 못했습니다.'); }
+    if (!response.ok) throw invoiceApiError(await response.json(), '엑셀을 만들지 못했습니다.');
     const blob = await response.blob(), url = URL.createObjectURL(blob), link = element('a');
     const disposition = response.headers.get('content-disposition') || '', match = disposition.match(/filename\*=UTF-8''([^;]+)/i);
     link.href = url; link.download = match ? decodeURIComponent(match[1]) : `네이버_송장등록_${workDate(current.run.createdAt)}.xlsx`;

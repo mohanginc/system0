@@ -27,7 +27,10 @@ async function api(route, options = {}) {
   const response = await fetch(route, { cache: 'no-store',
     signal: AbortSignal.timeout(options.method === 'POST' ? 300000 : 30000), ...options });
   const data = await response.json();
-  if (!response.ok) throw Object.assign(new Error(data.error || '주문을 처리하지 못했습니다.'), { status: response.status });
+  if (!response.ok) {
+    const message = data.error || '주문을 처리하지 못했습니다.';
+    throw Object.assign(new Error(data.requestId ? message + ' (요청 ID ' + data.requestId + ')' : message), { status: response.status });
+  }
   return data;
 }
 

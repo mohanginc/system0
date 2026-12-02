@@ -96,6 +96,9 @@ test('파일 첨부 요청은 기존 매칭·파일 API를 사용하고 내부 �
   assert.equal(Object.hasOwn(interpret, 'attachments'), false); assert.equal(Object.hasOwn(interpret, 'naverPassword'), false);
   assert.equal(JSON.stringify(output).includes(config.naverPassword), false);
   assert.equal(mock.calls.some(call => /\/export|\/items|\/check-date/.test(call.route)), false);
+  const importHeaders = mock.calls.find(call => call.route === '/api/invoices/import').options.headers;
+  assert.deepEqual(importHeaders, { 'X-System0-Discord-Key': config.secret, 'X-System0-Discord-Actor': scope.userId,
+    'X-System0-Discord-Guild': scope.guildId, 'X-System0-Discord-Channel': scope.channelId, 'X-System0-Discord-Trace': event.id });
 });
 
 test('송장 요청의 첨부·업무 API·최종 답변을 같은 ID로 보관하고 암호와 엑셀 원문은 남기지 않는다', async t => {
@@ -106,7 +109,10 @@ test('송장 요청의 첨부·업무 API·최종 답변을 같은 ID로 보관�
     const mock = fakeServer({ fileStatus });
     const fetcher = async (url, options) => {
       const result = await mock.fetcher(url, options);
-      return url.endsWith('/api/invoices/import') ? response({ ...detail, items: [{ recipient: 'private-customer-marker' }] }) : result;
+      if (url.endsWith('/api/invoices/import')) return Response.json({ ...detail, items: [{ recipient: 'private-customer-marker' }] },
+        { headers: { 'X-Request-Id': 'server-import-req' } });
+      if (url.endsWith('/api/invoices/7/file')) result.headers.set('X-Request-Id', 'server-file-req');
+      return result;
     };
     await createDiscordHandler({ config, fetcher, trace })({ ...event, id, kind: 'message',
       text: '네이버주문파일 비밀번호는 8462이야. 네이버 입력용 파일 만들어줘.' });
@@ -122,6 +128,7 @@ test('송장 요청의 첨부·업무 API·최종 답변을 같은 ID로 보관�
   assert.deepEqual(success.filter(row => row.stage === 'attachment.result').map(row => [row.name, row.sizeBytes, row.status]),
     [['naver.xlsx', 4, 200], ['courier.xls', 4, 200]]);
   const matched = success.find(row => row.stage === 'api.result' && row.endpoint === '/api/invoices/import');
+  assert.equal(matched.serverRequestId, 'server-import-req');
   assert.equal(matched.result.runId, 7);
   assert.equal(matched.result.counts.ready, 2);
   assert.equal(success.find(row => row.stage === 'api.start' && row.endpoint === '/api/invoices/import').parameters.naverDecryptionConfigured, true);
@@ -129,6 +136,7 @@ test('송장 요청의 첨부·업무 API·최종 답변을 같은 ID로 보관�
   assert.match(output.text, /네이버 업로드용 파일/);
   assert.deepEqual(output.files, [{ name: 'result.xlsx', sizeBytes: 4 }]);
   const failure = events.find(row => row.requestId !== event.id && row.stage === 'api.result' && row.endpoint === '/api/invoices/7/file');
+  assert.equal(failure.serverRequestId, 'server-file-req');
   assert.equal(failure.status, 409);
   assert.equal(failure.outcome, 'error');
   assert.match(failure.error, /검토 내용을 먼저/);

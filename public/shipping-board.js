@@ -46,8 +46,12 @@ function setBusy(value) {
 async function api(url, options = {}) {
   const response = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(options.method === 'POST' ? 300000 : 15000), ...options });
   const data = await response.json();
-  if (!response.ok) throw new Error(data.error || '출고 목록을 조회하지 못했습니다.');
+  if (!response.ok) throw shippingApiError(data, '출고 목록을 조회하지 못했습니다.');
   return data;
+}
+function shippingApiError(data, fallback) {
+  const message = data.error || fallback;
+  return new Error(data.requestId ? message + ' (요청 ID ' + data.requestId + ')' : message);
 }
 function renderCalendar() {
   const [year, month] = calendarMonth.split('-').map(Number);
@@ -272,7 +276,7 @@ async function downloadLogenWorkbook() {
     const response = await fetch(`/api/shipping/logen-export?${query}`, { cache: 'no-store', signal: AbortSignal.timeout(30000) });
     if (!response.ok) {
       const error = await response.json().catch(() => ({}));
-      throw new Error(error.error || '로젠 업로드 엑셀을 만들지 못했습니다.');
+      throw shippingApiError(error, '로젠 업로드 엑셀을 만들지 못했습니다.');
     }
     const disposition = response.headers.get('content-disposition') || '';
     const encoded = disposition.match(/filename\*=UTF-8''([^;]+)/i);
