@@ -19,10 +19,10 @@ function setBusy(value) {
 async function api(route, options = {}) {
   const response = await fetch(route, { cache: 'no-store', signal: AbortSignal.timeout(30000), ...options });
   const data = await response.json();
-  if (!response.ok) throw new Error(data.error || '상품·바코드를 처리하지 못했습니다.');
+  if (!response.ok) throw Object.assign(new Error(data.error || '상품·바코드를 처리하지 못했습니다.'), { status: response.status });
   return data;
 }
-const post = body => ({ method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+const json = (method, body) => ({ method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
 const sortedProducts = () => [...products].sort((a, b) => a.name.localeCompare(b.name, 'ko') || a.barcode.localeCompare(b.barcode));
 const costApi = barcode => `/api/products/${barcode}/costs`;
 
@@ -30,10 +30,10 @@ function renderProducts() {
   const fragment = document.createDocumentFragment();
   for (const product of sortedProducts()) {
     const row = document.createElement('tr');
-    for (const value of [product.barcode, product.name, count(product.aliasCount), amount(product.unitCostKrw)]) row.insertCell().textContent = value;
+    for (const value of [product.barcode, product.name, count(product.aliasCount), amount(product.unitCostKrw), amount(product.shippingFeeKrw)]) row.insertCell().textContent = value;
     const button = document.createElement('button');
-    button.type = 'button'; button.textContent = '원가 관리'; button.disabled = busy; button.dataset.barcode = product.barcode;
-    button.setAttribute('aria-label', `${product.name} 원가 관리`);
+    button.type = 'button'; button.textContent = '원가·배송비 관리'; button.disabled = busy; button.dataset.barcode = product.barcode;
+    button.setAttribute('aria-label', `${product.name} 원가·배송비 관리`);
     button.addEventListener('click', () => openCost(product.barcode));
     row.insertCell().append(button);
     fragment.append(row);
@@ -82,7 +82,7 @@ async function registerProduct(event) {
   if (!name || !/^[0-9]{13}$/.test(barcode)) { message('제품명과 13자리 바코드를 입력하세요.', true); return; }
   setBusy(true); message('');
   try {
-    const data = await api('/api/products', post({ barcode, name }));
+    const data = await api('/api/products', json('POST', { barcode, name }));
     products = [...products.filter(product => product.barcode !== data.product.barcode), data.product];
     $('product-form').reset(); render(); message('상품을 등록했습니다.');
   } catch (error) { message(error.message, true); }
@@ -91,7 +91,7 @@ async function registerProduct(event) {
 async function linkName(name, barcode) {
   if (busy || !barcode) return; setBusy(true); message(''); let linked = false;
   try {
-    const data = await api('/api/products/aliases', post({ name, barcode })); linked = true;
+    const data = await api('/api/products/aliases', json('POST', { name, barcode })); linked = true;
     unmatched = unmatched.filter(item => item.name !== name); selections.delete(name); renderUnmatched();
     await loadProducts(); message(`바코드를 연결했습니다. 주문 ${count(data.linkedRows)}행 반영`);
   } catch (error) {
@@ -99,8 +99,8 @@ async function linkName(name, barcode) {
   } finally { setBusy(false); }
 }
 
-function costMessage(text, error = false) {
-  const node = $('cost-message');
+function dialogMessage(id, text, error = false) {
+  const node = $(id);
   node.setAttribute('role', error ? 'alert' : 'status');
   node.classList.toggle('error', error);
   node.textContent = text; node.hidden = !text;
@@ -126,14 +126,16 @@ async function openCost(barcode) {
   $('cost-product').textContent = `${costDetail.product.name} · ${barcode}`;
   $('cost-date').value = costDetail.today;
   $('cost-value').value = '';
-  costMessage(''); renderCosts(); $('cost-dialog').showModal();
+  $('shipping-fee-value').value = costDetail.product.shippingFeeKrw;
+  dialogMessage('cost-message', ''); dialogMessage('shipping-fee-message', '');
+  renderCosts(); $('cost-dialog').showModal();
 }
 async function registerCost(event) {
   event.preventDefault(); if (busy || !costDetail) return;
   const { barcode } = costDetail.product;
-  setBusy(true); costMessage('');
+  setBusy(true); dialogMessage('cost-message', '');
   try {
-    const { cost } = await api(costApi(barcode), post({
+    const { cost } = await api(costApi(barcode), json('POST', {
       effectiveDate: $('cost-date').value, unitCostKrw: Number($('cost-value').value),
     }));
     costDetail.costs = [cost, ...costDetail.costs.filter(item => item.effectiveDate !== cost.effectiveDate)]
@@ -142,13 +144,50 @@ async function registerCost(event) {
     const product = products.find(item => item.barcode === barcode);
     product.unitCostKrw = current?.unitCostKrw ?? null;
     product.costEffectiveDate = current?.effectiveDate ?? null;
-    $('cost-value').value = ''; renderProducts(); renderCosts(); costMessage('원가를 등록했습니다.');
-  } catch (error) { costMessage(error.message, true); }
+    $('cost-value').value = ''; renderProducts(); renderCosts(); dialogMessage('cost-message', '원가를 등록했습니다.');
+  } catch (error) { dialogMessage('cost-message', error.message, true); }
   finally { setBusy(false); $('cost-value').focus(); }
+}
+
+function showShippingFee(product) {
+  costDetail.product.shippingFeeKrw = product.shippingFeeKrw;
+  $('shipping-fee-value').value = product.shippingFeeKrw;
+  products.find(item => item.barcode === product.barcode).shippingFeeKrw = product.shippingFeeKrw;
+  renderProducts();
+}
+
+async function saveShippingFee(event) {
+  event.preventDefault();
+  if (busy || !costDetail) return;
+  const { barcode, shippingFeeKrw: expected } = costDetail.product;
+  const value = $('shipping-fee-value');
+  setBusy(true); dialogMessage('shipping-fee-message', '');
+  try {
+    const { product } = await api(`/api/products/${barcode}/shipping-fee`, json('PUT', {
+      shippingFeeKrw: Number(value.value), expected,
+    }));
+    showShippingFee(product);
+    dialogMessage('shipping-fee-message', '로젠 배송비를 저장했습니다.');
+  } catch (error) {
+    let detail = error.message;
+    if (error.status === 409) {
+      try {
+        const { product } = await api(costApi(barcode));
+        showShippingFee(product);
+        detail = `현재 배송비는 ${amount(product.shippingFeeKrw)}입니다. 확인 후 다시 입력하세요.`;
+      } catch {
+        detail = '배송비가 변경되었습니다. 관리 창을 다시 열어 확인하세요.';
+      }
+    }
+    dialogMessage('shipping-fee-message', detail, true);
+  } finally {
+    setBusy(false); value.focus();
+  }
 }
 
 $('product-form').addEventListener('submit', registerProduct);
 $('cost-form').addEventListener('submit', registerCost);
+$('shipping-fee-form').addEventListener('submit', saveShippingFee);
 $('close-cost').addEventListener('click', () => $('cost-dialog').close());
 $('cost-dialog').addEventListener('cancel', event => { if (busy) event.preventDefault(); });
 $('cost-dialog').addEventListener('close', () => {

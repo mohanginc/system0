@@ -16,7 +16,7 @@ import { checkDispatchCancellations } from './lib/dispatch-cancellations.mjs';
 import { logenExport } from './lib/logen-export.mjs';
 import { createNaverClient } from './lib/naver.mjs';
 import { previewShippingBoard } from './lib/shipping-preview.mjs';
-import { productCatalog, addProduct, linkProductName, productCostHistory, addProductCost } from './lib/products.mjs';
+import { productCatalog, addProduct, linkProductName, productCostHistory, addProductCost, setProductShippingFee } from './lib/products.mjs';
 import { getOrderIntake, getOrderManagement, collectOrderIntake, normalizeOrderIntake, reviseOrderIntake, reviseOrderDelivery,
   reviseManualCancellation, deleteIntakeOrder, importCoupangOrders, importNaverOrderFile, createManualOrder } from './lib/order-intake.mjs';
 import { getOrderPacking, reviseOrderPacking, reviseBoxDelivery, registerOrderDispatch } from './lib/order-packing.mjs';
@@ -170,6 +170,20 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
   app.get('/api/products/:barcode/costs', (request, response) => response.json(productCostHistory(db, request.params.barcode)));
   work('post', '/api/products/:barcode/costs', 'product.cost.add', (request, response) =>
     response.status(201).json(audit.write(request, () => addProductCost(db, request.params.barcode, request.body || {}), { status: 201 })));
+  work('put', '/api/products/:barcode/shipping-fee', 'product.shipping_fee.update', (request, response) => {
+    const { barcode } = request.params, input = request.body || {};
+    try {
+      response.json(audit.write(request, () => {
+        const result = setProductShippingFee(db, barcode, input);
+        audit.scope(request, { unchanged: !result.changed, details: { barcode, previousShippingFeeKrw: input.expected,
+          shippingFeeKrw: result.product.shippingFeeKrw } });
+        return result;
+      }));
+    } catch (error) {
+      if (error.status !== 409) throw error;
+      response.status(409).json({ error: error.message });
+    }
+  });
   app.use('/api/invoices', (_request, response, next) => { response.set('Cache-Control', 'no-store'); next(); });
   app.get('/api/invoices/meta', (_request, response) => response.json({ carriers: CARRIERS }));
   app.get('/api/invoices/drafts', (request, response) => response.json({ drafts: listInvoiceDrafts(db, request.query.date, {

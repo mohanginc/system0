@@ -457,6 +457,62 @@ test('봇이 등록 상품을 수동 주문으로 저장한 뒤 웹의 임의 �
   for (const value of Object.values(shipping)) assert.ok(!apiTrace.includes(value), '도구와 API 기록에 배송 정보를 쓰지 않습니다.');
 });
 
+test('봇이 등록 상품 배송비를 바꿔 로젠 엑셀에 적용하고 최신 웹 설정을 보존합니다', async t => {
+  const session = await boot(t), barcode = '1234567890128', name = '배송비 테스트 라운지';
+  const feePath = `/api/products/${barcode}/shipping-fee`;
+  await session.web('/api/products', json('POST', { barcode, name }), 201);
+  const { order } = await (await session.web('/api/order-intake/manual', json('POST', {
+    requestId: randomUUID(), workDate: koreaDate(new Date()), product: { barcode, quantity: 1 }, paymentAmount: 67000,
+    shipping: { recipient: '가상 라운지 수취인', phone: '010-0000-0113', baseAddress: '서울 가상구 검증로 11' },
+  }))).json();
+  let date;
+  const reply = await session.run(`${name}의 로젠 배송비를 4500원으로 바꿔. ${order.orderId} 주문만 출고 등록하고 그 날짜의 로젠 엑셀도 알려줘.`, [
+    tool('search_product_catalog', { search: name }),
+    result => {
+      assert.deepEqual(result.products.map(product => [product.barcode, product.shippingFeeKrw]), [[barcode, 3800]]);
+      return tool('set_product_shipping_fee', { barcode, shippingFeeKrw: 4500 });
+    },
+    result => {
+      assert.deepEqual([result.ok, result.changed, result.product.shippingFeeKrw], [true, true, 4500]);
+      return tool('read_order_packing', { offset: 0, query: order.orderId });
+    },
+    result => {
+      assert.deepEqual(result.orders.map(item => item.id), [order.id]);
+      return tool('register_order_dispatch', { orderItemIds: [order.id], boxIds: [] });
+    },
+    result => {
+      date = result.date;
+      return tool('get_logen_export', { date, registeredAt: null });
+    },
+    result => {
+      assert.equal(result.boxCount, 1);
+      return '로젠 배송비를 저장하고 주문을 출고 등록했습니다.';
+    },
+  ]);
+  assert.match(reply.content, /로젠 배송비 · 배송비 테스트 라운지 · 4,500원 저장/);
+  const bytes = await (await session.web(`/api/shipping/logen-export?date=${date}`)).arrayBuffer();
+  const book = XLSX.read(Buffer.from(bytes), { type: 'buffer' });
+  const [headers, data] = XLSX.utils.sheet_to_json(book.Sheets.rus00, { header: 1 });
+  assert.equal(Number(data[headers.indexOf('택배비')]), 4500);
+
+  const conflict = await session.run(`${barcode} 로젠 배송비를 4700원으로 바꿔줘.`, [
+    tool('search_product_catalog', { search: barcode }),
+    async result => {
+      assert.equal(result.products[0].shippingFeeKrw, 4500);
+      await session.web(feePath, json('PUT', { shippingFeeKrw: 4600, expected: 4500 }));
+      return tool('set_product_shipping_fee', { barcode, shippingFeeKrw: 4700 });
+    },
+    result => {
+      assert.equal(result.ok, false);
+      assert.equal(result.status, 409);
+      assert.match(result.reason, /배송비는 4,600원/);
+      return '웹에서 변경된 현재 배송비는 4,600원입니다.';
+    },
+  ]);
+  assert.match(conflict.content, /배송비는 4,600원/);
+  assert.deepEqual(session.calls.filter(call => call.route === feePath).map(call => [call.method, call.status]), [['PUT', 200], ['PUT', 409]]);
+});
+
 test('웹과 봇이 직접 교환의 접수부터 회수·정산·재출고·송장 연결까지 같은 상태를 사용합니다', async t => {
   const trace = [], route = '/api/order-intake/exchanges';
   const session = await boot(t, { botTrace: record => trace.push(record) });
