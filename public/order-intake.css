@@ -14,12 +14,12 @@
 #intake-summary:empty { display: none; }
 .intake-table { min-width: 0; }
 .intake-table th { padding: 10px 12px; }
-.intake-table th:first-child { width: 25%; }
-.intake-table th:nth-child(2) { width: 21%; }
-.intake-table th:nth-child(3) { width: 19%; }
+.intake-table th:first-child { width: 24%; }
+.intake-table th:nth-child(2) { width: 18%; }
+.intake-table th:nth-child(3) { width: 24%; }
 .intake-table th:nth-child(4) { width: 6%; }
 .intake-table th:nth-child(5) { width: 16%; }
-.intake-table th:nth-child(6) { width: 13%; }
+.intake-table th:nth-child(6) { width: 12%; }
 .intake-table td, .intake-table td:first-child { overflow-wrap: anywhere; text-align: left; padding: 9px 12px; line-height: 1.45; }
 .intake-table small { display: block; color: #5f626b; font-size: 11px; }
 .intake-order-meta, .intake-delivery-contact { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; }
@@ -29,8 +29,9 @@
 .intake-delivery-summary .intake-delivery-address { color: #454855; font-size: 12px; word-break: keep-all; }
 .intake-original-product { color: #454855; }
 .intake-cleaned-product, .intake-quantity { color: var(--navy); font-weight: 600; }
-.intake-name-summary { min-width: 0; }
-.intake-name-edit { margin-top: 4px; }
+.intake-name-summary .intake-cleaned-product { display: block; font-size: 14px; font-weight: 700; line-height: 1.45; word-break: keep-all; }
+.intake-name-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; margin-top: 4px; }
+.intake-name-edit { margin-inline-start: auto; }
 .intake-name-edit, .intake-name-controls button { padding-inline: 10px; border-radius: 8px; font-size: 12px; }
 .intake-name-editor { display: grid; gap: 6px; min-width: 0; }
 .intake-name-input { width: 100%; min-width: 0; }
@@ -45,23 +46,11 @@
 .intake-table .status.dispatched { background: #dce5fa; color: var(--navy); }
 .intake-table .status.closed { background: var(--soft); color: #454855; }
 .intake-table .status.manual-canceled { background: #f9e2e8; color: #8c293e; }
-.intake-order-actions { margin-top: 4px; }
-.intake-actions-toggle {
-  display: inline-flex; align-items: center; gap: 8px; min-height: 40px; max-width: 100%; padding: 8px 10px;
-  border: 1px solid #92928f; border-radius: 8px; background: var(--canvas); color: var(--navy);
-  font-size: 12px; font-weight: 540; line-height: 18px; cursor: pointer;
+.intake-order-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; margin-top: 6px; }
+.intake-action {
+  width: 100%; min-width: 0; height: 40px; padding: 0 4px; border-radius: 8px;
+  font-size: 11px; line-height: 18px; white-space: normal; word-break: keep-all;
 }
-.intake-actions-toggle::-webkit-details-marker { display: none; }
-.intake-actions-toggle::after {
-  content: ''; width: 6px; height: 6px; flex: none; margin-block-start: -3px;
-  border: solid currentColor; border-width: 0 1px 1px 0; transform: rotate(45deg);
-}
-.intake-order-actions[open] .intake-actions-toggle::after { margin-block-start: 3px; transform: rotate(225deg); }
-.intake-actions-toggle:hover, .intake-order-actions[open] .intake-actions-toggle { background: var(--soft); }
-.intake-actions-toggle:focus-visible { outline: 2px solid var(--navy); outline-offset: 3px; }
-.intake-action-list { display: grid; gap: 4px; width: max-content; max-width: 100%; margin-top: 4px; }
-.intake-action { padding-inline: 10px; border-radius: 8px; font-size: 12px; text-align: left; white-space: normal; }
-.intake-action.item-delete { margin-top: 0; font-size: 11px; }
 .intake-action-danger { color: #8c293e; }
 .intake-table .intake-edit { min-height: 40px; padding-inline: 9px; }
 .intake-table .intake-box-edit { margin-top: 4px; }
@@ -94,6 +83,6 @@
   .intake-table tr.pack-group-start { border-top: 2px solid var(--pack-group-border); }
   .intake-table tr.pack-group-end { border-bottom: 2px solid var(--pack-group-border); }
   .intake-table td, .intake-table td:first-child { border: 0; padding: 6px; min-width: 0; }
-  .intake-table td:first-child { grid-column: 1 / -1; }
+  .intake-table td:first-child, .intake-table td:nth-child(2), .intake-table .intake-cleaned-cell { grid-column: 1 / -1; }
   .intake-table td::before { content: attr(data-label); display: block; color: #545c70; font-size: 10px; margin-bottom: 3px; }
 }

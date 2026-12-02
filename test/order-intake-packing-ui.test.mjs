@@ -123,6 +123,12 @@ test('목록에서 이름만 저장하고 취소 또는 저장 충돌을 행에�
   const { get } = render([saved], [], { fetch: api });
   const cell = () => get('intake-rows').children[0].cells[2];
   const find = (parent, css) => descendants(parent, node => node.classList.contains(css))[0];
+  const [summary, meta] = cell().children;
+  assert.ok(summary.classList.contains('intake-name-summary'));
+  assert.equal(summary.textContent, saved.cleanedName);
+  assert.ok(meta.classList.contains('intake-name-meta'));
+  assert.equal(find(meta, 'sku-barcode').textContent, saved.skuBarcode);
+  assert.equal(find(meta, 'intake-name-edit').textContent, '수정');
   function edit(value) {
     find(cell(), 'intake-name-edit').listeners.click();
     const form = find(cell(), 'intake-name-editor');
@@ -155,19 +161,18 @@ test('목록에서 이름만 저장하고 취소 또는 저장 충돌을 행에�
   assert.match(find(cell(), 'intake-name-error').textContent, /주문 상태가 변경되었습니다/);
 });
 
-test('상태 칸에는 주문 작업을 접어 표시하고 취소 주문에는 복원과 삭제를 남긴다', () => {
+test('상태 칸에서 주문 작업 버튼을 바로 누를 수 있고 취소 주문에는 복원과 삭제를 남긴다', () => {
   const pending = { ...order(1, 1, 0), reviewVersion: '2', canEditDelivery: true, canManuallyCancel: true };
   const canceled = { ...order(2, 1, 0), reviewVersion: '2', manuallyCanceled: true, canManuallyCancel: true };
   const { rows } = render([pending, canceled], []);
   const [active, inactive] = rows.map(row => {
-    const menus = descendants(row.cells[4], node => node.tagName === 'details');
-    assert.equal(menus.length, 1);
-    assert.ok(!menus[0].open);
-    const [toggle] = descendants(menus[0], node => node.tagName === 'summary');
-    assert.match(toggle.textContent, /주문 작업/);
-    assert.equal(descendants(row.cells[4], node => node.tagName === 'button').length,
-      descendants(menus[0], node => node.tagName === 'button').length);
-    return descendants(menus[0], node => node.tagName === 'button').map(button => button.textContent).sort();
+    const groups = row.cells[4].children.filter(node => node.classList.contains('intake-order-actions'));
+    assert.equal(groups.length, 1);
+    const [actions] = groups;
+    assert.equal(actions.tagName, 'div');
+    assert.ok(actions.children.every(button => button.tagName === 'button'
+      && button.classList.contains('intake-action') && !button.disabled && typeof button.listeners.click === 'function'));
+    return actions.children.map(button => button.textContent).sort();
   });
   assert.deepEqual(active, ['바코드 연결', '배송 정보', '삭제', '수동 취소'].sort());
   assert.deepEqual(inactive, ['삭제', '취소 되돌리기'].sort());

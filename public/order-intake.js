@@ -88,6 +88,8 @@ function closeNameEdit(id) {
 }
 
 function renderOrderName(cell, order, number, editable) {
+  cell.classList.add('intake-cleaned-cell');
+  const barcode = order.skuBarcode ? element('small', order.skuBarcode, 'sku-barcode') : null;
   const draft = editable && editedName?.id === order.id ? editedName : null;
   if (draft) {
     const form = element('form', '', 'intake-name-editor');
@@ -128,9 +130,14 @@ function renderOrderName(cell, order, number, editable) {
       return saveOrderName(draft);
     });
     cell.append(form);
+    if (barcode) cell.append(barcode);
   } else {
     const summary = element('div', '', 'intake-name-summary');
     summary.append(element('strong', order.cleanedName || '—', 'intake-cleaned-product'));
+    cell.append(summary);
+    if (!editable && !barcode) return;
+    const meta = element('div', '', 'intake-name-meta');
+    if (barcode) meta.append(barcode);
     if (editable) {
       const edit = element('button', order.cleanedName ? '수정' : '입력', 'intake-name-edit');
       edit.id = `intake-name-edit-${order.id}`;
@@ -138,34 +145,23 @@ function renderOrderName(cell, order, number, editable) {
       edit.disabled = busy;
       edit.setAttribute('aria-label', `${number} 정리된 제품명 ${edit.textContent}`);
       edit.addEventListener('click', () => openNameEdit(order));
-      summary.append(edit);
+      meta.append(edit);
     }
-    cell.append(summary);
+    cell.append(meta);
   }
-  if (order.skuBarcode) cell.append(element('small', order.skuBarcode, 'sku-barcode'));
 }
 
 function renderOrderActions(status, order, number, actions) {
-  const menu = element('details', '', 'intake-order-actions');
-  menu.setAttribute('name', 'intake-order-actions');
-  const toggle = element('summary', '주문 작업', 'intake-actions-toggle');
-  toggle.setAttribute('aria-label', `${number} 주문 작업`);
-  toggle.addEventListener('click', event => { if (busy) event.preventDefault(); });
-  const list = element('div', '', 'intake-action-list');
+  const group = element('div', '', 'intake-order-actions');
   for (const { label, run, danger } of actions) {
-    const button = element('button', label, danger ? 'intake-action intake-action-danger item-delete' : 'intake-action');
+    const button = element('button', label, danger ? 'intake-action intake-action-danger' : 'intake-action');
     button.type = 'button';
     button.disabled = busy;
     button.setAttribute('aria-label', `${number} ${label}`);
-    button.addEventListener('click', () => {
-      menu.open = false;
-      toggle.focus();
-      return run(order);
-    });
-    list.append(button);
+    button.addEventListener('click', () => run(order));
+    group.append(button);
   }
-  menu.append(toggle, list);
-  status.append(menu);
+  status.append(group);
 }
 
 function ordersByBox(orders, boxes) {
