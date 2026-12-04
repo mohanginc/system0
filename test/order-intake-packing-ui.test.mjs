@@ -407,6 +407,40 @@ test('분리된 상품이 다른 주문과 상자를 공유하면 해당 상자�
   assert.deepEqual(badges(orderRows(rows, 2)), ['합배송']);
 });
 
+test('포장 작업 바에서 수량을 확인하고 같은 배송지 상자를 만들며 저장 실패는 작업 바에 남긴다', async () => {
+  const orders = [1, 2, 3].map(id => ({ ...order(id, 1, 0), availableQuantity: 1, destinationGroup: id < 3 ? 'A' : 'B' }));
+  const requests = [];
+  const { get, readOrders } = render(orders, [], { fetch: async (_route, options) => {
+    requests.push(JSON.parse(options.body));
+    return { ok: false, status: 409, json: async () => ({ error: '포장 상태가 변경되었습니다.' }) };
+  } });
+  const check = (id, value) => {
+    const [control] = descendants(orderRows(readOrders(), id)[0], node => node.type === 'checkbox');
+    control.checked = value;
+    control.listeners.change();
+  };
+  const makeBox = () => get('pack-form').listeners.submit({ preventDefault() {} });
+  assert.equal(get('packing-toolbar').hidden, true);
+  check(1, true);
+  check(3, true);
+  assert.equal(get('packing-toolbar-summary').textContent, '선택 상품 2건 · 총 2개');
+  makeBox();
+  assert.match(get('pack-feedback').textContent, /배송지가 다릅니다/);
+  assert.equal(get('packing-toolbar-summary').textContent, '선택 상품 2건 · 총 2개');
+
+  check(3, false);
+  check(2, true);
+  makeBox();
+  assert.equal(get('add-box').hidden, true);
+  assert.equal(get('packing-toolbar-summary').textContent, '저장 대기 상자 1개');
+  assert.deepEqual(badges(readOrders()), ['합배송']);
+  await get('save-packing').listeners.click();
+  assert.deepEqual(requests[0].boxes, [{ items: [{ orderItemId: 1, quantity: 1 }, { orderItemId: 2, quantity: 1 }] }]);
+  assert.match(get('pack-feedback').textContent, /포장 상태가 변경되었습니다/);
+  assert.equal(get('packing-toolbar-summary').textContent, '저장 대기 상자 1개');
+  assert.equal(get('save-packing').disabled, false);
+});
+
 test('출고와 판매채널 취소를 표시하고 부분 출고의 남은 수량만 포장한다', () => {
   const revised = { ...order(1, 0, 0), registeredQuantity: 2, canEditDelivery: false };
   const partial = { ...order(2, 1, 0), registeredQuantity: 1, availableQuantity: 1 };

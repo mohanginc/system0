@@ -67,7 +67,7 @@
           <label class="intake-freeze-option"><input id="intake-freeze" type="checkbox"> 상단 틀 고정</label>
         </form>
       </div>
-      <form id="pack-form">
+      <form id="pack-form" novalidate>
         <fieldset id="pick-controls" disabled>
           <table id="intake-table" class="intake-table" hidden>
             <thead><tr><th scope="col">주문 · 배송 정보</th><th scope="col">제품명 원본 · 옵션</th><th scope="col">정리된 제품명 · 바코드</th><th scope="col">수량</th><th scope="col">상태</th><th scope="col">상자에 담기</th></tr></thead>
@@ -79,8 +79,15 @@
       <div id="pack-actions" class="pack-actions" hidden>
         <p id="packing-summary" class="pack-summary"></p>
         <button id="reload-packing" type="button" disabled>목록 새로고침</button>
-        <button id="add-box" type="submit" form="pack-form" disabled>선택 상품 상자 만들기</button>
-        <p id="pack-feedback" role="status" hidden></p>
+      </div>
+    </section>
+    <section id="packing-toolbar" class="pack-toolbar" aria-label="포장 작업" hidden>
+      <p id="packing-toolbar-summary" class="pack-summary" aria-live="polite"></p>
+      <p id="pack-feedback" role="status" hidden></p>
+      <div class="pack-toolbar-actions">
+        <button id="clear-pack-selection" type="button" hidden>선택 해제</button>
+        <button id="add-box" class="primary" type="submit" form="pack-form" hidden>상자 만들기</button>
+        <button id="save-packing" class="primary" type="button" hidden>포장 변경 저장</button>
       </div>
     </section>
     <div id="packing" class="pack-layout" hidden>
@@ -91,7 +98,6 @@
           <ul id="draft-boxes" class="pack-list"></ul>
           <div class="pack-actions">
             <button id="discard-changes" type="button">변경 취소</button>
-            <button id="save-packing" class="primary" type="button">포장 변경 저장</button>
           </div>
         </fieldset>
       </section>

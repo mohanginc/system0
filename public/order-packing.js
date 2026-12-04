@@ -67,9 +67,31 @@ export function createPackingEditor({ api, isBusy, setBusy, message, renderOrder
     $('pick-controls').disabled = busy;
     $('reload-packing').disabled = busy || hasChanges();
     for (const id of ['saved-controls', 'preview-controls', 'dispatch-preview']) $(id).disabled = busy || !packing;
-    $('add-box').disabled = busy || !selectedItems.size;
+    syncToolbar(busy);
     $('open-dispatch').disabled = busy || !eligibleDispatch().length;
     $('confirm-dispatch').disabled = busy || !dispatchChoices.some(choice => choice.checked);
+  }
+
+  function syncToolbar(busy) {
+    const selected = selectedItems.size, changed = hasChanges();
+    const summary = [];
+    if (selected) {
+      const quantity = [...selectedItems.values()].reduce((total, value) => total + (Number.isSafeInteger(value) && value > 0 ? value : 0), 0);
+      summary.push(`선택 상품 ${count(selected)}건 · 총 ${count(quantity)}개`);
+    }
+    if (draftBoxes.length) summary.push(`저장 대기 상자 ${count(draftBoxes.length)}개`);
+    if (releasedBoxes.size) summary.push(`풀기 대기 상자 ${count(releasedBoxes.size)}개`);
+    $('packing-toolbar-summary').textContent = summary.join(' · ');
+    $('packing-toolbar').hidden = !selected && !changed;
+    for (const id of ['clear-pack-selection', 'add-box']) {
+      $(id).hidden = !selected;
+      $(id).disabled = busy || !selected;
+    }
+    const save = $('save-packing');
+    save.hidden = !changed;
+    save.disabled = busy || !changed;
+    save.textContent = draftBoxes.length ? '포장 변경 저장' : '상자 풀기 저장';
+    save.classList.toggle('primary', !selected);
   }
 
   function packingFeedback(text = '', error = false) {
@@ -111,6 +133,7 @@ export function createPackingEditor({ api, isBusy, setBusy, message, renderOrder
     quantity.addEventListener('input', () => {
       packingFeedback();
       selectedItems.set(orderId, Number(quantity.value));
+      syncToolbar(isBusy());
     });
     control.append(check, quantity, element('small', `미배정 ${count(available)}개`));
     content.append(control);
@@ -162,7 +185,6 @@ export function createPackingEditor({ api, isBusy, setBusy, message, renderOrder
     const unallocated = [...remaining].reduce((sum, [id, value]) => sum + (inScope(id) ? Math.max(0, value) : 0), 0);
     changes.push(`저장 후 미배정 ${count(unallocated)}개`);
     $('preview-summary').textContent = changes.join(' · ');
-    $('save-packing').textContent = draftBoxes.length ? '포장 변경 저장' : '상자 풀기 저장';
     const draft = document.createDocumentFragment();
     for (const [index, box] of draftBoxes.entries()) {
       const row = boxRow(box, `새 상자 ${index + 1}`);
@@ -181,6 +203,7 @@ export function createPackingEditor({ api, isBusy, setBusy, message, renderOrder
   }
 
   function render() {
+    const { scrollX, scrollY } = window;
     remaining = packing ? remainingQuantities() : new Map();
     packingFeedback();
     renderOrders();
@@ -203,6 +226,9 @@ export function createPackingEditor({ api, isBusy, setBusy, message, renderOrder
       renderBoxes(boxes); renderPreview();
     } else $('packing-summary').textContent = '';
     syncControls();
+    if (window.scrollX !== scrollX || window.scrollY !== scrollY) {
+      window.scrollTo({ left: scrollX, top: scrollY, behavior: 'instant' });
+    }
   }
 
   function toggleRelease(boxId) {
@@ -222,7 +248,6 @@ export function createPackingEditor({ api, isBusy, setBusy, message, renderOrder
   function addBox(event) {
     event.preventDefault();
     if (isBusy() || !selectedItems.size) return;
-    message('');
     const items = [...selectedItems].map(([orderItemId, quantity]) => ({ orderItemId, quantity }));
     if (items.some(({ orderItemId, quantity }) => !Number.isSafeInteger(quantity) || quantity < 1 || quantity > remaining.get(orderItemId))) {
       packingFeedback('담을 수량을 확인해 주세요.', true);
@@ -239,29 +264,31 @@ export function createPackingEditor({ api, isBusy, setBusy, message, renderOrder
     }
     draftBoxes.push({ items, needsReview: selected.some(order => !order.destinationReady) });
     selectedItems.clear();
-    render(); packingFeedback('새 상자를 미리보기에 추가했습니다.');
+    render();
+    $('save-packing').focus({ preventScroll: true });
   }
 
-  function discardChanges() {
-    releasedBoxes.clear(); selectedItems.clear(); draftBoxes = [];
+  function discardChanges(keepSelection = false) {
+    releasedBoxes.clear(); draftBoxes = [];
+    if (!keepSelection) selectedItems.clear();
   }
 
-  function setState(data, orderIds) {
+  function setState(data, orderIds, keepSelection = false) {
     if (orderIds !== undefined) scopeOrderIds = new Set(orderIds);
     packing = data; orderById = new Map((data?.orders || []).map(order => [order.id, order]));
-    discardChanges(); render();
+    discardChanges(keepSelection); render();
   }
 
   async function savePacking() {
     if (isBusy() || !hasChanges()) return;
-    setBusy(true); message('포장 변경을 저장하고 있습니다.');
+    setBusy(true); packingFeedback('포장 변경을 저장하고 있습니다.');
     try {
       const data = await api(endpoint, { method: 'PATCH', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ expectedVersion: packing.version, removeBoxIds: [...releasedBoxes],
           boxes: draftBoxes.map(({ items }) => ({ items })) }) });
-      setState(data); message('포장 변경을 저장했습니다.');
+      setState(data, undefined, true);
     } catch (error) {
-      message(error.status === 409 ? `${error.message} 변경을 취소하고 목록을 새로고침할 수 있습니다.` : error.message, true);
+      packingFeedback(error.status === 409 ? `${error.message} 변경을 취소하고 목록을 새로고침할 수 있습니다.` : error.message, true);
     } finally { setBusy(false); }
   }
 
@@ -308,6 +335,7 @@ export function createPackingEditor({ api, isBusy, setBusy, message, renderOrder
   }
 
   $('pack-form').addEventListener('submit', addBox);
+  $('clear-pack-selection').addEventListener('click', () => { selectedItems.clear(); render(); });
   $('reload-packing').addEventListener('click', reloadOrders);
   $('save-packing').addEventListener('click', savePacking);
   $('discard-changes').addEventListener('click', () => { discardChanges(); render(); message('포장 변경을 취소했습니다.'); });
