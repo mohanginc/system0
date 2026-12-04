@@ -58,7 +58,7 @@ function render(orders, boxes, { packingOrders = orders, scopeOrderIds, dispatch
     Option: class extends Node {
       constructor(text, value) { super('option'); this.textContent = text; this.value = value; }
     }, fetch, orders, boxes, packingOrders, scopeOrderIds, dispatchBoxes });
-  const end = intakeSource.indexOf("$('collection-date').value = koreaToday();");
+  const end = intakeSource.indexOf('\ninitIntakeFreeze();');
   assert.ok(end > 0);
   vm.runInContext(`const { createPackingEditor, orderNumber } = (() => {
       ${packingSource}
@@ -86,6 +86,27 @@ const box = (id, ...items) => ({ id, items: items.map(([orderItemId, quantity]) 
 const descendants = (node, predicate) => [node, ...node.children.flatMap(child => descendants(child, predicate))].filter(predicate);
 const orderRows = (rows, id) => rows.filter(row => row.cells[0].textContent.includes(`test-order-${id}`));
 const badges = rows => rows.flatMap(row => descendants(row, el => el.classList.contains('pack-kind')).map(el => el.textContent));
+
+test('네이버 주문 수집은 이전 화면의 기본 날짜를 갱신하고 직접 지정한 날짜는 유지한다', async () => {
+  const workDates = [];
+  const { get, run } = render([], [], { fetch: async (route, options) => {
+    if (route === '/api/order-intake/collect') workDates.push(JSON.parse(options.body).workDate);
+    return { ok: true, json: async () => ({ orders: [], boxes: [], summary: {},
+      collection: { added: 0, updated: 0, unchanged: 0 } }) };
+  } });
+  const date = get('collection-date');
+  const today = run('koreaToday()');
+  const collect = () => run("runIntake('collect')");
+  date.reportValidity = () => true;
+  date.value = '2025-12-01';
+  await collect();
+  assert.equal(date.value, today);
+  date.value = '2025-12-02';
+  date.listeners.input({ currentTarget: date });
+  await collect();
+  assert.equal(date.value, '2025-12-02');
+  assert.deepEqual(workDates, [today, '2025-12-02']);
+});
 
 test('수동 주문 폼에서 등록 상품과 임의 세트를 선택하고 실패 후 같은 요청으로 다시 저장한다', async () => {
   const barcode = '8800000000003', workDate = '2025-12-01', writes = [], saved = [], gets = [];

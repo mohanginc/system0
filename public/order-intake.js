@@ -16,6 +16,7 @@ const deliveryFields = {
   detailedAddress: 'delivery-detailed-address', postalCode: 'delivery-postal-code', memo: 'delivery-memo',
 };
 let busy = false, editedName = null, barcodeOrder = null, editedDelivery = null, ordersData = null, activeSearch = '', dispatchNavigation = false;
+let collectionDateChosen = false;
 let pendingNaverFile = null, manualOrder = null, manualSubmission = null;
 const editor = createPackingEditor({ api, isBusy: () => busy, setBusy, message, renderOrders, reloadOrders: () => loadOrders(),
   onDispatch: () => { dispatchNavigation = true; } });
@@ -420,6 +421,7 @@ async function runIntake(action, { file, selectedDate, naverPassword } = {}) {
   if (!canUpdateOrders()) return;
   const naver = action === 'collect';
   const dateInput = $('collection-date');
+  if (naver && !collectionDateChosen) dateInput.value = koreaToday();
   if ((naver || file) && selectedDate === undefined && !dateInput.reportValidity()) return;
   const workDate = selectedDate ?? dateInput.value;
   const passwordDialog = $('naver-password-dialog');
@@ -793,6 +795,9 @@ function initIntakeFreeze() {
 }
 
 $('collection-date').value = koreaToday();
+$('collection-date').addEventListener('input', event => {
+  collectionDateChosen = Boolean(event.currentTarget.value);
+});
 initIntakeFreeze();
 $('intake-search').addEventListener('submit', event => {
   event.preventDefault();
