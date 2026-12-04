@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { openDatabase } from '../lib/database.mjs';
 import { addProductCost } from '../lib/products.mjs';
-import { collectOrderIntake, getOrderIntake, normalizeOrderIntake, reviseOrderIntake } from '../lib/order-intake.mjs';
+import { collectOrderIntake, getOrderIntake, getOrderManagement, normalizeOrderIntake, reviseOrderIntake } from '../lib/order-intake.mjs';
 
 const barcode = '8809538930160';
 const first = { productOrderId: '2026112780000001', orderId: '2026112780000300', store: 'A1', quantity: 2,
@@ -103,4 +103,42 @@ test('스토어가 다른 같은 상품주문번호는 합치지 않고 스토�
     queryProductOrders: async () => [{ ...first, store: '', status: 'CANCELED', quantity: 0 }] } });
   assert.equal(rechecked.summary.quantity, 2);
   assert.deepEqual(rechecked.orders.map(order => [order.store, order.state]).sort(), [['A1', 'pending'], ['B2', 'unverified']]);
+});
+
+test('재수집 시 최근에 잘못 종료된 발주확인 주문만 상세 조회로 복구하고 새 주문도 저장한다', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-12-04T00:41:00Z') });
+  const db = openDatabase(':memory:');
+  t.after(() => db.close());
+  const product = suffix => ({ ...first, productOrderId: '202612048000000' + suffix });
+  const [confirmed, shipped, tracked, canceled, older, added] = [1, 2, 3, 4, 5, 6].map(product);
+  const originals = [confirmed, shipped, tracked, canceled, older];
+  const workDate = '2026-12-03';
+  const naming = client({ calls: 0 });
+  await collectOrderIntake(db, { workDate, client: naming, naver: { listNewOrders: async () => ({ orders: originals }) } });
+  // 재수집 오류가 이미 발생한 DB 상태를 재현한다.
+  db.prepare(`UPDATE order_intake_items SET state='closed', source_method='detail',
+    order_json=json_set(order_json,'$.state','closed','$.placeOrderStatus','OK')`).run();
+  db.prepare('UPDATE order_intake_items SET last_seen_at=? WHERE product_order_id=?').run('2026-12-03T12:00:00Z', older.productOrderId);
+  const before = getOrderManagement(db, { workDate }).orders.find(row => row.productOrderId === confirmed.productOrderId);
+  const naver = {
+    listNewOrders: async () => ({ orders: [added] }),
+    queryProductOrders: async ids => {
+      assert.deepEqual(new Set(ids), new Set([confirmed, shipped, tracked, canceled].map(row => row.productOrderId)));
+      return [
+        { ...confirmed, placeOrderStatus: 'OK' },
+        { ...shipped, placeOrderStatus: 'OK', status: 'DELIVERING' },
+        { ...tracked, placeOrderStatus: 'OK', trackingNumber: '45681000001' },
+        { ...canceled, placeOrderStatus: 'OK', status: 'CANCELED', quantity: 0 },
+      ];
+    },
+  };
+  const result = await collectOrderIntake(db, { workDate: '2026-12-04', naver, client: naming });
+  assert.equal(result.collection.added, 1);
+  const restored = getOrderManagement(db).orders;
+  assert.deepEqual(restored.map(row => [row.productOrderId, row.state, row.workDate]).sort(), [
+    [confirmed.productOrderId, 'pending', workDate], [tracked.productOrderId, 'hold', workDate],
+    [added.productOrderId, 'pending', '2026-12-04'],
+  ]);
+  const row = restored.find(row => row.productOrderId === confirmed.productOrderId);
+  assert.deepEqual([row.id, row.cleanedName, row.placeOrderStatus], [before.id, before.cleanedName, 'OK']);
 });

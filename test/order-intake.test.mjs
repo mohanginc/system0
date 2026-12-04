@@ -121,8 +121,10 @@ test('수집은 원본과 상품 금액을 기록하고 재수집·부분취소�
 
   phase = 'confirmed';
   time += 1000;
-  assert.equal((await collect()).summary.quantity, 0);
-  assert.equal(db.prepare('SELECT state FROM order_intake_items').get().state, 'closed');
+  const confirmed = await collect();
+  assert.equal(confirmed.summary.quantity, 1);
+  assert.deepEqual(confirmed.orders.map(({ id, state, placeOrderStatus, cleanedName }) => ({ id, state, placeOrderStatus, cleanedName })),
+    [{ id: order.id, state: 'pending', placeOrderStatus: 'OK', cleanedName: editedName }]);
   assert.equal(db.prepare('SELECT count(*) AS count FROM order_intake_snapshots').get().count, 3);
   assert.equal(db.prepare('SELECT count(*) AS count FROM order_intake_reviews').get().count, 2);
 });
