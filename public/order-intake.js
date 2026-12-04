@@ -50,7 +50,7 @@ function message(text, error = false) {
   node.classList.toggle('error', error);
 }
 
-function setBusy(value, collectLabel = '네이버 주문 가져오기') {
+function setBusy(value, collectLabel = '네이버 수집·발주확인') {
   busy = value;
   $('intake-results').setAttribute('aria-busy', String(value));
   $('collect-button').textContent = collectLabel;
@@ -72,12 +72,23 @@ function orderStatus(order) {
   if (order.state === 'closed') return ['판매채널 처리 완료', 'closed'];
   if (order.exchangeAwaitingReturn) return ['회수 확인 후 발송', 'attention'];
   if (order.dispatchHeld) return ['system0 출고 보류', 'attention'];
+  if (order.naverAddressRefreshPending) return ['배송지 확인 필요', 'attention'];
   if (order.state === 'hold') return ['판매채널 보류', 'attention'];
   if (order.state === 'unverified') return ['주문 상태 미확인', 'attention'];
   if (order.namingStatus === 'pending') return ['상품명 미정리', 'pending'];
   if (!order.skuBarcode) return ['바코드 없음', 'attention'];
   if (order.namingStatus === 'attention') return ['상품명 확인 필요', 'attention'];
   return order.namingStatus === 'confirmed' ? ['검수 완료', 'confirmed'] : ['정리 완료', 'confirmed'];
+}
+
+function dispatchBlockReason(order, box, destinationReady) {
+  if (order.canceled || order.manuallyCanceled || order.state === 'closed' || order.dispatchHeld || order.exchangeAwaitingReturn) return '';
+  if (order.naverAddressRefreshPending) return '네이버에서 변경된 배송지를 아직 확인하지 못했습니다. 주문을 다시 가져오면 재조회합니다.';
+  if (order.state === 'unverified') return '판매채널의 최신 주문 상태를 확인하지 못했습니다.';
+  if (order.state === 'hold' && order.giftReceivingStatus === 'WAIT_FOR_RECEIVING') return '선물 수령인이 배송지를 입력하기 전입니다.';
+  if (order.state === 'hold') return '판매채널의 주문 상태와 송장·취소·교환·반품 내역을 확인해 주세요.';
+  if (box?.needsReview) return '상자에 담긴 주문의 배송지와 수량을 다시 확인해 주세요.';
+  return destinationReady === false ? '수취인과 기본 주소를 확인해 주세요.' : '';
 }
 
 function openNameEdit(order) {
@@ -320,7 +331,6 @@ function renderOrders() {
       source.append(delivery);
     }
     const destinationReady = box?.destinationReady ?? packingOrder?.destinationReady;
-    if (!dispatched && destinationReady === false) source.append(element('small', '배송지 확인 필요', 'destination-attention'));
     const original = row.insertCell();
     original.classList.add('intake-original-product');
     original.textContent = order.productName || order.originalName;
@@ -339,6 +349,8 @@ function renderOrders() {
     if ((!dispatched && !order.manuallyCanceled) || order.canceled) labels.append(element('span', label, `status ${state}`));
     if (order.manuallyCanceled) labels.append(element('span', '수동 취소', 'status manual-canceled'));
     status.append(labels);
+    const dispatchNotice = !dispatched && dispatchBlockReason(order, box, destinationReady);
+    if (dispatchNotice) status.append(element('small', dispatchNotice, 'destination-attention'));
     if (registered && !dispatched && reviewHere) status.append(element('small', `등록 ${count(order.registeredQuantity)}개 · 남음 ${count(order.quantity)}개`));
     if (!dispatched && order.namingNote) status.append(element('small', order.namingNote));
     const actions = [];
@@ -417,19 +429,45 @@ async function loadOrders(search = activeSearch) {
   finally { setBusy(false); }
 }
 
+function refreshDefaultCollectionDate() {
+  const input = $('collection-date');
+  if (!collectionDateChosen) input.value = koreaToday();
+  return input;
+}
+
+function naverConfirmationMessage(confirmation) {
+  if (!confirmation || !confirmation.requestedCount && !confirmation.skippedCount) return '';
+  const parts = [`네이버 발주확인 완료 ${count(confirmation.confirmedCount)}건`];
+  if (confirmation.failedCount) {
+    const failures = confirmation.failures.slice(0, 3).map(item => item.productOrderId).join(', ');
+    parts.push(`발주확인 미완료 ${count(confirmation.failedCount)}건${failures ? ` (${failures}${confirmation.failedCount > 3 ? ' 외' : ''})` : ''}`);
+  }
+  if (confirmation.skippedCount) parts.push(`발주확인 대상 제외 ${count(confirmation.skippedCount)}건`);
+  if (confirmation.addressUpdatedCount) parts.push(`변경 배송지 반영 ${count(confirmation.addressUpdatedCount)}건`);
+  if (confirmation.addressPendingCount) {
+    const ids = (confirmation.addressPendingProductOrderIds || []).slice(0, 3).join(', ');
+    const sample = ids ? ` (${ids}${confirmation.addressPendingCount > 3 ? ' 외' : ''})` : '';
+    parts.push(`배송지 확인 필요 ${count(confirmation.addressPendingCount)}건${sample} · 확인 전 출고 보류`);
+  }
+  return parts.join(' · ');
+}
+
 async function runIntake(action, { file, selectedDate, naverPassword } = {}) {
   if (!canUpdateOrders()) return;
   const naver = action === 'collect';
-  const dateInput = $('collection-date');
-  if (naver && !collectionDateChosen) dateInput.value = koreaToday();
-  if ((naver || file) && selectedDate === undefined && !dateInput.reportValidity()) return;
-  const workDate = selectedDate ?? dateInput.value;
+  let workDate = selectedDate;
+  if ((naver || file) && workDate === undefined) {
+    const dateInput = refreshDefaultCollectionDate();
+    if (!dateInput.reportValidity()) return;
+    workDate = dateInput.value;
+  }
   const passwordDialog = $('naver-password-dialog');
   const passwordError = $('naver-password-error');
   const retryingNaverFile = action === 'naver-file' && passwordDialog.open;
   if (retryingNaverFile) passwordError.hidden = true;
-  setBusy(true, naver ? '주문 수집 중…' : '네이버 주문 가져오기');
-  message(action === 'normalize' ? '미정리 상품명을 정리하고 있습니다.' : '주문을 가져오고 상품명을 정리하고 있습니다.');
+  setBusy(true, naver ? '수집·발주확인 중…' : undefined);
+  message(naver ? '네이버 주문을 저장하고 발주확인을 진행하고 있습니다.'
+    : action === 'normalize' ? '미정리 상품명을 정리하고 있습니다.' : '주문을 가져오고 상품명을 정리하고 있습니다.');
   try {
     const options = { method: 'POST' };
     if (naver) {
@@ -457,8 +495,8 @@ async function runIntake(action, { file, selectedDate, naverPassword } = {}) {
         result.unverified ? `상태 미확인 ${count(result.unverified)}건` : '',
         result.held ? `보류 ${count(result.held)}건` : ''].filter(Boolean).join(' · ')
       : '상품명 정리를 마쳤습니다.';
-    message([result || !data.namingError ? summary : '', data.namingError, packingError].filter(Boolean).join(' '),
-      Boolean(data.namingError || packingError));
+    message([result || !data.namingError ? summary : '', naverConfirmationMessage(data.confirmation), data.namingError, packingError]
+      .filter(Boolean).join(' '), Boolean(data.namingError || packingError || data.confirmation?.failedCount || data.confirmation?.addressPendingCount));
   } catch (error) {
     if (action === 'naver-file' && ['naver_order_password_required', 'naver_order_password_invalid'].includes(error.code)) {
       pendingNaverFile = { file, selectedDate: workDate };
@@ -794,8 +832,7 @@ function initIntakeFreeze() {
   apply();
 }
 
-$('collection-date').value = koreaToday();
-$('collection-date').addEventListener('input', event => {
+refreshDefaultCollectionDate().addEventListener('input', event => {
   collectionDateChosen = Boolean(event.currentTarget.value);
 });
 initIntakeFreeze();
@@ -814,7 +851,7 @@ $('reset-search').addEventListener('click', () => {
 $('collect-button').addEventListener('click', () => runIntake('collect'));
 for (const [provider, action] of [['naver', 'naver-file'], ['coupang', 'coupang']]) {
   const input = $(`${provider}-file`);
-  $(`${provider}-button`).addEventListener('click', () => { if (canUpdateOrders() && $('collection-date').reportValidity()) input.click(); });
+  $(`${provider}-button`).addEventListener('click', () => { if (canUpdateOrders() && refreshDefaultCollectionDate().reportValidity()) input.click(); });
   input.addEventListener('change', () => {
     const [file] = input.files;
     input.value = '';

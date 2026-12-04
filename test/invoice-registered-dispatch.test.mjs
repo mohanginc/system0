@@ -44,7 +44,11 @@ const order = (suffix, productName, parent = orderId) => ({
 function naverWorkbook(products) {
   return file('네이버 발송대기.xlsx', [
     ['상품주문번호', '주문번호', '상품명', '수량', '수취인명', '수취인연락처1', '통합배송지', '주문상태'],
-    ...products.map(item => [item.productOrderId, item.orderId, item.productName, item.quantity, recipient, phone, address, 'PAYED']),
+    ...products.map(item => {
+      const shipping = item.sourcePayload?.content?.productOrder?.shippingAddress || shippingAddress;
+      const fullAddress = [shipping.baseAddress, shipping.detailedAddress].filter(Boolean).join(' ');
+      return [item.productOrderId, item.orderId, item.productName, item.quantity, recipient, phone, fullAddress, 'PAYED'];
+    }),
   ]);
 }
 
@@ -329,11 +333,12 @@ test('배송지가 다른 분리 상자는 각 송장을 검증하고 파일에�
   assert.deepEqual(excel.slice(1).map(row => [row[0], row[3]]), [[product.productOrderId, representative]]);
 });
 
-test('가상 주문 수집부터 네이버 송장 엑셀까지 합배송·분리배송과 수동 취소를 검증한다', async t => {
+test('가상 주문 수집부터 네이버 송장 엑셀까지 합배송·분리배송과 상세주소 없는 주문의 수동 취소·복원을 검증한다', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-27T03:00:00Z') });
   const combined = [order(30, '가상 쿠션'), order(31, '가상 방수커버')];
   const split = { ...order(32, '가상 분리 쿠션', '2026112712345032'), quantity: 2 };
   const extra = order(33, '가상 취소 주문', '2026112712345033');
+  extra.sourcePayload.content.productOrder.shippingAddress = { name: recipient, tel1: phone, baseAddress, zipCode: '01234' };
   const products = [...combined, split, extra];
   const naver = { listNewOrders: async () => ({ orders: products }), queryProductOrders: async () => [] };
   const { request } = await boot(t, naver);
@@ -346,6 +351,7 @@ test('가상 주문 수집부터 네이버 송장 엑셀까지 합배송·분리
   const byProduct = new Map(collected.orders.map(item => [item.productOrderId, item]));
   const member = item => ({ orderItemId: byProduct.get(item.productOrderId).id, quantity: 1 });
   const initial = await read(packingPath);
+  assert.equal(initial.orders.find(item => item.id === member(extra).orderItemId).destinationReady, true);
   const packed = await read(packingPath, json('PATCH', { expectedVersion: initial.version, removeBoxIds: [], boxes: [
     { items: combined.map(member) }, { items: [member(split)] }, { items: [member(split)] },
   ] }));
@@ -406,6 +412,7 @@ test('가상 주문 수집부터 네이버 송장 엑셀까지 합배송·분리
   const restored = await logen();
   assert.equal(restored.length, 4);
   const restoredRow = restored.find(row => row['체결번호'] === extra.orderId);
+  assert.equal(restoredRow['주소'], baseAddress);
   const complete = await upload(products, [...issued, label(restoredNumber, restoredRow)]);
   assert.deepEqual(rows(await create(complete)), [...expected, [extra.productOrderId, restoredNumber]]);
   assert.notEqual(complete.run.id, imported.run.id);

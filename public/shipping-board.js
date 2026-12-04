@@ -238,7 +238,7 @@ function renderPreview(data) {
   $('board-empty').hidden = Boolean(data?.groups.length);
   $('empty-title').textContent = data ? '조회 기간에 발주 미확인 주문이 없습니다.' : '포장을 준비할 신규 주문을 확인하세요.';
   $('empty-description').textContent = data ? '새 주문은 갱신 버튼을 눌러 확인할 수 있습니다.' : '갱신하면 상품명 정리까지 진행합니다. 주문 상태는 바뀌지 않습니다.';
-  $('board-footnote').textContent = '부분 취소를 반영한 상품주문별 잔여 수량입니다. 합포장 상자 수가 아니며, 발주확인은 주문 수집 담당자가 별도로 처리합니다. 조회 결과는 저장하지 않아 화면을 다시 열면 재조회가 필요합니다.';
+  $('board-footnote').textContent = '부분 취소를 반영한 상품주문별 잔여 수량입니다. 조회 결과는 저장하지 않아 화면을 다시 열면 재조회가 필요합니다.';
 }
 function selectMode(next) {
   if (busy || mode === next) return;

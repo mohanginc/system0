@@ -14,7 +14,7 @@ function item(productOrderId = '202610170000000001', changes = {}, orderId = '20
       baseAddress: '모의시 모의구 도로 10', detailedAddress: '비공개 상세 101동 202호' }, ...changes,
   } } };
 }
-function fixture(orderReply = () => response(200, page()), tokenReply) {
+function fixture(orderReply = () => response(200, page()), tokenReply, { confirm = false } = {}) {
   let time = end, tokenCount = 0, orderCount = 0;
   const requests = [], waits = [];
   const client = createNaverClient({ clientId: 'mock-client-id', clientSecret: '$2b$04$abcdefghijklmnopqrstuu',
@@ -33,8 +33,8 @@ function fixture(orderReply = () => response(200, page()), tokenReply) {
         tokenCount++;
         return tokenReply ? tokenReply(tokenCount) : response(200, { access_token: `mock-token-${tokenCount}`, expires_in: 3600 });
       }
-      assert.equal(parsed.pathname, '/external/v1/pay-order/seller/product-orders');
-      assert.equal(options.method, 'GET', '주문 리소스는 조회만 허용합니다.');
+      assert.equal(parsed.pathname, '/external/v1/pay-order/seller/product-orders' + (confirm ? '/confirm' : ''));
+      assert.equal(options.method, confirm ? 'POST' : 'GET');
       orderCount++;
       return orderReply(parsed, options, orderCount);
     },
@@ -232,4 +232,51 @@ test('설정을 명시적으로 비우거나 잘못된 시크릿을 주면 외�
     await assert.rejects(client.listNewOrders(), /네이버 API/);
     assert.equal(count, 0);
   }
+});
+
+test('발주 확인은 최대 30개씩 보내고 일부 성공·주소 변경·거절·누락을 구분한다', async () => {
+  const ids = Array.from({ length: 65 }, (_, index) => '0020261217000' + String(index).padStart(5, '0'));
+  const sent = [];
+  const mock = fixture((_url, options, count) => {
+    assert.equal(options.headers['Content-Type'], 'application/json');
+    assert.equal(options.headers.Authorization, 'Bearer mock-token-1');
+    const batch = JSON.parse(options.body).productOrderIds;
+    sent.push(batch);
+    if (count === 1) return response(200, { data: {
+      successProductOrderInfos: batch.slice(2).map((productOrderId, index) => ({ productOrderId, isReceiverAddressChanged: index === 0 })),
+      failProductOrderInfos: [{ productOrderId: batch[0], code: '104443', message: '노출 금지 네이버 원문 010-0000-0000' }],
+    } });
+    if (count === 2) return response(503, { message: '노출 금지 네이버 원문' });
+    return response(200, { data: { successProductOrderInfos: batch.map(productOrderId => ({ productOrderId })) } });
+  }, undefined, { confirm: true });
+  const result = await mock.client.confirmProductOrders(ids);
+  assert.deepEqual(sent, [ids.slice(0, 30), ids.slice(30, 60), ids.slice(60)]);
+  assert.deepEqual(result.confirmedIds, [...ids.slice(2, 30), ...ids.slice(60)]);
+  assert.deepEqual(result.addressChangedIds, [ids[2]]);
+  assert.deepEqual(result.failed.map(({ productOrderId, code }) => [productOrderId, code]), [
+    [ids[0], '104443'], [ids[1], 'unverified'], ...ids.slice(30, 60).map(id => [id, 'unverified']),
+  ]);
+  assert.doesNotMatch(JSON.stringify(result), /노출 금지|mock-token|010-0000-0000/);
+});
+
+test('발주 확인은 인증 거절만 한 번 재시도하고 모순 응답을 확인 완료로 처리하지 않는다', async () => {
+  const ids = ['002026121700000101', '002026121700000102', '002026121700000103'];
+  const mock = fixture((_url, options, count) => {
+    assert.equal(options.headers.Authorization, `Bearer mock-token-${count}`);
+    if (count === 1) return response(401, { message: '만료된 토큰' });
+    return response(200, { data: {
+      successProductOrderInfos: [{ productOrderId: ids[0], isReceiverAddressChanged: 'true' },
+        { productOrderId: ids[1], isReceiverAddressChanged: false }, { productOrderId: ids[2], isReceiverAddressChanged: false }],
+      failProductOrderInfos: [{ productOrderId: ids[1], code: '104443' }],
+    } });
+  }, undefined, { confirm: true });
+  const result = await mock.client.confirmProductOrders(ids);
+  assert.equal(mock.orderCount(), 2);
+  assert.equal(mock.tokenCount(), 2);
+  assert.deepEqual(result.confirmedIds, [ids[2]]);
+  assert.deepEqual(result.addressChangedIds, []);
+  assert.deepEqual(result.failed.map(({ productOrderId, code }) => [productOrderId, code]),
+    ids.slice(0, 2).map(id => [id, 'unverified']));
+  await assert.rejects(mock.client.confirmProductOrders([ids[0], ids[0]]), /상품주문번호/);
+  assert.equal(mock.orderCount(), 2);
 });

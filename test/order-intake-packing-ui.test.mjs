@@ -54,7 +54,7 @@ function render(orders, boxes, { packingOrders = orders, scopeOrderIds, dispatch
   get('intake-table').tHead = { rows: [{ cells: ['채널', '원본', '정리', '수량', '상태', '상자에 담기'].map(textContent => ({ textContent })) }] };
   const context = vm.createContext({ document: { getElementById: get, createElement: tag => new Node(tag),
     createDocumentFragment: () => new Node('fragment'), querySelectorAll: () => [] },
-    window: { confirm: () => true }, AbortSignal, URLSearchParams, crypto: { randomUUID },
+    window: { confirm: () => true }, AbortSignal, URLSearchParams, File, FormData, crypto: { randomUUID },
     Option: class extends Node {
       constructor(text, value) { super('option'); this.textContent = text; this.value = value; }
     }, fetch, orders, boxes, packingOrders, scopeOrderIds, dispatchBoxes });
@@ -87,25 +87,32 @@ const descendants = (node, predicate) => [node, ...node.children.flatMap(child =
 const orderRows = (rows, id) => rows.filter(row => row.cells[0].textContent.includes(`test-order-${id}`));
 const badges = rows => rows.flatMap(row => descendants(row, el => el.classList.contains('pack-kind')).map(el => el.textContent));
 
-test('네이버 주문 수집은 이전 화면의 기본 날짜를 갱신하고 직접 지정한 날짜는 유지한다', async () => {
-  const workDates = [];
-  const { get, run } = render([], [], { fetch: async (route, options) => {
-    if (route === '/api/order-intake/collect') workDates.push(JSON.parse(options.body).workDate);
-    return { ok: true, json: async () => ({ orders: [], boxes: [], summary: {},
-      collection: { added: 0, updated: 0, unchanged: 0 } }) };
-  } });
-  const date = get('collection-date');
-  const today = run('koreaToday()');
-  const collect = () => run("runIntake('collect')");
-  date.reportValidity = () => true;
-  date.value = '2025-12-01';
-  await collect();
-  assert.equal(date.value, today);
-  date.value = '2025-12-02';
-  date.listeners.input({ currentTarget: date });
-  await collect();
-  assert.equal(date.value, '2025-12-02');
-  assert.deepEqual(workDates, [today, '2025-12-02']);
+test('주문 수집과 파일 업로드는 기본 날짜를 갱신하고 직접 지정한 날짜는 유지한다', async t => {
+  for (const action of ['collect', 'naver-file', 'coupang']) {
+    await t.test(action, async () => {
+      const workDates = [];
+      const isUpload = action !== 'collect';
+      const { get, run } = render([], [], { fetch: async (route, options) => {
+        if (route === '/api/order-intake/' + action) {
+          workDates.push(isUpload ? options.body.get('workDate') : JSON.parse(options.body).workDate);
+        }
+        return { ok: true, json: async () => ({ orders: [], boxes: [], summary: {},
+          collection: { added: 0, updated: 0, unchanged: 0 } }) };
+      } });
+      const date = get('collection-date');
+      const today = run('koreaToday()');
+      const collect = () => run(`runIntake('${action}', ${isUpload ? "{ file: new File([], '가상주문.xlsx') }" : '{}'})`);
+      date.reportValidity = () => true;
+      date.value = '2025-12-01';
+      await collect();
+      assert.equal(date.value, today);
+      date.value = '2025-12-02';
+      date.listeners.input({ currentTarget: date });
+      await collect();
+      assert.equal(date.value, '2025-12-02');
+      assert.deepEqual(workDates, [today, '2025-12-02']);
+    });
+  }
 });
 
 test('수동 주문 폼에서 등록 상품과 임의 세트를 선택하고 실패 후 같은 요청으로 다시 저장한다', async () => {
@@ -475,6 +482,18 @@ test('출고와 판매채널 취소를 표시하고 부분 출고의 남은 수�
   assert.match(rows[2].cells[4].textContent, /판매채널 취소/);
   assert.match(rows[3].cells[4].textContent, /system0 출고 보류/);
   assert.equal(descendants(rows[3], el => el.type === 'checkbox').length, 0);
+});
+
+test('출고가 막힌 주문의 상태 바로 아래에 해당 주문의 사유를 표시한다', () => {
+  const pendingAddress = { ...order(1, 1, 0), state: 'unverified', naverAddressRefreshPending: true };
+  const ready = { ...order(2, 1, 0), availableQuantity: 1 };
+  const missingAddress = { ...order(3, 1, 0), availableQuantity: 1, destinationReady: false };
+  const { rows } = render([pendingAddress, ready, missingAddress], [], { packingOrders: [ready, missingAddress] });
+  const notices = rows.map(row => descendants(row.cells[4], node => node.classList.contains('destination-attention')));
+  assert.match(rows[0].cells[4].children[0].textContent, /배송지 확인 필요/);
+  assert.match(notices[0][0].textContent, /네이버에서 변경된 배송지를 아직 확인하지 못했습니다/);
+  assert.equal(notices[1].length, 0);
+  assert.match(notices[2][0].textContent, /수취인과 기본 주소/);
 });
 
 test('검색에서 일부만 보이는 상자와 숨겨진 주문은 출고 선택에서 제외한다', () => {

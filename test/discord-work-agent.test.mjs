@@ -6,6 +6,7 @@ import path from 'node:path';
 import * as XLSX from 'xlsx';
 import officeCrypto from 'officecrypto-tool';
 import { createDiscordHandler } from '../lib/discord-bot.mjs';
+import { listWorkAuditByOrder } from '../lib/work-audit.mjs';
 import { courierFile, naverFile, sourceFile } from './fixtures/weekend-invoices.mjs';
 
 process.env.SYSTEM0_ENV_FILE = path.join(os.tmpdir(), 'absent-system0-' + randomUUID());
@@ -112,7 +113,7 @@ async function boot(t, { botNaverPassword, botTrace, ...options } = {}) {
     form.append('files', new Blob([buffer]), name);
     return (await web('/api/import', { method: 'POST', body: form }, 201)).json();
   };
-  return { run, web, importFromWeb, calls, modelRequests, attachment, addAttachment };
+  return { run, web, importFromWeb, calls, modelRequests, attachment, addAttachment, db: app.locals.db };
 }
 
 test('봇이 네이버 수집·검수·준비 수량 조회를 조합하고 웹이 같은 상태를 읽습니다', async t => {
@@ -153,6 +154,90 @@ test('봇이 네이버 수집·검수·준비 수량 조회를 조합하고 웹�
   assert.match(result.content, /새 상품주문 1건/);
   assert.match(result.content, /수집 주문 검수 저장/);
   assert.ok(session.calls.some(call => call.route === '/api/order-intake/orders/' + rowId && call.method === 'PATCH'));
+});
+
+test('봇과 공용 감사 로그가 주문 저장, 네이버 발주확인 미완료와 배송지 확인을 구분합니다', async t => {
+  const productOrderIds = ['202611270100000001', '202611270100000002', '202611270100000003', '202611270100000004'];
+  const [confirmed, pendingAddress, unverified, refreshedAddress] = productOrderIds;
+  const orders = productOrderIds.map(productOrderId => ({
+    productOrderId, orderId: '202611270099999999', productName: original[1][0], optionName: original[1][1],
+    status: 'PAYED', placeOrderStatus: 'NOT_YET', quantity: 1,
+  }));
+  const refreshed = { ...orders[3], placeOrderStatus: 'OK', sourcePayload: { productOrder: { placeOrderStatus: 'OK',
+    shippingAddress: { name: '가상 수취인 변경', tel1: '010-0000-0000', baseAddress: '서울 가상구 변경로 45', detailedAddress: '1층' } } } };
+  const confirmationCalls = [], trace = [];
+  const session = await boot(t, { botTrace: record => trace.push(record), naver: {
+    async listNewOrders() { return { orders }; },
+    async confirmProductOrders(ids) {
+      confirmationCalls.push(ids);
+      return { confirmedIds: [confirmed, pendingAddress, refreshedAddress], addressChangedIds: [pendingAddress, refreshedAddress],
+        failed: [{ productOrderId: unverified, code: 'unverified', message: '가상 수취인 원문 메시지' }] };
+    },
+    async queryProductOrders(ids) {
+      assert.deepEqual(ids, [pendingAddress, refreshedAddress]);
+      return [refreshed];
+    },
+  } });
+  const collect = tool('collect_naver_orders', { lookbackDays: null, workDate: null });
+  const counts = { requestedCount: 4, confirmedCount: 3, failedCount: 1, skippedCount: 0,
+    addressChangedCount: 2, addressUpdatedCount: 1, addressPendingCount: 1 };
+  const reply = await session.run('네이버 주문을 가져와서 배송준비로 바꿔줘.', [
+    collect,
+    result => {
+      assert.equal(result.collection.added, 4);
+      assert.deepEqual(result.confirmation, { ...counts, addressPendingProductOrderIds: [pendingAddress],
+        failures: [{ productOrderId: unverified, code: 'unverified' }] });
+      assert.match(result.reason, /발주확인 미완료 1건/);
+      return collect;
+    },
+    repeated => {
+      assert.equal(repeated.alreadyCompleted, true);
+      return '네이버 주문을 수집했습니다.';
+    },
+  ]);
+  assert.deepEqual(confirmationCalls, [productOrderIds]);
+  assert.match(reply.content, /새 상품주문 4건/);
+  assert.match(reply.content, /발주확인 완료 · 배송준비 3건/);
+  assert.match(reply.content, /변경 배송지 반영 1건/);
+  assert.match(reply.content, /미완료.*\n.*발주확인 미완료 1건/);
+  assert.match(reply.content, new RegExp(unverified));
+  assert.match(reply.content, new RegExp('배송지 확인 필요 1건.*' + pendingAddress + '.*출고 보류'));
+  const [event] = listWorkAuditByOrder(session.db, unverified);
+  assert.equal(event.action, 'order.collect.naver');
+  assert.equal(event.outcome, 'partial');
+  assert.equal(event.reasonCode, 'naver_place_confirmation_incomplete');
+  assert.deepEqual(event.details.confirmation, counts);
+  assert.deepEqual(event.targets.map(({ productOrderId, reasonCode }) => [productOrderId, reasonCode]), [
+    [confirmed, null], [pendingAddress, 'naver_place_address_unverified'], [unverified, 'unverified'], [refreshedAddress, null],
+  ]);
+  assert.ok(!JSON.stringify(event).includes('원문 메시지'));
+  const collectionTrace = trace.find(record => record.stage === 'agent.tool.result' && record.tool === 'collect_naver_orders');
+  assert.equal(collectionTrace?.outcome, 'partial');
+  assert.deepEqual(collectionTrace.result.confirmation, counts);
+
+  await t.test('변경 배송지가 반영된 주문은 완료로 기록합니다', async t => {
+    const session = await boot(t, { naver: {
+      async listNewOrders() { return { orders: [orders[3]] }; },
+      async confirmProductOrders() { return { confirmedIds: [refreshedAddress], addressChangedIds: [refreshedAddress], failed: [] }; },
+      async queryProductOrders() { return [refreshed]; },
+    } });
+    const reply = await session.run('네이버 주문을 가져와서 배송준비로 바꿔줘.', [
+      collect,
+      result => {
+        assert.equal(result.confirmation.addressUpdatedCount, 1);
+        assert.equal(result.confirmation.addressPendingCount, 0);
+        assert.equal(result.reason, undefined);
+        return '네이버 주문을 수집했습니다.';
+      },
+    ]);
+    assert.match(reply.content, /변경 배송지 반영 1건/);
+    assert.doesNotMatch(reply.content, /미완료|출고 보류/);
+    const [event] = listWorkAuditByOrder(session.db, refreshedAddress);
+    assert.equal(event.outcome, 'success');
+    assert.equal(event.reasonCode, null);
+    assert.equal(event.details.confirmation.addressUpdatedCount, 1);
+    assert.equal(event.targets[0].reasonCode, null);
+  });
 });
 
 test('봇이 쿠팡 첨부 엑셀을 웹과 같은 주문 수집에 저장합니다', async t => {
