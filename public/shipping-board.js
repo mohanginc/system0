@@ -163,7 +163,6 @@ function renderGroup(group, open, view = 'confirmed') {
   details.classList.toggle('is-complete', complete || mixedFinished); details.classList.toggle('is-unprepared', Boolean(group.unprepared));
   details.classList.toggle('is-attention', Boolean(group.needsAttention));
   details.classList.toggle('is-canceled', allCanceled);
-  details.classList.toggle('has-ready-stock', hasReadyStock);
   const summary = element('summary'), name = element('div', undefined, 'shipment-name');
   const title = element('h2'), titleText = group.name || '상품명 미정리';
   title.append(allCanceled ? element('s', titleText) : titleText);
@@ -184,21 +183,21 @@ function renderGroup(group, open, view = 'confirmed') {
   }
   if (mixedFinished) dispatchLabels.push(`취소 ${count(group.canceledBoxCount)}상자`);
   if (dispatchLabels.length) name.append(element('span', dispatchLabels.join(' · '), 'item-status'));
-  if (canEnterStock && !hasReadyStock) name.append(element('small', '재고 입력', 'stock-entry-hint'));
-  const quantity = element(hasReadyStock ? 'dl' : 'div', undefined, hasReadyStock ? 'stock-counts' : 'bundle-number');
   if (hasReadyStock) {
-    for (const [label, value, className] of [
-      ['포장할 개수', group.packingBoxCount, 'stock-packing-count'], ['전체 출고 개수', group.boxCount], ['기존 재고', group.readyStock],
-    ]) {
-      const metric = element('div', undefined, className);
+    const stockCounts = element('dl', undefined, 'stock-counts');
+    for (const [label, value] of [['전체 출고 개수', group.boxCount], ['기존 재고', group.readyStock]]) {
+      const metric = element('div');
       metric.append(element('dt', label), element('dd', count(value)));
-      quantity.append(metric);
+      stockCounts.append(metric);
     }
-  } else {
-    const displayedQuantity = completedDispatch ? completedCount : registered ? group.boxCount : group.count;
-    const displayedUnit = completedDispatch ? '출고 완료' : registered ? '상자' : preview ? '개' : '묶음';
-    quantity.append(element('strong', count(displayedQuantity)), element('span', displayedUnit));
+    name.append(stockCounts);
+  } else if (canEnterStock) {
+    name.append(element('small', '재고 입력', 'stock-entry-hint'));
   }
+  const quantity = element('div', undefined, 'bundle-number');
+  const displayedQuantity = hasReadyStock ? group.packingBoxCount : completedDispatch ? completedCount : registered ? group.boxCount : group.count;
+  const displayedUnit = hasReadyStock ? '포장할 개수' : completedDispatch ? '출고 완료' : registered ? '상자' : preview ? '개' : '묶음';
+  quantity.append(element('strong', count(displayedQuantity)), element('span', displayedUnit));
   const arrow = element('span', undefined, 'expand-arrow'); arrow.setAttribute('aria-hidden', 'true');
   summary.append(name, quantity, arrow); details.append(summary);
   const container = element('div', undefined, 'shipment-details'), table = element('table', undefined, 'shipment-table');

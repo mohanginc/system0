@@ -82,27 +82,13 @@ main.board-layout { max-width: 1920px; margin: 0 auto; padding: 20px 28px; displ
 .shipment-name h2 { margin: 0; font-size: clamp(22px, 1.65vw, 29px); line-height: 1.45; font-weight: 600; letter-spacing: -.6px; overflow-wrap: anywhere; }
 .shipment-name .item-status { display: block; margin-top: 9px; font-size: 11px; font-weight: 500; color: #805367; }
 .bundle-number { flex-shrink: 0; text-align: center; min-width: 66px; }
-.bundle-number strong, .stock-counts .stock-packing-count dd { display: block; font-size: 52px; line-height: 1.1; font-weight: 600; letter-spacing: -2px; font-variant-numeric: tabular-nums; }
+.bundle-number strong { display: block; font-size: 52px; line-height: 1.1; font-weight: 600; letter-spacing: -2px; font-variant-numeric: tabular-nums; }
 .bundle-number span { display: block; margin-top: 5px; font-size: 12px; color: var(--board-muted); }
-.stock-entry-hint { display: block; margin-top: 8px; font-size: 11px; color: var(--board-muted); }
-.shipment-card.has-ready-stock { container: stock-panel / inline-size; }
-.shipment-card.has-ready-stock summary {
-  display: grid; grid-template-columns: minmax(0, 1fr) auto 14px; grid-template-areas: "product counts arrow";
-}
-.has-ready-stock .shipment-name { grid-area: product; }
-.has-ready-stock .expand-arrow { grid-area: arrow; }
-.stock-counts {
-  grid-area: counts; display: grid; grid-template-columns: repeat(3, auto); gap: 14px;
-  margin: 0; align-items: start; text-align: center; font-variant-numeric: tabular-nums;
-}
-.stock-counts dt { font-size: 11px; color: var(--board-muted); white-space: nowrap; }
-.stock-counts dd { margin: 4px 0 0; font-size: clamp(26px, 2.6vw, 36px); font-weight: 600; line-height: 1.2; }
-@container stock-panel (max-width: 510px) {
-  .shipment-card.has-ready-stock summary {
-    grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "product arrow" "counts counts"; row-gap: 14px;
-  }
-  .stock-counts { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; text-align: left; }
-}
+.stock-entry-hint, .stock-counts { margin: 8px 0 0; font-size: 11px; color: var(--board-muted); }
+.stock-entry-hint { display: block; }
+.stock-counts { display: flex; flex-wrap: wrap; gap: 2px 12px; font-variant-numeric: tabular-nums; }
+.stock-counts div { display: flex; gap: 4px; }
+.stock-counts dd { margin: 0; font-weight: 600; }
 .expand-arrow { flex-shrink: 0; width: 9px; height: 9px; border: solid #886378; border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); margin: -5px 0 0 4px; }
 .shipment-card[open] .expand-arrow { transform: rotate(225deg); margin-top: 5px; }
 .shipment-card[open] summary { border-bottom: 1px solid var(--board-rose-line); }
@@ -164,7 +150,7 @@ html:fullscreen .shipping-board .header { display: none; }
 html:fullscreen .board-layout { grid-template-columns: 1fr; max-width: none; padding: 24px 32px; }
 html:fullscreen .board-sidebar { display: none; }
 html:fullscreen .shipment-name h2 { font-size: clamp(26px, 2vw, 36px); }
-html:fullscreen :is(.bundle-number strong, .stock-counts .stock-packing-count dd) { font-size: 62px; }
+html:fullscreen .bundle-number strong { font-size: 62px; }
 @media (max-width: 760px) {
   .board-modes { padding: 16px 16px 0; }
   main.board-layout { grid-template-columns: 1fr; padding: 18px 16px; gap: 20px; }
@@ -183,7 +169,7 @@ html:fullscreen :is(.bundle-number strong, .stock-counts .stock-packing-count dd
   .invoice-note { width: 100%; margin-left: 0; text-align: left; }
   .shipment-card summary { padding: 17px 16px; min-height: 114px; gap: 12px; }
   .shipment-name h2 { font-size: 22px; }
-  .bundle-number strong, .stock-counts .stock-packing-count dd { font-size: 44px; }
+  .bundle-number strong { font-size: 44px; }
   .shipment-table td, .shipment-table th { padding-left: 12px; padding-right: 12px; }
   .shipment-table .dispatch-action { width: 116px; }
   .list-heading { align-items: flex-start; font-size: 10px; }

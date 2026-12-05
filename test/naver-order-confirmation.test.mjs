@@ -120,3 +120,47 @@ test('수집 저장을 거절한 주문과 읽기 전용 조회는 네이버 발
   assert.equal(attempted, 0);
   assert.equal(db.prepare('SELECT count(*) AS count FROM order_intake_items').get().count, 0);
 });
+
+test('선물 수락 대기는 저장하거나 발주확인하지 않고 수락되면 같은 상품주문을 정상 처리한다', async t => {
+  const gift = suffix => order(suffix, { giftReceivingStatus: 'WAIT_FOR_RECEIVING', paidAt: '2026-12-01T02:00:00.000Z' });
+  const first = gift(1), legacy = gift(2);
+  const confirmationCalls = [];
+  let listed = [{ ...legacy, giftReceivingStatus: '', claimStatus: 'CANCEL_REQUEST' }];
+  const { db, request } = await start(t, {
+    listNewOrders: async ({ lookbackDays }) => {
+      assert.equal(lookbackDays, 30);
+      return { orders: listed };
+    },
+    queryProductOrders: async ids => {
+      assert.deepEqual(ids, [legacy.productOrderId]);
+      return [legacy];
+    },
+    confirmProductOrders: async ids => {
+      confirmationCalls.push(ids);
+      return { confirmedIds: ids, failed: [] };
+    },
+  });
+  const collect = () => request('/api/order-intake/collect', 'POST', 200, { lookbackDays: 30 });
+  await collect();
+  // 기존 버전에서 이미 저장한 선물 수락 대기 주문을 재현합니다.
+  db.prepare(`UPDATE order_intake_items SET order_json = json_set(order_json, '$.giftReceivingStatus', ?, '$.claimStatus', '')
+    WHERE product_order_id = ?`).run(legacy.giftReceivingStatus, legacy.productOrderId);
+  const savedOrders = () => db.prepare('SELECT id, product_order_id, state, order_json, source_hash FROM order_intake_items ORDER BY id').all();
+  const before = savedOrders();
+  listed = [first];
+  const awaiting = await collect();
+  assert.deepEqual(awaiting.collection, { added: 0, updated: 0, unchanged: 0, unverified: 0 });
+  assert.deepEqual(savedOrders(), before);
+  assert.equal(db.prepare('SELECT count(*) AS count FROM order_intake_snapshots').get().count, 1);
+  assert.deepEqual(confirmationCalls, []);
+
+  listed = [first, legacy].map(item => ({ ...item, giftReceivingStatus: 'RECEIVED' }));
+  const accepted = await collect();
+  assert.equal(accepted.collection.added, 1);
+  assert.equal(accepted.collection.updated, 1);
+  assert.equal(accepted.confirmation.confirmedCount, 2);
+  assert.deepEqual(confirmationCalls, [[first.productOrderId, legacy.productOrderId]]);
+  assert.equal(savedOrders()[0].id, before[0].id);
+  assert.deepEqual(accepted.orders.map(item => [item.giftReceivingStatus, item.placeOrderStatus, item.paidAt]),
+    [['RECEIVED', 'OK', first.paidAt], ['RECEIVED', 'OK', legacy.paidAt]]);
+});

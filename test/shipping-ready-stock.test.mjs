@@ -46,25 +46,36 @@ test('상품 패널의 당일 준비 재고를 웹과 디스코드에서 공유�
   assert.equal(edited.fulfillment.groups.find(group => group.key !== groupKey).readyStock, null);
   assert.equal(edited.summary.bundleCount, first.summary.bundleCount);
   assert.deepEqual(await labels(), initialLabels);
-  await t.test('재고 카드에서 포장할 개수를 먼저 크게 표시한다', { skip: !browserModule }, async chrome => {
+  await t.test('포장할 개수를 일반 카드와 같은 오른쪽 위치에 표시한다', { skip: !browserModule }, async chrome => {
     const { chromium } = await import(browserModule);
     const browser = await chromium.launch({ executablePath: process.env.SYSTEM0_TEST_CHROME_PATH || undefined });
     chrome.after(() => browser.close());
     const page = await browser.newPage({ viewport: { width: 1080, height: 960 } });
     await page.clock.setFixedTime(new Date());
     await page.goto(baseUrl + `/shipping-board.html?date=${date}`);
-    const stockCounts = page.locator('#registered-groups .stock-counts');
+    const cards = page.locator('#registered-groups .shipment-card');
+    const readyStockCard = cards.filter({ has: page.locator('.stock-counts') });
+    const stockCounts = readyStockCard.locator('.shipment-name .stock-counts');
     await stockCounts.waitFor();
-    assert.deepEqual(await stockCounts.locator('dt').allTextContents(), ['포장할 개수', '전체 출고 개수', '기존 재고']);
-    const metrics = stockCounts.locator('dd');
-    assert.deepEqual(await metrics.allTextContents(), ['3', '4', '1']);
-    const normal = page.locator('#registered-groups .bundle-number strong');
+    assert.deepEqual(await stockCounts.locator('dt').allTextContents(), ['전체 출고 개수', '기존 재고']);
+    assert.deepEqual(await stockCounts.locator('dd').allTextContents(), ['4', '1']);
+    const packing = readyStockCard.locator('.bundle-number strong');
+    assert.equal(await packing.textContent(), '3');
+    assert.equal(await readyStockCard.locator('.bundle-number span').textContent(), '포장할 개수');
+    const normal = cards.filter({ hasNot: page.locator('.stock-counts') }).locator('.bundle-number strong');
+    const placement = locator => locator.evaluate(el => {
+      const number = el.getBoundingClientRect(), summary = el.closest('summary').getBoundingClientRect();
+      const { fontSize, fontWeight, lineHeight } = getComputedStyle(el);
+      return { top: number.top - summary.top, right: summary.right - number.right, fontSize, fontWeight, lineHeight };
+    });
     for (const width of [1080, 390]) {
       await page.setViewportSize({ width, height: 960 });
-      const primarySize = await normal.evaluate(el => parseFloat(getComputedStyle(el).fontSize));
-      const [packingSize, ...secondarySizes] = await metrics.evaluateAll(elements => elements.map(el => parseFloat(getComputedStyle(el).fontSize)));
-      assert.equal(packingSize, primarySize);
-      assert.ok(secondarySizes.every(size => size < primarySize));
+      const packingPlacement = await placement(packing);
+      assert.deepEqual(packingPlacement, await placement(normal), `포장 수량 위치 및 글꼴 (${width}px)`);
+      const secondarySizes = await stockCounts.locator('dd').evaluateAll(elements => elements.map(el => parseFloat(getComputedStyle(el).fontSize)));
+      assert.ok(secondarySizes.every(size => size < parseFloat(packingPlacement.fontSize)));
+      const stockBounds = await stockCounts.boundingBox(), packingBounds = await packing.boundingBox();
+      assert.ok(stockBounds.x + stockBounds.width <= packingBounds.x);
     }
   });
   const scoped = await read(`${boardPath}?date=${date}&registeredAt=${encodeURIComponent(first.dispatchJobs[0].registeredAt)}`);
