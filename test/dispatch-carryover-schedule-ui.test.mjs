@@ -191,9 +191,10 @@ test('완료와 취소로 처리된 출고 상자는 상태별 수량을 표시�
 
   const cards = page.locator('#registered-groups .shipment-card');
   const settledCard = cards.filter({ has: page.getByRole('heading', { name: settled.name, exact: true }) });
-  await settledCard.getByText('출고 완료 15상자 · 취소 1상자', { exact: true }).waitFor();
+  await settledCard.getByText('취소 1상자', { exact: true }).waitFor();
   assert.match(await settledCard.getAttribute('class'), /\bis-complete\b/);
-  assert.equal(await settledCard.locator('.bundle-number').count(), 0);
+  assert.equal(await settledCard.locator('.bundle-number strong').textContent(), '15');
+  assert.equal(await settledCard.locator('.bundle-number span').textContent(), '출고 완료');
   const heldCard = cards.filter({ has: page.getByRole('heading', { name: heldGroup.name, exact: true }) });
   assert.doesNotMatch(await heldCard.getAttribute('class'), /\bis-complete\b/);
   await heldCard.getByText(/보류 1상자/).waitFor();
