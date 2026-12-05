@@ -210,7 +210,10 @@ test('웹 출고 등록 후 디스코드가 이월 상자를 완료하고 웹에
   const after = await read(management + '&dispatch=1&workDate=' + nextDate);
   assert.deepEqual(after.dispatchBoxes.map(item => [item.id, item.completionSource, item.canUndo]), [[box.id, 'manual', true]]);
   await read('/api/dispatch-completion', json('PATCH', { boxIds: [box.id], completed: false }));
-  assert.equal((await read('/api/shipping/board?date=' + nextDate)).fulfillment.awaitingConfirmationBoxCount, 1);
+  const todayBoard = await read('/api/shipping/board?date=' + nextDate);
+  assert.equal(todayBoard.fulfillment.awaitingConfirmationBoxCount, 0);
+  assert.deepEqual(todayBoard.fulfillment.boxes, []);
+  assert.deepEqual((await read(management + '&dispatch=pending')).dispatchBoxes.map(item => item.id), [box.id]);
   const events = db.prepare(`SELECT source, outcome FROM work_audit WHERE action = 'dispatch.completion.edit' ORDER BY id`).all();
   assert.deepEqual(events.map(event => [event.source, event.outcome]), [['discord', 'success'], ['web', 'success']]);
 });

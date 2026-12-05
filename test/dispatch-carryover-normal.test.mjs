@@ -283,6 +283,7 @@ test('3일 출고 시나리오와 웹·디스코드 결과 비교', async t => {
     const board = await entry.board(d1.date), status = await entry.status(d1.date);
     assert.equal(board.boxCount, 16);
     assert.equal(board.carriedOver, 6);
+    assert.equal(board.awaiting, 0);
     assert.deepEqual(board.carryovers.map(box => [box.dispatchDate, box.dispatchNumber]), state.oldNumbers.map(number => [d2.date, number]).sort());
     const unlabelled = status.filter(box => !box.tracking);
     assert.equal(unlabelled.filter(box => box.provider === 'naver').length, 10);
@@ -308,7 +309,7 @@ test('3일 출고 시나리오와 웹·디스코드 결과 비교', async t => {
     return { printed, exported: state.d1Export, pending };
   });
 
-  await step('테스트6 · D일 이월 포장 7상자·확인 대기 2상자와 신규 작업을 독립 처리한다', async entry => {
+  await step('테스트6 · D일 출고보드의 이월 포장 7상자와 주문 관리의 기존 확인 대기 2상자를 분리한다', async entry => {
     t.mock.timers.setTime(clock(d.date, '08:50:00'));
     const board = await entry.board(d.date), status = await entry.status(d.date), pending = await entry.status();
     const completed = [...await entry.status(d2.date), ...await entry.status(d1.date)].filter(box => box.completed);
@@ -316,7 +317,7 @@ test('3일 출고 시나리오와 웹·디스코드 결과 비교', async t => {
     assert.ok(completed.every(box => box.provider === 'naver'));
     assert.equal(board.boxCount, 7);
     assert.equal(board.carriedOver, 7);
-    assert.equal(board.awaiting, 2);
+    assert.equal(board.awaiting, 0);
     assert.equal(status.filter(box => !box.tracking && box.provider === 'naver').length, 2);
     assert.equal(status.filter(box => !box.tracking && box.provider === 'coupang').length, 5);
     assert.equal(pending.length, 2);

@@ -128,10 +128,13 @@ test('테스트16 · 브라우저 송장 처리와 봇 보관본, 누락 상자�
   await page.locator('#registered-groups summary').click();
   await page.getByText(`출고 상자 ${omitted.dispatchNumber}`, { exact: true }).waitFor();
   assert.equal(await page.getByText(`출고 상자 ${included.dispatchNumber}`, { exact: true }).count(), 0);
+  assert.equal(await page.locator('#bundle-count').textContent(), '1');
+  assert.doesNotMatch(await page.locator('#registered-count').textContent(), /판매채널 등록 확인 대기/);
 
   const reply = await bot('오늘 포장 대상과 판매채널 등록 확인 대기를 보고 이미 만든 네이버 파일을 다시 줘.', [
     boardTool(days.d), result => {
       assert.deepEqual(result.registered.groups.flatMap(group => group.dispatchNumbers), [omitted.dispatchNumber]);
+      assert.equal(result.registered.awaitingConfirmationBoxCount, 0);
       return boxesTool(null);
     }, result => {
       assert.deepEqual(result.boxes.map(box => box.id), [included.id]);
