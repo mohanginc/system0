@@ -82,7 +82,7 @@ main.board-layout { max-width: 1920px; margin: 0 auto; padding: 20px 28px; displ
 .shipment-name h2 { margin: 0; font-size: clamp(22px, 1.65vw, 29px); line-height: 1.45; font-weight: 600; letter-spacing: -.6px; overflow-wrap: anywhere; }
 .shipment-name .item-status { display: block; margin-top: 9px; font-size: 11px; font-weight: 500; color: #805367; }
 .bundle-number { flex-shrink: 0; text-align: center; min-width: 66px; }
-.bundle-number strong { display: block; font-size: 52px; line-height: 1.1; font-weight: 600; letter-spacing: -2px; font-variant-numeric: tabular-nums; }
+.bundle-number strong, .stock-counts .stock-packing-count dd { display: block; font-size: 52px; line-height: 1.1; font-weight: 600; letter-spacing: -2px; font-variant-numeric: tabular-nums; }
 .bundle-number span { display: block; margin-top: 5px; font-size: 12px; color: var(--board-muted); }
 .stock-entry-hint { display: block; margin-top: 8px; font-size: 11px; color: var(--board-muted); }
 .shipment-card.has-ready-stock { container: stock-panel / inline-size; }
@@ -164,7 +164,7 @@ html:fullscreen .shipping-board .header { display: none; }
 html:fullscreen .board-layout { grid-template-columns: 1fr; max-width: none; padding: 24px 32px; }
 html:fullscreen .board-sidebar { display: none; }
 html:fullscreen .shipment-name h2 { font-size: clamp(26px, 2vw, 36px); }
-html:fullscreen .bundle-number strong { font-size: 62px; }
+html:fullscreen :is(.bundle-number strong, .stock-counts .stock-packing-count dd) { font-size: 62px; }
 @media (max-width: 760px) {
   .board-modes { padding: 16px 16px 0; }
   main.board-layout { grid-template-columns: 1fr; padding: 18px 16px; gap: 20px; }
@@ -183,7 +183,7 @@ html:fullscreen .bundle-number strong { font-size: 62px; }
   .invoice-note { width: 100%; margin-left: 0; text-align: left; }
   .shipment-card summary { padding: 17px 16px; min-height: 114px; gap: 12px; }
   .shipment-name h2 { font-size: 22px; }
-  .bundle-number strong { font-size: 44px; }
+  .bundle-number strong, .stock-counts .stock-packing-count dd { font-size: 44px; }
   .shipment-table td, .shipment-table th { padding-left: 12px; padding-right: 12px; }
   .shipment-table .dispatch-action { width: 116px; }
   .list-heading { align-items: flex-start; font-size: 10px; }

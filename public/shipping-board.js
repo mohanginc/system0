@@ -187,10 +187,10 @@ function renderGroup(group, open, view = 'confirmed') {
   if (canEnterStock && !hasReadyStock) name.append(element('small', '재고 입력', 'stock-entry-hint'));
   const quantity = element(hasReadyStock ? 'dl' : 'div', undefined, hasReadyStock ? 'stock-counts' : 'bundle-number');
   if (hasReadyStock) {
-    for (const [label, value] of [
-      ['전체 출고 개수', group.boxCount], ['포장할 개수', group.packingBoxCount], ['기존 재고', group.readyStock],
+    for (const [label, value, className] of [
+      ['포장할 개수', group.packingBoxCount, 'stock-packing-count'], ['전체 출고 개수', group.boxCount], ['기존 재고', group.readyStock],
     ]) {
-      const metric = element('div');
+      const metric = element('div', undefined, className);
       metric.append(element('dt', label), element('dd', count(value)));
       quantity.append(metric);
     }

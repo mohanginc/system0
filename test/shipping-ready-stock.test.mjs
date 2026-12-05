@@ -7,6 +7,7 @@ const name = '가상 재고 검증 쿠션';
 const boardPath = '/api/shipping/board';
 const stockPath = '/api/shipping/ready-stock';
 const intake = '/api/order-intake';
+const browserModule = process.env.SYSTEM0_TEST_BROWSER_MODULE;
 const counts = group => [group.boxCount, group.packingBoxCount, group.readyStock];
 
 test('상품 패널의 당일 준비 재고를 웹과 디스코드에서 공유하고 다음 날에는 새로 입력한다', async t => {
@@ -14,7 +15,7 @@ test('상품 패널의 당일 준비 재고를 웹과 디스코드에서 공유�
   const orders = Array.from({ length: 5 }, (_, index) => naverOrder(index + 1, {
     productName: index === 4 ? '가상 별도 상품' : name,
   }));
-  const { app, bot, read, web } = await launchScenario(t, { naver: {
+  const { app, baseUrl, bot, read, web } = await launchScenario(t, { naver: {
     async listNewOrders() { return { orders }; },
   } });
   const board = (day = date) => read(`${boardPath}?date=${day}`);
@@ -45,6 +46,27 @@ test('상품 패널의 당일 준비 재고를 웹과 디스코드에서 공유�
   assert.equal(edited.fulfillment.groups.find(group => group.key !== groupKey).readyStock, null);
   assert.equal(edited.summary.bundleCount, first.summary.bundleCount);
   assert.deepEqual(await labels(), initialLabels);
+  await t.test('재고 카드에서 포장할 개수를 먼저 크게 표시한다', { skip: !browserModule }, async chrome => {
+    const { chromium } = await import(browserModule);
+    const browser = await chromium.launch({ executablePath: process.env.SYSTEM0_TEST_CHROME_PATH || undefined });
+    chrome.after(() => browser.close());
+    const page = await browser.newPage({ viewport: { width: 1080, height: 960 } });
+    await page.clock.setFixedTime(new Date());
+    await page.goto(baseUrl + `/shipping-board.html?date=${date}`);
+    const stockCounts = page.locator('#registered-groups .stock-counts');
+    await stockCounts.waitFor();
+    assert.deepEqual(await stockCounts.locator('dt').allTextContents(), ['포장할 개수', '전체 출고 개수', '기존 재고']);
+    const metrics = stockCounts.locator('dd');
+    assert.deepEqual(await metrics.allTextContents(), ['3', '4', '1']);
+    const normal = page.locator('#registered-groups .bundle-number strong');
+    for (const width of [1080, 390]) {
+      await page.setViewportSize({ width, height: 960 });
+      const primarySize = await normal.evaluate(el => parseFloat(getComputedStyle(el).fontSize));
+      const [packingSize, ...secondarySizes] = await metrics.evaluateAll(elements => elements.map(el => parseFloat(getComputedStyle(el).fontSize)));
+      assert.equal(packingSize, primarySize);
+      assert.ok(secondarySizes.every(size => size < primarySize));
+    }
+  });
   const scoped = await read(`${boardPath}?date=${date}&registeredAt=${encodeURIComponent(first.dispatchJobs[0].registeredAt)}`);
   assert.deepEqual(counts(findGroup(scoped)), [4, undefined, undefined]);
 

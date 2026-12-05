@@ -152,6 +152,116 @@ async function boot(t, naver, { client = null, discordConfig = null } = {}) {
   return { db, request, baseUrl, scheduledNaverCheck: app.locals.runNaverDispatchSchedule };
 }
 
+test('웹과 디스코드 재매칭은 배송지 판정을 공유하고 주소가 다르거나 불분명한 송장을 보류한다', async t => {
+  const date = '2026-12-05', scope = { guildId: '111111111111111111', channelId: '222222222222222222', userId: '333333333333333333' };
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse(date + 'T02:00:00Z') });
+  const text = '저장된 오늘 로젠 파일로 다시 매칭해줘';
+  const config = { secret: 'address-review-test-key', guildId: scope.guildId, channelIds: [scope.channelId],
+    userIds: [scope.userId], plainMessageChannelIds: [scope.channelId], publicOrigin: 'https://system0.example' };
+  const storedAddress = '서울특별시 테스트구 가상동 301 모형아파트';
+  const saved = storedAddress + ' 101동 301호';
+  const same = '서울 테스트구 시험로 ** (가상동, 모형아파트) 101동 301호';
+  const different = '서울 테스트구 다른로 50 (다른동, 다름아파트) 101동 301호';
+  const uncertain = '서울 테스트구 시험로 **** (가상동 ****) *******';
+  const alteredUnit = storedAddress + ' (****) 101동 309호';
+  const products = Array.from({ length: 6 }, (_, i) => {
+    const item = order(i + 1, '가상 제품 ' + i, String(2026120500042000 + i));
+    item.sourcePayload.content.productOrder.shippingAddress = { ...shippingAddress, baseAddress: storedAddress, detailedAddress: '101동 301호' };
+    return item;
+  });
+  const verdicts = new Map([[same, 'same'], [different, 'different'], [uncertain, 'uncertain']]);
+  let failing = true, addressCalls = 0, priorRun, resolvedRun;
+  const client = { responses: { create: async input => {
+    if (input.text?.format?.name === 'invoice_addresses') {
+      addressCalls++;
+      assert.equal(input.store, false);
+      const rows = JSON.parse(input.input);
+      assert.equal(rows.length, 3);
+      for (const { id, dispatchAddress, courierAddress, ...rest } of rows) {
+        assert.ok(Number.isInteger(id));
+        assert.equal(dispatchAddress, saved);
+        assert.ok(verdicts.has(courierAddress));
+        assert.deepEqual(rest, {});
+      }
+      if (failing) throw new Error('가상 AI 연결 실패');
+      return { output_text: JSON.stringify({ items: rows.map(({ id, courierAddress }) => ({ id, verdict: verdicts.get(courierAddress) })) }) };
+    }
+    assert.equal(JSON.parse(input.input[0].content).text, text);
+    const outputs = input.input.filter(entry => entry.type === 'function_call_output').map(entry => JSON.parse(entry.output));
+    if (outputs.length === 2) {
+      const result = outputs[1];
+      assert.equal(result.ok, true);
+      assert.equal(result.sourceRunId, priorRun);
+      resolvedRun = result.runId;
+      return { output: [], output_text: '저장된 파일로 다시 매칭했습니다.' };
+    }
+    const name = outputs.length ? 'rematch_invoice_files' : 'list_invoice_runs';
+    if (outputs.length) assert.ok(outputs[0].runs.some(run => run.runId === priorRun));
+    assert.ok(input.tools.some(tool => tool.name === name));
+    return { output: [{ type: 'function_call', id: 'fc_' + name, call_id: 'call_' + name,
+      name, arguments: JSON.stringify(outputs.length ? { runId: priorRun } : { date }) }] };
+  } } };
+  const naver = { listNewOrders: async () => ({ orders: products }), queryProductOrders: async ids => products
+    .filter(product => ids.includes(product.productOrderId)).map(product => ({
+      productOrderId: product.productOrderId, orderId: product.orderId, recipient, phone, address: storedAddress,
+      detailAddress: '101동 301호', status: 'PAYED', remainQuantity: 1, deliveryCompanyCode: '', trackingNumber: '',
+    })) };
+  const { db, request, baseUrl } = await boot(t, naver, { client, discordConfig: config });
+  const read = async (route, status = 200, options) => JSON.parse(await responseBytes(await request(route, options), status));
+  await collectOrderIntake(db, { naver });
+  const packing = getOrderPacking(db);
+  const { dispatchBoxes } = registerOrderDispatch(db, { expectedVersion: packing.version, boxIds: [],
+    orderItemIds: products.map(product => packing.orders.find(item => item.productOrderId === product.productOrderId).id) });
+  const labels = [same, different, uncertain, same, alteredUnit, saved].map((value, index) => [
+    String(45675001000 + index), dispatchReference(date, dispatchBoxes[index].id), recipient,
+    index === 3 ? '010-9999-9999' : '010-****-0012', value,
+  ]);
+  const courier = courierWorkbook(labels);
+  const issueFor = (view, index) => view.issues.find(issue => issue.kind === 'box_recipient_mismatch'
+    && issue.productOrderId === products[index].productOrderId);
+  const before = await uploadFiles(request, date, null, courier);
+  priorRun = before.run.id;
+  assert.match(issueFor(before, 0).message, /같은 배송지인지 확인/);
+  assert.equal(addressCalls, 1);
+  assert.equal(db.prepare('SELECT COUNT(*) AS count FROM invoice_address_reviews').get().count, 0);
+  const archived = db.prepare('SELECT issues_json FROM invoice_runs WHERE id = ?').get(priorRun).issues_json;
+  failing = false;
+  const calledRoutes = [];
+  const handle = createDiscordHandler({ config: { ...config, baseUrl }, fetcher: (url, options) => {
+    assert.equal(new URL(url).origin, baseUrl);
+    calledRoutes.push(new URL(url).pathname);
+    return fetch(url, options);
+  } });
+  const reply = await handle({ ...scope, id: '555555555555555555', botMessageId: '666666666666666666', kind: 'message', text });
+  assert.ok(resolvedRun > priorRun, reply.content);
+  assert.ok(calledRoutes.includes('/api/invoices/' + priorRun + '/rematch'));
+  const after = await read('/api/invoices/' + resolvedRun);
+  assert.equal(issueFor(after, 0), undefined);
+  assert.match(issueFor(after, 1).message, /다릅니다/);
+  assert.match(issueFor(after, 2).message, /같은 배송지인지 확인/);
+  assert.match(issueFor(after, 3).message, /다릅니다/);
+  assert.match(issueFor(after, 4).message, /다릅니다/);
+  assert.equal(issueFor(after, 5), undefined);
+  assert.equal(after.items.find(item => item.productOrderId === products[0].productOrderId).decision, 'include');
+  assert.equal(db.prepare('SELECT issues_json FROM invoice_runs WHERE id = ?').get(priorRun).issues_json, archived);
+  const management = await read('/api/order-intake?view=management&dispatch=1&workDate=' + date);
+  const box = index => management.dispatchBoxes.find(row => row.id === dispatchBoxes[index].id);
+  assert.equal(box(0).tracking.number, labels[0][0]);
+  assert.deepEqual([1, 2, 3, 4].map(index => box(index).tracking), Array(4).fill({ needsReview: true }));
+  assert.equal(box(5).tracking.number, labels[5][0]);
+  const reused = await uploadFiles(request, date, null, courier);
+  assert.equal(reused.run.id, resolvedRun);
+  const excel = await responseBytes(await request('/api/invoices/' + resolvedRun + '/file', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ mode: 'auto', expectedVersion: reused.viewVersion }),
+  }), 200);
+  assert.deepEqual(workbookRows(excel).slice(1).map(row => [row[0], row[3]]),
+    [0, 5].map(index => [products[index].productOrderId, labels[index][0]]));
+  const twoFiles = await uploadFiles(request, date, naverWorkbook(products), courier);
+  assert.deepEqual(products.map((_, i) => Boolean(issueFor(twoFiles, i))), [false, true, true, true, true, false]);
+  assert.equal(addressCalls, 2);
+});
+
 async function prepare(t, { sameParent = true, priorFailure = false, checkCancellation = false } = {}) {
   const [pillow, cover, extra] = [order(1, '수유쿠션'),
     order(2, '방수커버', sameParent ? orderId : '2026112712347000'), order(3, '예비커버')];

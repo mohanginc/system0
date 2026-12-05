@@ -25,7 +25,7 @@ import { getOrderPacking, reviseOrderPacking, reviseBoxDelivery, registerOrderDi
 import { createOrderExchange, getOrderExchange, listOrderExchanges, reviseExchangeRecovery, recordExchangeMovement,
   settleExchangeMovement, exchangeSettlement } from './lib/order-exchanges.mjs';
 import { attachExchangeTracking } from './lib/exchange-tracking.mjs';
-import { CARRIERS, unlockNaverFiles, classifyInvoiceFiles, prepareInvoiceFile, importInvoiceFiles, savedInvoiceInputs, listInvoiceRuns, listInvoiceDrafts, reviseInvoiceItems,
+import { CARRIERS, unlockNaverFiles, classifyInvoiceFiles, prepareInvoiceFile, importInvoiceFiles, reviewInvoiceImportAddresses, savedInvoiceInputs, listInvoiceRuns, listInvoiceDrafts, reviseInvoiceItems,
   exportInvoices, downloadInvoices, invoiceFileOrderIds, latestInvoice, refreshInvoiceStatus, refreshOutsideInvoiceStatus,
   invoiceView, invoiceSourceView, invoiceDateRunIds, checkInvoiceDate, applyInvoiceTrackingReview, confirmInvoiceTracking, lookupInvoiceOrder,
   checkNaverDispatchBox, dispatchBoxTracking, findNaverDispatchRun } from './lib/invoices.mjs';
@@ -251,7 +251,10 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
     if (genericFiles.length) ({ naverFiles, courierFiles } = await classifyInvoiceFiles(genericFiles, request.body?.naverPassword));
     const preparedNaverFiles = genericFiles.length ? naverFiles : await unlockNaverFiles(naverFiles, request.body?.naverPassword);
     if (invoiceChecking.size) return response.status(409).json({ error: '송장 등록 상태를 확인 중입니다. 완료 후 파일을 올려 주세요.' });
-    const detail = importInvoiceFiles(db, { naverFiles: preparedNaverFiles, courierFiles, carrier, batchIds, sourceDate, runningBatchIds: [...running] });
+    const inputs = { naverFiles: preparedNaverFiles, courierFiles, carrier, batchIds, sourceDate };
+    await reviewInvoiceImportAddresses(db, inputs, ai, model);
+    if (invoiceChecking.size) return response.status(409).json({ error: '송장 등록 상태를 확인 중입니다. 완료 후 파일을 올려 주세요.' });
+    const detail = importInvoiceFiles(db, { ...inputs, runningBatchIds: [...running] });
     audit.scope(request, { committed: true, runIds: [detail.run.id], details: { runId: detail.run.id } });
     await sendMatchedInvoice(response, detail);
   });
@@ -281,6 +284,8 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
     if (invoiceChecking.size) return busy();
     try {
       const inputs = await savedInvoiceInputs(db, id, options.naverPassword);
+      if (invoiceChecking.size) return busy();
+      await reviewInvoiceImportAddresses(db, inputs, ai, model);
       if (invoiceChecking.size) return busy();
       const before = db.prepare('SELECT MAX(id) AS id FROM invoice_runs').get().id;
       const detail = importInvoiceFiles(db, { ...inputs, runningBatchIds: [...running] });
