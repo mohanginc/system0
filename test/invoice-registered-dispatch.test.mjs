@@ -66,13 +66,81 @@ function appendFile(form, field, { originalname, buffer }) {
 
 async function uploadFiles(request, date, naverFile, courierFile, naverPassword = '') {
   const body = new FormData();
-  appendFile(body, 'naverFiles', naverFile);
+  if (naverFile) appendFile(body, 'naverFiles', naverFile);
   appendFile(body, 'courierFiles', courierFile);
   body.append('sourceDate', date);
   body.append('deliveryCompanyCode', 'KGB');
   if (naverPassword) body.append('naverPassword', naverPassword);
   return JSON.parse(await responseBytes(await request('/api/invoices/import', { method: 'POST', body }), 201));
 }
+
+test('로젠 파일만으로 여러 날짜의 출고를 찾아 네이버 미등록 확인 건만 엑셀로 만든다', async t => {
+  const firstDay = '2026-12-03', nextDay = '2026-12-04', sourceDate = '2026-12-05';
+  const timeOn = day => Date.parse(day + 'T02:00:00.000Z');
+  t.mock.timers.enable({ apis: ['Date'], now: timeOn(firstDay) });
+  const products = Array.from({ length: 5 }, (_, index) => order(index + 1, '가상 이월 상품 ' + (index + 1), String(2026120300001000 + index)));
+  const issued = [], queried = [];
+  let incoming = [], failLookup = false;
+  const naver = { listNewOrders: async () => ({ orders: incoming }), async queryProductOrders(ids, options) {
+    queried.push({ ids, options });
+    if (failLookup) throw new Error('가상 네이버 조회 실패');
+    return products.flatMap((product, index) => !ids.includes(product.productOrderId) || index === 3 ? [] : [{
+      productOrderId: product.productOrderId, orderId: product.orderId, recipient, phone, address: baseAddress, detailAddress: detailedAddress,
+      status: ['PAYED', 'DELIVERING', 'CANCELED', '', 'PAYED'][index], remainQuantity: index === 2 ? 0 : 1,
+      deliveryCompanyCode: index === 1 ? 'KGB' : '', trackingNumber: index === 1 ? issued[1][0] : '',
+    }]);
+  } };
+  const { request } = await boot(t, naver);
+  const json = (method, value) => ({ method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(value) });
+  const read = async (path, options, status = 200) => JSON.parse(await responseBytes(await request(path, options), status));
+  for (const [workDate, items] of [[firstDay, products.slice(0, 4)], [nextDay, products.slice(4)]]) {
+    t.mock.timers.setTime(timeOn(workDate));
+    incoming = items;
+    await read('/api/order-intake/collect', json('POST', { workDate }));
+    const packing = await read('/api/order-intake/packing');
+    const itemIds = items.map(product => packing.orders.find(item => item.productOrderId === product.productOrderId).id);
+    const dispatch = await read('/api/order-intake/dispatch', json('POST', { expectedVersion: packing.version, boxIds: [], orderItemIds: itemIds }));
+    for (const box of dispatch.dispatchBoxes) issued.push([String(45687500001 + issued.length), dispatchReference(workDate, box.id)]);
+  }
+  t.mock.timers.setTime(timeOn(sourceDate));
+  queried.length = 0;
+  const courier = courierWorkbook([...issued, ['45687500999', dispatchReference(firstDay, 999)]]);
+  const result = await uploadFiles(request, sourceDate, null, courier);
+  assert.equal(result.run.targetSource, 'collected_orders');
+  assert.deepEqual(result.files.map(({ kind }) => kind), ['courier']);
+  assert.deepEqual(result.items.map(item => item.sourceDate), [...Array(4).fill(firstDay), nextDay]);
+  assert.deepEqual(result.items.map(item => item.registrationState), ['pending', 'complete', 'conflict', 'unchecked', 'pending']);
+  assert.ok(result.items[2].registrationProblems.includes('claim'));
+  assert.match(result.items[3].registrationNote, /응답/);
+  assert.deepEqual(queried, [{ ids: products.map(item => item.productOrderId), options: { allowMissing: true } }]);
+  assert.equal(result.fileActions.pendingCount, 2);
+  assert.equal(result.unmatchedCouriers.length, 1);
+  assert.ok(result.run.rematchAvailable);
+
+  const url = '/api/invoices/' + result.run.id;
+  const savedOriginal = await read(url + '/rematch', json('POST', {}), 201);
+  assert.equal(savedOriginal.run.id, result.run.id);
+  const managed = await read('/api/order-intake?view=management&workDate=' + nextDay);
+  const lastOrder = managed.orders.find(item => item.productOrderId === products.at(-1).productOrderId);
+  const cancellation = `/api/order-intake/orders/${lastOrder.id}/cancellation`;
+  const { order: canceledOrder } = await read(cancellation, json('PATCH', { expected: lastOrder.reviewVersion, canceled: true }));
+  const held = await read(url);
+  assert.equal(held.fileActions.pendingCount, 1);
+  assert.ok(held.issues.some(issue => issue.kind === 'dispatch_on_hold' && issue.productOrderId === lastOrder.productOrderId));
+  await read(cancellation, json('PATCH', { expected: canceledOrder.reviewVersion, canceled: false }));
+  const [header, ...rows] = workbookRows(await responseBytes(await request(url + '/export'), 200));
+  assert.deepEqual(header, ['상품주문번호', '배송방법', '택배사', '송장번호']);
+  assert.deepEqual(rows.map(row => [row[0], row[3]]), [0, 4].map(index => [products[index].productOrderId, issued[index][0]]));
+
+  failLookup = true;
+  await read(url + '/check', json('POST', {}), 400);
+  const failed = await read(url);
+  assert.match(failed.run.targetStatusError, /조회하지 못했습니다/);
+  assert.equal(failed.fileActions.create, false);
+  assert.equal(failed.fileActions.saved, true);
+  const preview = await read(url + '/additional-files', json('POST', { expectedVersion: failed.viewVersion, productOrderIds: null, mode: 'all', validateOnly: true }));
+  assert.equal(preview.included.length, 0);
+});
 
 async function boot(t, naver, { client = null, discordConfig = null } = {}) {
   const app = createApp({ databasePath: ':memory:', naver, apiKey: '', client, discordConfig, model: 'local-mock' });
@@ -81,7 +149,7 @@ async function boot(t, naver, { client = null, discordConfig = null } = {}) {
   t.after(async () => { await new Promise(resolve => server.close(resolve)); db.close(); });
   const baseUrl = 'http://127.0.0.1:' + server.address().port;
   const request = (route, options) => fetch(baseUrl + route, options);
-  return { db, request, baseUrl };
+  return { db, request, baseUrl, scheduledNaverCheck: app.locals.runNaverDispatchSchedule };
 }
 
 async function prepare(t, { sameParent = true, priorFailure = false, checkCancellation = false } = {}) {
@@ -224,7 +292,7 @@ test('한 상품주문의 등록 상자 두 개는 첫 송장을 대표로 쓰�
   const initial = getOrderPacking(db);
   const packed = reviseOrderPacking(db, { expectedVersion: initial.version, removeBoxIds: [],
     boxes: Array.from({ length: 2 }, () => ({ items: [{ orderItemId: initial.orders[0].id, quantity: 1 }] })) });
-  const { date } = registerOrderDispatch(db, { expectedVersion: packed.version,
+  const { date, dispatchBoxes } = registerOrderDispatch(db, { expectedVersion: packed.version,
     boxIds: packed.boxes.map(box => box.id), orderItemIds: [] });
   const [headers, ...boxes] = workbookRows(await responseBytes(await request('/api/shipping/logen-export?date=' + date), 200));
   assert.equal(boxes.length, 2);
@@ -250,6 +318,14 @@ test('한 상품주문의 등록 상자 두 개는 첫 송장을 대표로 쓰�
   const excel = workbookRows(await responseBytes(await action(imported, '/file', { mode: 'auto' }), 200));
   assert.deepEqual(excel.slice(1).map(row => [row[0], row[3]]), [[product.productOrderId, trackingNumbers[0]]]);
 
+  naver.queryProductOrders = async () => [{ productOrderId: product.productOrderId, orderId: product.orderId,
+    recipient, phone, address: baseAddress, detailAddress: detailedAddress, remainQuantity: 2,
+    status: 'DELIVERING', deliveryCompanyCode: 'KGB', trackingNumber: trackingNumbers[0] }];
+  const checked = JSON.parse(await responseBytes(await request(`/api/invoices/${imported.run.id}/check`, { method: 'POST' }), 200));
+  assert.equal(checked.items[0].registrationState, 'complete');
+  const completion = JSON.parse(await responseBytes(await request('/api/dispatch-completion?date=' + date), 200));
+  assert.deepEqual(completion.boxes.map(box => [box.id, box.completionSource]), [[dispatchBoxes[0].id, 'naver'], [dispatchBoxes[1].id, null]]);
+
   const [naverHeaders, naverRow] = workbookRows(orders.buffer);
   naverRow[naverHeaders.indexOf('주문상태')] = 'DELIVERING';
   const registered = await uploadFiles(request, date, file(orders.originalname, [
@@ -258,6 +334,126 @@ test('한 상품주문의 등록 상자 두 개는 첫 송장을 대표로 쓰�
   assert.equal(registered.items[0].trackingNumber, trackingNumbers[1]);
   assert.equal(registered.items[0].sourceRegistered, true);
   assert.equal(registered.fileActions.create, false);
+});
+
+test('20상자 중 등록 일치 18상자를 완료하고 남은 네이버·쿠팡만 중복 없이 이월한다', async t => {
+  const workDate = '2026-11-27', nextDay = '2026-11-28', later = '2026-12-02';
+  t.mock.timers.enable({ apis: ['Date'], now: new Date(workDate + 'T02:00:00.000Z') });
+  const products = Array.from({ length: 19 }, (_, index) => ({ ...order(index + 10, '가상 이월 쿠션'),
+    productOrderId: String(2026112700010000n + BigInt(index)), orderId: String(2026112700020000n + BigInt(index)) }));
+  const remoteTracking = new Map();
+  const naver = { listNewOrders: async () => ({ orders: products }), async queryProductOrders(ids) {
+    return products.filter(item => ids.includes(item.productOrderId)).map(item => ({ ...item,
+      recipient, phone, address: baseAddress, detailAddress: detailedAddress, remainQuantity: 1,
+      status: remoteTracking.has(item.productOrderId) ? 'DELIVERING' : 'PAYED',
+      deliveryCompanyCode: remoteTracking.has(item.productOrderId) ? 'KGB' : '', trackingNumber: remoteTracking.get(item.productOrderId) || '',
+    }));
+  } };
+  const { db, request, scheduledNaverCheck } = await boot(t, naver);
+  const read = async (route, status = 200, method, body) => JSON.parse(await responseBytes(await request(route, method ? {
+    method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+  } : undefined), status));
+  await read('/api/order-intake/collect', 200, 'POST', { workDate });
+  const coupang = await importCoupangOrders(db, { workDate, file: file('쿠팡 주문.xlsx', [
+    ['주문번호', '묶음배송번호', '옵션ID', '등록상품명', '구매수(수량)', '수취인이름', '수취인주소', '우편번호', '수취인전화번호', '운송장번호', '출고일(발송일)'],
+    ['19104535100000', '100001', '100002', '가상 이월 쿠션', 1, '가상 쿠팡 이월', address, '01234', phone, '', ''],
+  ]) });
+  const initial = await read('/api/order-intake/packing');
+  const coupangId = coupang.orders.find(item => item.provider === 'coupang').id;
+  const selectedIds = products.map(product => initial.orders.find(item => item.productOrderId === product.productOrderId).id);
+  const registrations = await read('/api/order-intake/dispatch', 200, 'POST', {
+    expectedVersion: initial.version, boxIds: [], orderItemIds: [...selectedIds, coupangId],
+  });
+  const [waitingNaver, waitingCoupang] = registrations.dispatchBoxes.slice(-2);
+  const managementPath = '/api/order-intake?view=management&dispatch=1&workDate=';
+  const queuePath = '/api/order-intake?view=management&dispatch=pending';
+  const prior = await read(managementPath + workDate);
+  assert.ok(prior.dispatchBoxes.every(box => !box.tracking));
+  assert.deepEqual((await read(queuePath)).orders, []);
+  assert.deepEqual((await read('/api/dispatch-completion?pending=1')).boxes, []);
+  await read('/api/dispatch-completion', 409, 'PATCH', { boxIds: [waitingCoupang.id], completed: true });
+  const logenPath = '/api/shipping/logen-export?date=';
+  const [headers, ...boxes] = workbookRows(await responseBytes(await request(logenPath + workDate), 200));
+  assert.equal(boxes.length, 20);
+  const issued = boxes.map((row, index) => [String(45670000200 + index), row[headers.indexOf('주문번호')], row[headers.indexOf('송화주')]]);
+  for (const [index, item] of products.slice(0, 18).entries()) remoteTracking.set(item.productOrderId, issued[index][0]);
+  const run = await uploadFiles(request, workDate, naverWorkbook(products), courierWorkbook(issued));
+  assert.equal(run.currentSummary.connected, 19);
+  const matched = await read(managementPath + workDate);
+  assert.deepEqual(matched.dispatchBoxes.slice(-2).map(box => [box.id, box.tracking?.number, box.completedAt]),
+    [[waitingNaver.id, issued[18][0], null], [waitingCoupang.id, issued[19][0], null]]);
+  assert.ok(matched.dispatchBoxes.every(box => box.tracking?.carrierName === '로젠택배' && !box.completedAt));
+  const checked = await read(`/api/invoices/${run.run.id}/check`, 200, 'POST', {});
+  assert.equal(checked.items.filter(item => item.registrationState === 'complete').length, 18);
+  assert.ok(checked.items.every(item => item.channels.includes('naver')));
+  const board = date => read('/api/shipping/board?date=' + date);
+  assert.equal((await board(workDate)).fulfillment.completedBoxCount, 18);
+  const outstandingIds = [waitingNaver.id, waitingCoupang.id];
+  const list = date => read('/api/dispatch-completion?date=' + date);
+  const complete = (boxIds, completed, status = 200) => read('/api/dispatch-completion', status, 'PATCH', { boxIds, completed });
+  assert.equal((await read(logenPath + workDate + '&format=summary')).boxCount, 2);
+  await complete([registrations.dispatchBoxes[0].id], false, 409);
+  await complete([waitingNaver.id], true, 409);
+  assert.equal((await board(workDate)).fulfillment.completedBoxCount, 18);
+
+  // Model an original box registered before completion tracking was installed.
+  db.prepare('DELETE FROM order_dispatch_completions WHERE dispatch_box_id = ?').run(waitingNaver.id);
+
+  t.mock.timers.setTime(Date.parse(nextDay + 'T02:00:00.000Z'));
+  assert.equal((await board(nextDay)).fulfillment.awaitingConfirmationBoxCount, 1);
+  await read(`/api/invoices/${run.run.id}/check`, 200, 'POST', {});
+  const next = await board(nextDay);
+  assert.equal(next.fulfillment.boxCount, 0);
+  assert.equal(next.fulfillment.carriedOverBoxCount, 0);
+  assert.equal(next.fulfillment.awaitingConfirmationBoxCount, 2);
+  assert.deepEqual(next.fulfillment.boxes, []);
+  const queued = (await read(queuePath)).dispatchBoxes;
+  assert.deepEqual(queued.map(box => box.id).sort(), outstandingIds.sort());
+  assert.deepEqual(queued.map(box => [box.canCheckNaver, box.canComplete]), [[true, false], [false, true]]);
+  assert.deepEqual((await read('/api/dispatch-completion?pending=1')).boxes.map(box => box.id).sort(), outstandingIds.sort());
+  assert.equal(next.registered.totalBoxCount, 0);
+  assert.equal((await request(logenPath + nextDay)).status, 404);
+  const manualTarget = (await list(nextDay)).boxes.find(box => box.id === waitingCoupang.id);
+  assert.ok(manualTarget.canComplete);
+  assert.equal(manualTarget.tracking.number, issued[19][0]);
+  assert.deepEqual(manualTarget.channels.map(x => x.provider), ['coupang']);
+  const naverCheck = `/api/dispatch-completion/${waitingNaver.id}/naver-check`;
+  assert.equal((await read(naverCheck, 200, 'POST', {})).status, 'pending');
+  await complete([waitingCoupang.id], true);
+  assert.equal((await board(nextDay)).fulfillment.awaitingConfirmationBoxCount, 1);
+  assert.deepEqual((await read(queuePath)).dispatchBoxes.map(box => box.id), [waitingNaver.id]);
+  assert.ok((await list(nextDay)).boxes.some(box => box.id === waitingCoupang.id && box.canUndo));
+  await complete([waitingCoupang.id], false);
+  assert.equal((await board(nextDay)).fulfillment.awaitingConfirmationBoxCount, 2);
+
+  t.mock.timers.setTime(Date.parse(nextDay + 'T02:55:00.000Z'));
+  assert.deepEqual(await scheduledNaverCheck(), { eligible: 1, complete: 0, pending: 1, conflict: 0, skipped: 0, failed: 0 });
+
+  t.mock.timers.setTime(Date.parse(later + 'T02:54:59.000Z'));
+  assert.equal((await board(later)).fulfillment.awaitingConfirmationBoxCount, 2);
+  remoteTracking.set(products.at(-1).productOrderId, issued[18][0]);
+  const query = naver.queryProductOrders;
+  const queried = [];
+  naver.queryProductOrders = ids => { queried.push(ids); return query(ids); };
+  assert.equal(await scheduledNaverCheck(), null);
+  assert.deepEqual(queried, []);
+  t.mock.timers.setTime(Date.parse(later + 'T02:55:00.000Z'));
+  assert.deepEqual(await scheduledNaverCheck(), { eligible: 1, complete: 1, pending: 0, conflict: 0, skipped: 0, failed: 0 });
+  assert.deepEqual(queried, [[products.at(-1).productOrderId]]);
+  assert.equal(await scheduledNaverCheck(), null);
+  assert.deepEqual((await read(queuePath)).dispatchBoxes.map(box => box.id), [waitingCoupang.id]);
+  await complete([waitingCoupang.id], true);
+  const done = await board(later);
+  assert.equal(done.fulfillment.boxCount, 0);
+  assert.equal(done.fulfillment.completedBoxCount, 2);
+  assert.equal((await board(workDate)).fulfillment.completedBoxCount, 20);
+  naver.queryProductOrders = async () => [];
+  await read(`/api/invoices/${run.run.id}/check`, 400, 'POST', {});
+  assert.equal((await board(later)).fulfillment.completedBoxCount, 2);
+  const [, reference, receiver] = issued[19];
+  await uploadFiles(request, workDate, naverWorkbook(products), courierWorkbook([...issued, ['45679999020', reference, receiver]]));
+  const reviewed = await read(managementPath + workDate);
+  assert.deepEqual(reviewed.dispatchBoxes.find(box => box.id === waitingCoupang.id).tracking, { needsReview: true });
 });
 
 test('배송지가 다른 분리 상자는 각 송장을 검증하고 파일에서 먼저 나온 송장을 대표로 쓴다', async t => {

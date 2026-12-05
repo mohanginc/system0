@@ -27,9 +27,9 @@ const handle = createDiscordHandler({ config, trace });
 const trackingUpdates = new Map();
 const allowedMentions = { parse: [], repliedUser: false };
 const commands = [
-  new SlashCommandBuilder().setName('송장').setDescription('네이버·로젠 파일을 매칭해 네이버 업로드용 엑셀을 만듭니다.')
-    .addAttachmentOption(option => option.setName('파일1').setDescription('네이버 주문파일 또는 로젠 송장파일').setRequired(true))
-    .addAttachmentOption(option => option.setName('파일2').setDescription('나머지 주문파일 또는 송장파일').setRequired(true))
+  new SlashCommandBuilder().setName('송장').setDescription('로젠 출력완료 엑셀을 매칭해 네이버 업로드용 엑셀을 만듭니다.')
+    .addAttachmentOption(option => option.setName('파일1').setDescription('로젠 출력완료 엑셀').setRequired(true))
+    .addAttachmentOption(option => option.setName('파일2').setDescription('함께 매칭할 네이버 발송 대상 엑셀 (선택)'))
     .addStringOption(option => option.setName('처리일').setDescription('YYYY-MM-DD, 생략하면 오늘')),
   new SlashCommandBuilder().setName('등록확인').setDescription('관련 오전·오후 송장의 네이버 등록 상태를 조회합니다.')
     .addStringOption(option => option.setName('처리일').setDescription('YYYY-MM-DD, 생략하면 현재 작업 날짜')),

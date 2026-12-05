@@ -19,7 +19,7 @@ const event = { ...scope, id: '444444444444444444', action: 'create_invoice', da
   { name: 'courier.xls', size: 4, url: 'https://media.discordapp.net/attachments/123/789/courier.xls?ex=example' },
 ] };
 const response = value => Response.json(value);
-function fakeServer({ fileStatus = 200 } = {}) {
+function fakeServer({ fileStatus = 200, invoice = detail, fileCount = 2, fileMode = 'auto' } = {}) {
   const calls = [], jobs = new Map(); let context = { runId: null, date: null };
   return { calls, jobs, fetcher: async (url, options = {}) => {
     const route = String(url).replace(config.baseUrl, ''); calls.push({ route, options });
@@ -38,12 +38,12 @@ function fakeServer({ fileStatus = 200 } = {}) {
       return response({ request: jobs.get(id) });
     }
     if (route === '/api/invoices/import') {
-      assert.equal(body.getAll('files').length, 2); assert.equal(body.get('naverPassword'), config.naverPassword);
-      assert.equal(body.get('sourceDate'), event.date); assert.equal(body.get('deliveryCompanyCode'), 'KGB'); return response(detail);
+      assert.equal(body.getAll('files').length, fileCount); assert.equal(body.get('naverPassword'), config.naverPassword);
+      assert.equal(body.get('sourceDate'), event.date); assert.equal(body.get('deliveryCompanyCode'), 'KGB'); return response(invoice);
     }
-    if (route === '/api/invoices/7') return response(detail);
+    if (route === '/api/invoices/7') return response(invoice);
     if (route === '/api/invoices/7/file') {
-      assert.deepEqual(body, { mode: 'auto', expectedVersion: 'version-1' });
+      assert.deepEqual(body, { mode: fileMode, expectedVersion: 'version-1' });
       return fileStatus === 200 ? new Response('xlsx', { headers: { 'Content-Disposition': "attachment; filename*=UTF-8''result.xlsx" } })
         : Response.json({ error: '검토 내용을 먼저 확인해 주세요.' }, { status: fileStatus });
     }
@@ -99,6 +99,46 @@ test('파일 첨부 요청은 기존 매칭·파일 API를 사용하고 내부 �
   const importHeaders = mock.calls.find(call => call.route === '/api/invoices/import').options.headers;
   assert.deepEqual(importHeaders, { 'X-System0-Discord-Key': config.secret, 'X-System0-Discord-Actor': scope.userId,
     'X-System0-Discord-Guild': scope.guildId, 'X-System0-Discord-Channel': scope.channelId, 'X-System0-Discord-Trace': event.id });
+});
+
+test('로젠 출력완료 엑셀 한 개를 매칭하고 에이전트가 미등록 확인 건만 첨부한다', async () => {
+  const invoice = { ...detail, run: { ...detail.run, targetSource: 'collected_orders', targetStatusError: '일부 주문 응답 누락' },
+    items: [{ decision: 'include', registrationState: 'pending' }, { decision: 'hold', registrationState: 'unchecked', registrationNote: '조회 미확인' }],
+    issues: [], currentOutsideOrders: [], unmatchedCouriers: [], trackingReview: { groups: [], pendingCount: 1 },
+    fileActions: { ...detail.fileActions, pendingCount: 1 } };
+  for (const agent of [false, true]) {
+    const mock = fakeServer({ invoice, fileCount: 1, fileMode: agent ? 'export' : 'auto' });
+    let steps = 0;
+    const handle = createDiscordHandler({ config, fetcher: async (url, options) => {
+      if (agent && url.endsWith('/api/discord/interpret')) return response({ action: 'work_agent' });
+      if (url.endsWith('/api/discord/agent-step')) {
+        const { input } = JSON.parse(options.body);
+        const last = input.at(-1);
+        steps++;
+        if (steps === 2) {
+          const matched = JSON.parse(last.output);
+          assert.equal(matched.targetSource, 'collected_orders');
+          assert.equal(matched.targetStatusError, '일부 주문 응답 누락');
+          assert.equal(matched.items[1].registrationNote, '조회 미확인');
+          assert.equal(matched.fileActions.pendingCount, 1);
+        }
+        if (steps === 3) {
+          assert.equal(JSON.parse(last.output).includedCount, 1);
+          return response({ text: '미등록 확인 1건을 첨부했습니다. 1건은 조회 미확인입니다.' });
+        }
+        return response({ output: [{ type: 'function_call', call_id: String(steps), name: steps === 1 ? 'import_invoice_files' : 'get_invoice_file',
+          arguments: JSON.stringify(steps === 1 ? { date: event.date } : { runId: 7, mode: 'export' }) }] });
+      }
+      return mock.fetcher(url, options);
+    } });
+    const output = await handle({ ...event, action: agent ? undefined : event.action,
+      text: '이 송장으로 네이버에 올릴 파일을 만들어줘', attachments: [event.attachments[1]] });
+    assert.ok(output.files?.length, output.content);
+    assert.match(output.content, /미등록 확인 1건/);
+    assert.deepEqual(mock.calls.filter(call => call.route.startsWith('https:')).map(call => call.route), [event.attachments[1].url]);
+    assert.equal(mock.calls.filter(call => call.route === '/api/invoices/import').length, 1);
+    assert.equal(mock.calls.filter(call => call.route === '/api/invoices/7/file').length, 1);
+  }
 });
 
 test('송장 요청의 첨부·업무 API·최종 답변을 같은 ID로 보관하고 암호와 엑셀 원문은 남기지 않는다', async t => {

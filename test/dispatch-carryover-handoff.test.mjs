@@ -1,0 +1,290 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { dispatchReference } from '../lib/dispatch-reference.mjs';
+import { days, destination, json, launchScenario, multipart, naverOrder, workbook, workbookRows } from './fixtures/dispatch-carryover.mjs';
+
+const intake = '/api/order-intake';
+const management = intake + '?view=management';
+const completion = '/api/dispatch-completion';
+const invoice = '/api/invoices';
+const dayStart = date => Date.parse(`${date}T00:10:00Z`);
+const boardPath = date => `/api/shipping/board?date=${date}`;
+const logenPath = date => `/api/shipping/logen-export?date=${date}`;
+const completionQuery = date => ['read_dispatch_boxes', { date, query: null, offset: 0 }];
+const managementQuery = workDate => ['read_order_management', { workDate, recipient: null, orderNumber: null, offset: 0 }];
+const shippingQuery = date => ['get_shipping_board', { date, batchId: null, registeredAt: null, search: null }];
+const fullAddress = `${destination.baseAddress} ${destination.detailedAddress}`;
+
+function testNaver(products) {
+  let incoming = products;
+  return {
+    setIncoming(orders) { incoming = orders; },
+    async listNewOrders() { return { orders: incoming }; },
+    async queryProductOrders(ids) {
+      return products.filter(order => ids.includes(order.productOrderId)).map(order => ({
+        productOrderId: order.productOrderId, orderId: order.orderId, status: 'PAYED', placeOrderStatus: 'OK',
+        remainQuantity: order.quantity, recipient: destination.name, phone: destination.tel1, address: destination.baseAddress,
+        detailAddress: destination.detailedAddress, deliveryCompanyCode: '', trackingNumber: '',
+      }));
+    },
+  };
+}
+
+function coupangFile(orderIds) {
+  return workbook('가상 쿠팡 주문.xlsx', [
+    ['주문번호', '묶음배송번호', '옵션ID', '등록상품명', '구매수(수량)', '수취인이름', '수취인주소', '우편번호',
+      '수취인전화번호', '운송장번호', '출고일(발송일)'],
+    ...orderIds.map((id, index) => [id, String(100001 + index), String(200001 + index), `가상 쿠팡 ${index + 1}`,
+      1, destination.name, fullAddress, destination.zipCode, destination.tel1, '', '']),
+  ]);
+}
+
+function printedFile(labels) {
+  return workbook('가상 로젠 출력완료.xlsx', [
+    ['운송장번호', '주문번호', '차수', '원송장번호', '발행횟수', '출력시간', '이름', '전화', '주소'],
+    ...labels.map(([tracking, reference]) => [tracking, reference, 1, '', 1, '10:00:00', destination.name, destination.tel1, fullAddress]),
+  ]);
+}
+
+function naverFile(targets) {
+  return workbook('가상 네이버 발송대기.xlsx', [
+    ['상품주문번호', '주문번호', '상품명', '수량', '수취인명', '수취인연락처1', '통합배송지', '주문상태'],
+    ...targets.map(order => [order.productOrderId, order.orderId, order.productName, order.quantity,
+      destination.name, destination.tel1, fullAddress, 'PAYED']),
+  ]);
+}
+
+async function register(read, match) {
+  const packing = await read(intake + '/packing');
+  const selected = packing.orders.filter(match);
+  assert.ok(selected.length > 0, '출고 등록할 가상 상품주문이 있어야 합니다.');
+  const { dispatchBoxes } = await read(intake + '/dispatch', json('POST', {
+    expectedVersion: packing.version, boxIds: [], orderItemIds: selected.map(order => order.id),
+  }));
+  assert.equal(dispatchBoxes.length, selected.length);
+  return new Map(dispatchBoxes.map((box, index) => [selected[index].productOrderId, box]));
+}
+
+function invoiceSnapshot(view) {
+  return {
+    target: view.run?.targetSource ?? view.targetSource,
+    items: view.items.map(({ productOrderId, trackingNumber, decision }) => [productOrderId, trackingNumber, decision]).sort(),
+    issueKinds: view.issues.map(issue => issue.kind).sort(),
+  };
+}
+
+function naverRows(bytes) {
+  const [header, ...rows] = workbookRows(bytes, '발송처리');
+  assert.deepEqual(header, ['상품주문번호', '배송방법', '택배사', '송장번호']);
+  return rows.map(row => [row[0], row[3]]).sort();
+}
+
+async function matchAndExport(scenario, mode, date, carrierFile, targetFile) {
+  if (mode === 'web') {
+    const files = [['courierFiles', carrierFile], ...(targetFile ? [['naverFiles', targetFile]] : [])];
+    const view = await scenario.read(invoice + '/import', multipart({ sourceDate: date, deliveryCompanyCode: 'KGB' }, files), 201);
+    assert.equal(view.fileActions.create, true);
+    const response = await scenario.web(`${invoice}/${view.run.id}/file`, json('POST', { mode: 'export', expectedVersion: view.viewVersion }));
+    return { view, rows: naverRows(Buffer.from(await response.arrayBuffer())) };
+  }
+
+  let view;
+  const reply = await scenario.bot('첨부한 출력완료 파일대로 네이버 등록용 엑셀을 만들어줘.', [
+    ['import_invoice_files', { date }],
+    result => {
+      assert.equal(result.ok, true);
+      assert.equal(result.fileActions.create, true);
+      view = result;
+      return ['get_invoice_file', { runId: result.runId, mode: 'export' }];
+    },
+    result => { assert.equal(result.attached, true); return '확인한 대상의 파일을 첨부했습니다.'; },
+  ], targetFile ? [carrierFile, targetFile] : [carrierFile]);
+  assert.equal(reply.files.length, 1);
+  return { view, rows: naverRows(reply.files[0].attachment) };
+}
+
+test('테스트7 쿠팡 송장 연결 여부와 웹·디스코드 완료·되돌리기', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: dayStart(days.d2) });
+  const naverProduct = naverOrder(41);
+  const app = await launchScenario(t, { naver: testNaver([naverProduct]) });
+  const { read, bot } = app;
+  const coupangIds = ['19104535100041', '19104535100042'];
+  await read(intake + '/collect', json('POST', { workDate: days.d2 }));
+  await read(intake + '/coupang', multipart({ workDate: days.d2 }, [['file', coupangFile(coupangIds)]]));
+  await register(read, () => true);
+  const initial = (await read(`${completion}?date=${days.d2}`)).boxes;
+  const [linked, unprinted] = initial.filter(box => box.channels[0].provider === 'coupang');
+  const naver = initial.find(box => box.channels[0].provider === 'naver');
+  const tracking = '45682000401';
+  await read(invoice + '/import', multipart({ sourceDate: days.d2, deliveryCompanyCode: 'KGB' }, [
+    ['courierFiles', printedFile([[tracking, dispatchReference(days.d2, linked.id)], ['45682000402', dispatchReference(days.d2, naver.id)]])],
+  ]), 201);
+  t.mock.timers.setTime(dayStart(days.d));
+  const queue = async () => (await read(management + '&dispatch=pending')).dispatchBoxes;
+  assert.deepEqual((await queue()).filter(box => box.canComplete).map(box => [box.id, box.tracking.number]), [[linked.id, tracking]]);
+
+  const invalid = await read(completion, json('PATCH', { boxIds: [unprinted.id], completed: true }), 409);
+  assert.match(invalid.error, /송장번호/);
+  const invalidNaver = await read(completion, json('PATCH', { boxIds: [naver.id], completed: true }), 409);
+  assert.match(invalidNaver.error, /네이버.*조회/);
+  await bot('쿠팡 출고 확인 대기를 보여줘. 송장 없는 상자도 완료할 수 있나?', [
+    completionQuery(null), result => {
+      assert.deepEqual(result.boxes.filter(box => box.canComplete).map(box => box.id), [linked.id]);
+      assert.ok(!result.boxes.some(box => box.id === unprinted.id));
+      return completionQuery(days.d2);
+    }, result => {
+      assert.equal(result.boxes.find(box => box.id === unprinted.id).canComplete, false);
+      return ['set_dispatch_completion', { boxIds: [unprinted.id], completed: true }];
+    }, result => {
+      assert.equal(result.ok, false);
+      assert.match(result.reason, /송장번호/);
+      return '송장이 없는 상자는 완료할 수 없습니다.';
+    },
+  ]);
+
+  const accepted = await read(completion, json('PATCH', { boxIds: [linked.id], completed: true }));
+  assert.deepEqual(accepted.changedBoxIds, [linked.id]);
+  assert.ok(!(await queue()).some(box => box.id === linked.id));
+  await bot('웹에서 확인한 쿠팡 출고를 찾아 완료 상태를 되돌려줘.', [
+    completionQuery(days.d2), result => {
+      const box = result.boxes.find(row => row.id === linked.id);
+      assert.ok(box.completedAt && box.canUndo);
+      assert.equal(box.tracking.number, tracking);
+      return ['set_dispatch_completion', { boxIds: [linked.id], completed: false }];
+    }, result => {
+      assert.deepEqual(result.changedBoxIds, [linked.id]);
+      assert.equal(result.boxes[0].completedAt, null);
+      return '완료 상태를 되돌렸습니다.';
+    },
+  ]);
+  assert.deepEqual((await queue()).filter(box => box.canComplete).map(box => [box.id, box.tracking.number]), [[linked.id, tracking]]);
+
+  await bot('네이버 주문을 수동 완료할 수 있는지 확인하고, 쿠팡 송장은 판매채널 등록을 확인했으니 완료해줘.', [
+    completionQuery(null), result => {
+      assert.ok(result.boxes.find(box => box.id === naver.id).canCheckNaver);
+      return ['set_dispatch_completion', { boxIds: [naver.id], completed: true }];
+    }, result => {
+      assert.equal(result.ok, false);
+      assert.match(result.reason, /네이버.*조회/);
+      return ['set_dispatch_completion', { boxIds: [linked.id], completed: true }];
+    }, result => {
+      assert.deepEqual(result.changedBoxIds, [linked.id]);
+      assert.equal(result.boxes[0].source, 'manual');
+      return '쿠팡 상자를 완료했습니다. 네이버 상자는 네이버 등록 조회가 필요합니다.';
+    },
+  ]);
+  assert.ok(!(await queue()).some(box => box.id === linked.id));
+  const restored = await read(completion, json('PATCH', { boxIds: [linked.id], completed: false }));
+  assert.deepEqual(restored.changedBoxIds, [linked.id]);
+  assert.deepEqual((await queue()).filter(box => box.canComplete).map(box => [box.id, box.tracking.number]), [[linked.id, tracking]]);
+});
+
+test('테스트8 미등록 주문과 등록한 이월 상자를 구분하고 당일 로젠 업로드 범위를 확인한다', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: dayStart(days.d2) });
+  const [unregistered, carryover, current] = [51, 52, 53].map((id, index) => naverOrder(id, { date: index === 2 ? days.d : days.d2 }));
+  const naver = testNaver([unregistered, carryover, current]);
+  naver.setIncoming([unregistered, carryover]);
+  const { read, web, bot } = await launchScenario(t, { naver });
+  await read(intake + '/collect', json('POST', { workDate: days.d2 }));
+  const old = (await register(read, order => order.productOrderId === carryover.productOrderId)).get(carryover.productOrderId);
+  t.mock.timers.setTime(dayStart(days.d));
+  naver.setIncoming([current]);
+  await read(intake + '/collect', json('POST', { workDate: days.d }));
+  const today = (await register(read, order => order.productOrderId === current.productOrderId)).get(current.productOrderId);
+
+  const { orders } = await read(management);
+  assert.deepEqual(orders.map(item => item.productOrderId).sort(), [unregistered.productOrderId, current.productOrderId].sort());
+  const { fulfillment } = await read(boardPath(days.d));
+  assert.deepEqual(fulfillment.boxes.map(box => [box.id, box.dispatchDate, box.carriedOver]), [[old.id, days.d2, true], [today.id, days.d, false]]);
+  const downloaded = await web(logenPath(days.d));
+  const [header, ...rows] = workbookRows(Buffer.from(await downloaded.arrayBuffer()), 'rus00');
+  assert.deepEqual(rows.map(row => row[header.indexOf('주문번호')]), [dispatchReference(days.d, today.id)]);
+
+  const reply = await bot('오늘 포장 목록과 등록 전 주문을 구분해서 보고, 오늘 출고분 로젠 업로드 파일도 줘.', [
+    managementQuery(null), result => {
+      assert.deepEqual(result.rows.map(row => row.productOrderId).sort(), orders.map(row => row.productOrderId).sort());
+      assert.equal(result.rows.find(row => row.productOrderId === unregistered.productOrderId).registeredQuantity, 0);
+      return shippingQuery(days.d);
+    }, result => {
+      assert.equal(result.registered.boxCount, 2);
+      assert.deepEqual(result.registered.groups.flatMap(group => group.carryovers || []), [{ dispatchDate: days.d2, dispatchNumber: old.dispatchNumber }]);
+      return ['get_logen_export', { date: days.d, registeredAt: null }];
+    }, result => {
+      assert.equal(result.boxCount, 1);
+      return '오늘 로젠 업로드 파일의 링크를 확인했습니다.';
+    },
+  ]);
+  assert.match(reply.content, /logen-export\?date=2026-12-05/);
+});
+
+test('테스트9 날짜가 섞인 로젠 파일 매칭과 네이버 첨부의 범위 선택을 양쪽에서 비교한다', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: dayStart(days.d2) });
+  const products = [naverOrder(61), naverOrder(62, { date: days.d1 })];
+  const expected = products.map((order, index) => [order.productOrderId, String(45682000611 + index)]).sort();
+  const results = [];
+  for (const mode of ['web', 'discord']) {
+    const naver = testNaver(products);
+    const scenario = await launchScenario(t, { naver });
+    const issued = [];
+    for (const [index, date] of [days.d2, days.d1].entries()) {
+      t.mock.timers.setTime(dayStart(date));
+      const { productOrderId } = products[index];
+      naver.setIncoming([products[index]]);
+      await scenario.read(intake + '/collect', json('POST', { workDate: date }));
+      const box = (await register(scenario.read, order => order.productOrderId === productOrderId)).get(productOrderId);
+      issued.push([String(45682000611 + index), dispatchReference(date, box.id)]);
+    }
+    t.mock.timers.setTime(dayStart(days.d));
+    const carrier = printedFile(issued);
+    const all = await matchAndExport(scenario, mode, days.d, carrier);
+    const selected = await matchAndExport(scenario, mode, days.d, carrier, naverFile([products[1]]));
+    assert.deepEqual(all.rows, expected);
+    assert.deepEqual(selected.rows, [expected[1]]);
+    assert.equal(invoiceSnapshot(all.view).target, 'collected_orders');
+    assert.equal(invoiceSnapshot(selected.view).target, 'naver_file');
+    results.push([invoiceSnapshot(all.view), invoiceSnapshot(selected.view)]);
+  }
+  assert.deepEqual(results[1], results[0]);
+});
+
+test('테스트10 송장 누락·무효 키·중복 번호는 유효한 행과 따로 처리한다', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: dayStart(days.d2) });
+  const products = [71, 72, 73, 74, 75].map(id => naverOrder(id));
+  const knownNumber = '45682000711', duplicateNumber = '45682000712', unknownNumber = '45682000713';
+  const results = [];
+  for (const mode of ['web', 'discord']) {
+    t.mock.timers.setTime(dayStart(days.d2));
+    const scenario = await launchScenario(t, { naver: testNaver(products) });
+    await scenario.read(intake + '/collect', json('POST', { workDate: days.d2 }));
+    const boxes = await register(scenario.read, () => true);
+    const [valid, absent, blank, conflictA, conflictB] = products.map(order => boxes.get(order.productOrderId));
+    const ref = box => dispatchReference(days.d2, box.id);
+    const labels = [[knownNumber, ref(valid)], [knownNumber, ref(valid)], ['', ref(blank)], [duplicateNumber, ref(conflictA)],
+      [duplicateNumber, ref(conflictB)], [unknownNumber, dispatchReference(days.d2, 999)], ['45682000714', '1.5E+17']];
+    t.mock.timers.setTime(dayStart(days.d));
+    const { view, rows } = await matchAndExport(scenario, mode, days.d, printedFile(labels));
+    assert.deepEqual(rows, [[products[0].productOrderId, knownNumber]]);
+    assert.ok(!view.items.some(item => item.productOrderId === products[1].productOrderId));
+    assert.equal(view.items.find(item => item.productOrderId === products[2].productOrderId).decision, 'hold');
+    assert.ok(view.issues.some(issue => issue.kind === 'invalid_courier_id'));
+    assert.ok(view.issues.some(issue => issue.kind === 'dispatch_tracking_conflict'));
+    if (mode === 'discord') {
+      assert.ok(view.sourceNotes.some(note => note.trackingNumbers.includes(unknownNumber)));
+    } else {
+      assert.ok(view.unmatchedCouriers.some(row => row.trackingNumber === unknownNumber && row.state === 'missing_saved_order'));
+      const repeated = view.items.find(item => item.productOrderId === products[0].productOrderId);
+      assert.deepEqual(repeated.physicalShipments.map(({ trackingNumber, sources }) => [trackingNumber, sources.length]), [[knownNumber, 2]]);
+    }
+    const { fulfillment } = await scenario.read(boardPath(days.d));
+    assert.ok(fulfillment.boxes.some(box => box.id === absent.id && box.carriedOver));
+    assert.ok(!(await scenario.read(`${completion}?pending=1`)).boxes.some(box => box.id === absent.id));
+    await scenario.bot('이월 포장 목록에서 로젠에 없는 상자가 남아 있는지 확인해줘.', [
+      shippingQuery(days.d), result => {
+        assert.ok(result.registered.groups.flatMap(group => group.carryovers || []).some(box => box.dispatchNumber === absent.dispatchNumber));
+        return '송장 파일에 없던 상자가 포장 대상에 남아 있습니다.';
+      },
+    ]);
+    results.push(invoiceSnapshot(view));
+  }
+  assert.deepEqual(results[1], results[0]);
+});

@@ -84,19 +84,66 @@ main.board-layout { max-width: 1920px; margin: 0 auto; padding: 20px 28px; displ
 .bundle-number { flex-shrink: 0; text-align: center; min-width: 66px; }
 .bundle-number strong { display: block; font-size: 52px; line-height: 1.1; font-weight: 600; letter-spacing: -2px; font-variant-numeric: tabular-nums; }
 .bundle-number span { display: block; margin-top: 5px; font-size: 12px; color: var(--board-muted); }
+.stock-entry-hint { display: block; margin-top: 8px; font-size: 11px; color: var(--board-muted); }
+.shipment-card.has-ready-stock { container: stock-panel / inline-size; }
+.shipment-card.has-ready-stock summary {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto 14px; grid-template-areas: "product counts arrow";
+}
+.has-ready-stock .shipment-name { grid-area: product; }
+.has-ready-stock .expand-arrow { grid-area: arrow; }
+.stock-counts {
+  grid-area: counts; display: grid; grid-template-columns: repeat(3, auto); gap: 14px;
+  margin: 0; align-items: start; text-align: center; font-variant-numeric: tabular-nums;
+}
+.stock-counts dt { font-size: 11px; color: var(--board-muted); white-space: nowrap; }
+.stock-counts dd { margin: 4px 0 0; font-size: clamp(26px, 2.6vw, 36px); font-weight: 600; line-height: 1.2; }
+@container stock-panel (max-width: 510px) {
+  .shipment-card.has-ready-stock summary {
+    grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "product arrow" "counts counts"; row-gap: 14px;
+  }
+  .stock-counts { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; text-align: left; }
+}
 .expand-arrow { flex-shrink: 0; width: 9px; height: 9px; border: solid #886378; border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); margin: -5px 0 0 4px; }
 .shipment-card[open] .expand-arrow { transform: rotate(225deg); margin-top: 5px; }
 .shipment-card[open] summary { border-bottom: 1px solid var(--board-rose-line); }
 .shipment-details { background: #fffdfd; overflow-x: auto; }
+.ready-stock-form { padding: 10px 18px; border-bottom: 1px solid #ece7e9; }
+.ready-stock-form fieldset { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; margin: 0; padding: 0; border: 0; }
+.ready-stock-form label { display: flex; align-items: center; gap: 8px; font-size: 12px; font-weight: 600; }
+.ready-stock-form input { width: 6rem; }
+.ready-stock-form button { font-size: 12px; padding-inline: 10px; }
+.ready-stock-feedback { margin: 8px 0 0; color: #a84469; font-size: 12px; }
 .shipping-board table.shipment-table { min-width: 0; table-layout: fixed; font-size: 13px; }
 .shipment-table th { position: static; background: #fffdfd; padding: 12px 18px 9px; font-size: 10px; color: var(--board-muted); border-bottom: 1px solid #ece7e9; }
 .shipment-table td { padding: 11px 18px; line-height: 1.6; vertical-align: top; border-bottom: 1px solid #f0edef; overflow-wrap: anywhere; }
 .shipment-table tr:last-child td { border-bottom: 0; }
 .shipment-table th:first-child { width: 22%; }
 .shipment-table th:nth-child(2) { width: 32%; }
+.shipment-table.has-dispatch-actions :is(th, td) { padding-inline: 12px; }
+.shipment-table.has-dispatch-actions th:first-child { width: 30%; }
+.shipment-table.has-dispatch-actions th:nth-child(2) { width: 21%; }
+.shipment-table.has-dispatch-actions th:nth-child(3) { width: auto; }
+.shipment-table.has-dispatch-actions th:nth-child(4) { width: 14%; }
+.shipment-table.has-dispatch-actions td:first-child { text-align: left; }
+.shipment-table .dispatch-action { width: 122px; text-align: right; vertical-align: middle; }
+.shipment-table .dispatch-neighborhood { display: none; }
 .shipment-table .is-canceled s { color: #646b7c; }
 .shipment-table .dispatch-status, .shipment-table .dispatch-reason { display: block; margin-top: 4px; font-size: 11px; }
 .shipment-table .dispatch-status { font-weight: 600; }
+.shipment-table .dispatch-revert { padding-inline: 10px; font-size: 12px; white-space: nowrap; }
+.shipment-table .is-carryover > td { background: color-mix(in srgb, var(--pink) 7%, white); }
+.shipment-table .is-carryover + .is-carryover > td {
+  border-top: 1px solid color-mix(in srgb, var(--pink) 45%, white);
+}
+.shipment-table .is-carryover:first-child > td,
+.shipment-table tr:not(.is-carryover) + .is-carryover > td,
+.shipment-table .is-carryover + tr:not(.is-carryover) > td { border-top: 2px solid var(--pink); }
+.shipment-table .is-carryover .dispatch-status {
+  width: fit-content; padding: 1px 7px; border-radius: 4px;
+  background: color-mix(in srgb, var(--pink) 20%, white); color: var(--navy);
+}
+.shipment-table .is-completed td { background: #f0f0ef; }
+.shipment-table .is-completed .dispatch-status { color: #53616c; }
 .shipment-table .is-hold td { background: #f9f0de; }
 .shipment-table .is-hold .dispatch-reason { color: #765923; }
 .shipment-card.is-canceled { background: #f0f0ef; border-color: #d9dbde; border-left-color: #a6aab2; }
@@ -138,6 +185,7 @@ html:fullscreen .bundle-number strong { font-size: 62px; }
   .shipment-name h2 { font-size: 22px; }
   .bundle-number strong { font-size: 44px; }
   .shipment-table td, .shipment-table th { padding-left: 12px; padding-right: 12px; }
+  .shipment-table .dispatch-action { width: 116px; }
   .list-heading { align-items: flex-start; font-size: 10px; }
 }
 @media (max-width: 440px) {
@@ -145,4 +193,12 @@ html:fullscreen .bundle-number strong { font-size: 62px; }
   .board-jobs { margin-top: 3px; }
   .job-list { max-height: 180px; }
   .shipment-name h2 { font-size: 20px; }
+  .shipment-table.has-dispatch-actions :is(th, td) { padding-inline: 6px; }
+  .shipment-table.has-dispatch-actions th:first-child { width: 28%; }
+  .shipment-table.has-dispatch-actions th:nth-child(2) { width: 26%; }
+  .shipment-table.has-dispatch-actions :is(th, td):nth-child(3) { display: none; }
+  .shipment-table.has-dispatch-actions th:nth-child(4) { width: auto; }
+  .shipment-table .dispatch-neighborhood { display: block; color: var(--board-muted); }
+  .shipment-table.has-dispatch-actions .dispatch-action { width: 94px; }
+  .shipment-table .dispatch-revert { padding-inline: 5px; font-size: 11px; }
 }

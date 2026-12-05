@@ -7,7 +7,8 @@ const collectedAt = value => new Intl.DateTimeFormat('ko-KR', {
   timeZone: 'Asia/Seoul', dateStyle: 'medium', timeStyle: 'short',
 }).format(new Date(value));
 const paidDate = value => new Intl.DateTimeFormat('ko-KR', { timeZone: 'Asia/Seoul', dateStyle: 'medium' }).format(new Date(value));
-const koreaToday = () => new Date(Date.now() + 9 * 60 * 60 * 1000).toISOString().slice(0, 10);
+const workDay = (timestamp = Date.now()) => new Date(new Date(timestamp).getTime() + 9 * 60 * 60 * 1000).toISOString().slice(0, 10);
+const koreaToday = () => workDay();
 const providerNames = { naver: '네이버', coupang: '쿠팡', manual: '수동 주문' };
 const providerIcons = { naver: 'N', coupang: 'C' };
 const mixedChannels = Symbol('mixed channels');
@@ -16,7 +17,6 @@ const deliveryFields = {
   detailedAddress: 'delivery-detailed-address', postalCode: 'delivery-postal-code', memo: 'delivery-memo',
 };
 let busy = false, editedName = null, barcodeOrder = null, editedDelivery = null, ordersData = null, activeSearch = '', dispatchNavigation = false;
-let collectionDateChosen = false;
 let pendingNaverFile = null, manualOrder = null, manualSubmission = null;
 const editor = createPackingEditor({ api, isBusy: () => busy, setBusy, message, renderOrders, reloadOrders: () => loadOrders(),
   onDispatch: () => { dispatchNavigation = true; } });
@@ -54,7 +54,7 @@ function setBusy(value, collectLabel = '네이버 수집·발주확인') {
   busy = value;
   $('intake-results').setAttribute('aria-busy', String(value));
   $('collect-button').textContent = collectLabel;
-  for (const control of document.querySelectorAll('.intake-heading button, .intake-heading input, .intake-heading select, #intake-search button, #intake-search input, #retry-button, #naver-password-dialog button, #naver-password-dialog input, #order-review button, #order-review select, #order-delivery button, #order-delivery input, #order-delivery textarea, .intake-name-edit, .intake-name-editor input, .intake-name-editor button, .intake-order-actions button')) {
+  for (const control of document.querySelectorAll('.intake-heading button, .intake-heading input, .intake-heading select, #intake-search button, #intake-search input, #retry-button, #naver-password-dialog button, #naver-password-dialog input, #order-review button, #order-review select, #order-delivery button, #order-delivery input, #order-delivery textarea, .intake-name-edit, .intake-name-editor input, .intake-name-editor button, .intake-order-actions button, .dispatch-completion-action')) {
     control.disabled = value;
   }
   editor.syncControls();
@@ -185,12 +185,12 @@ function renderOrderActions(status, order, number, actions) {
   status.append(group);
 }
 
-function ordersByBox(orders, boxes) {
+function ordersByBox(orders, boxes, dispatchOnly) {
   const allocations = new Map(orders.map(order => [order.id, []]));
   for (const box of boxes) {
     for (const { orderItemId, quantity } of box.items) allocations.get(orderItemId)?.push({ box, quantity });
   }
-  for (const order of orders) {
+  for (const order of dispatchOnly ? [] : orders) {
     const assigned = allocations.get(order.id);
     if (!assigned.some(({ box }) => box.dispatched)) continue;
     const allocated = assigned.reduce((sum, { box, quantity }) => sum + (box.dispatched ? 0 : quantity), 0);
@@ -228,11 +228,11 @@ function ordersByBox(orders, boxes) {
   });
 }
 
-function ordersByChannel(orders, boxes, fallbackProvider) {
+function ordersByChannel(orders, boxes, fallbackProvider, dispatchOnly) {
   const providerFor = order => order.provider || (fallbackProvider === 'all' ? '' : fallbackProvider) || '';
   const priority = channel => channel === 'naver' ? 0 : channel === 'coupang' ? 1 : channel === mixedChannels ? 3 : 2;
   const channels = new Map();
-  for (const group of ordersByBox(orders, boxes)) {
+  for (const group of ordersByBox(orders, boxes, dispatchOnly)) {
     const provider = providerFor(group[0].order);
     const channel = group.every(entry => providerFor(entry.order) === provider) ? provider : mixedChannels;
     if (!channels.has(channel)) channels.set(channel, []);
@@ -240,6 +240,23 @@ function ordersByChannel(orders, boxes, fallbackProvider) {
   }
   return [...channels].sort(([left], [right]) => priority(left) - priority(right))
     .flatMap(([channel, entries]) => entries.map((entry, index) => ({ ...entry, channel, startsChannel: index === 0 })));
+}
+
+function ordersByDispatchDate(orders, boxes, fallbackProvider) {
+  const ordersById = new Map(orders.map(order => [order.id, order]));
+  const dates = new Map();
+  for (const box of boxes) {
+    const date = workDay(box.registeredAt);
+    if (!dates.has(date)) dates.set(date, { boxes: [], orders: new Set() });
+    const group = dates.get(date);
+    group.boxes.push(box);
+    for (const item of box.items) {
+      if (ordersById.has(item.orderItemId)) group.orders.add(ordersById.get(item.orderItemId));
+    }
+  }
+  return [...dates].sort(([a], [b]) => b.localeCompare(a)).flatMap(([date, group]) =>
+    ordersByChannel([...group.orders], group.boxes, fallbackProvider, true)
+      .map((entry, index) => ({ ...entry, dateHeading: index === 0 ? date : '' })));
 }
 
 function channelHeading(channel, columnCount) {
@@ -261,13 +278,20 @@ function channelHeading(channel, columnCount) {
 function renderOrders() {
   if (!ordersData) return;
   const { summary, orders, providers, updatedAt, from, to, dispatchBoxes = [] } = ordersData;
-  $('row-count').textContent = `${count(orders.length)}건`;
-  const details = activeSearch ? [] : ['오늘 작업 주문과 이전 미출고 주문'];
-  const requestedOrder = new URLSearchParams(activeSearch).get('orderNumber');
+  const search = new URLSearchParams(activeSearch), dispatchMode = search.get('dispatch');
+  const pending = dispatchMode === 'pending', dispatchOnly = pending || dispatchMode === '1';
+  $('intake-title-label').textContent = pending ? '판매채널 등록 확인 대기' : '수집한 주문';
+  $('row-count').textContent = pending ? `${count(dispatchBoxes.length)}상자` : `${count(orders.length)}건`;
+  $('packing-header').textContent = dispatchOnly ? '출고 상자' : '상자에 담기';
+  const dispatchDate = search.get('workDate') || koreaToday();
+  const details = pending ? (search.get('workDate') ? [`${dispatchDate} 출고 작업`] : [])
+    : dispatchOnly ? [search.get('workDate') ? `${dispatchDate} 출고 작업` : '오늘 출고 작업과 이전 미출고 상자']
+    : activeSearch ? [] : ['오늘 작업 주문과 이전 미출고 주문'];
+  const requestedOrder = search.get('orderNumber');
   if (requestedOrder) details.push(`주문번호 ${requestedOrder}`);
-  if (updatedAt) details.push(`최근 수집 ${collectedAt(updatedAt)}`);
-  if (from && to) details.push(`네이버 결제 기간 ${paidDate(from)}~${paidDate(to)}`);
-  if (providers?.coupang?.updatedAt) details.push(`쿠팡 업로드 ${collectedAt(providers.coupang.updatedAt)}`);
+  if (!pending && updatedAt) details.push(`최근 수집 ${collectedAt(updatedAt)}`);
+  if (!pending && from && to) details.push(`네이버 결제 기간 ${paidDate(from)}~${paidDate(to)}`);
+  if (!pending && providers?.coupang?.updatedAt) details.push(`쿠팡 업로드 ${collectedAt(providers.coupang.updatedAt)}`);
   if (summary.heldCount) details.push(`보류 ${count(summary.heldCount)}건`);
   if (summary.unverifiedCount) details.push(`상태 미확인 ${count(summary.unverifiedCount)}건`);
   $('intake-summary').textContent = details.join(' · ');
@@ -276,9 +300,17 @@ function renderOrders() {
   const retiredIds = new Set(dispatchBoxes.map(box => box.packingBoxId).filter(id => id != null));
   const historicalBoxes = dispatchBoxes.map(box => ({ ...box, dispatched: true,
     title: box.packingBoxId != null && !box.dispatchNumber ? `상자 ${box.packingBoxId}` : `출고 상자 ${box.dispatchNumber || box.id}` }));
-  const boxes = [...historicalBoxes, ...editor.visibleBoxes().filter(box => !retiredIds.has(box.id))];
-  for (const { order, assigned, kind, first, last, reviewHere, orderActionHere, hasHistory, quantity, channel, startsChannel }
-    of ordersByChannel(orders, boxes, ordersData.provider)) {
+  const boxes = dispatchOnly ? historicalBoxes : [...historicalBoxes, ...editor.visibleBoxes().filter(box => !retiredIds.has(box.id))];
+  const boxesWithAction = new Set();
+  const entries = pending ? ordersByDispatchDate(orders, boxes, ordersData.provider)
+    : ordersByChannel(orders, boxes, ordersData.provider, dispatchOnly);
+  for (const { order, assigned, kind, first, last, reviewHere, orderActionHere, hasHistory, quantity, channel, startsChannel, dateHeading } of entries) {
+    if (dateHeading) {
+      const heading = element('tr', '', 'intake-dispatch-date'), cell = element('th', dateHeading);
+      cell.colSpan = headers.length;
+      heading.append(cell);
+      rows.append(heading);
+    }
     if (startsChannel) rows.append(channelHeading(channel, headers.length));
     const row = document.createElement('tr');
     if (order.manuallyCanceled) row.classList.add('intake-manual-canceled');
@@ -292,6 +324,7 @@ function renderOrders() {
     const registered = order.registeredQuantity > 0;
     const dispatched = Boolean(box?.dispatched || (!hasHistory && registered && order.quantity === 0));
     const provider = order.provider || ordersData.provider, number = orderNumber(order);
+    const hasSalesChannel = provider !== 'manual' || channel === mixedChannels;
     const source = row.insertCell(), packingOrder = editor.order(order.id);
     const packingCurrent = order.state !== 'pending' || packingOrder?.quantity === order.quantity;
     const canReview = reviewHere && !dispatched && packingCurrent && order.state !== 'closed'
@@ -331,19 +364,26 @@ function renderOrders() {
       source.append(delivery);
     }
     const destinationReady = box?.destinationReady ?? packingOrder?.destinationReady;
-    const original = row.insertCell();
-    original.classList.add('intake-original-product');
-    original.textContent = order.productName || order.originalName;
-    if (order.optionName) original.append(element('small', order.optionName));
-    const cleaned = row.insertCell();
+    const product = row.insertCell();
+    const productSummary = element('div', '', 'intake-product-summary'), cleaned = element('div');
     renderOrderName(cleaned, order, number, canReview);
-    const quantityCell = row.insertCell();
-    quantityCell.classList.add('intake-quantity');
-    quantityCell.textContent = `${count(quantity ?? (dispatched ? order.registeredQuantity : order.quantity))}개`;
+    const productQuantity = quantity ?? (dispatched ? order.registeredQuantity : order.quantity);
+    productSummary.append(cleaned, element('strong', `${count(productQuantity)}개`, 'intake-product-quantity'));
+    product.append(productSummary);
+    const originalName = order.productName || order.originalName;
+    if (originalName || order.optionName) {
+      const original = element('div', '', 'intake-original-product');
+      original.append(element('span', '원본', 'intake-original-label'), element('span', originalName || ''));
+      if (order.optionName) original.append(element('small', order.optionName, 'intake-original-option'));
+      product.append(original);
+    }
     const [label, state] = orderStatus(order);
     const status = row.insertCell();
     const labels = element('div', '', 'intake-statuses');
-    if (dispatched || (registered && !hasHistory)) {
+    if (box?.completedAt) labels.append(element('span', hasSalesChannel ? '판매채널 송장 등록 완료' : '출고 완료', 'status dispatch-complete'));
+    else if (box?.tracking?.number) labels.append(element('span', '송장 연결', 'status tracking-recorded'));
+    else if (box?.tracking?.needsReview) labels.append(element('span', '송장 확인 필요', 'status attention'));
+    else if (dispatched || (registered && !hasHistory)) {
       labels.append(element('span', dispatched ? '출고 등록' : '부분 출고 등록', 'status dispatched'));
     }
     if ((!dispatched && !order.manuallyCanceled) || order.canceled) labels.append(element('span', label, `status ${state}`));
@@ -367,6 +407,27 @@ function renderOrders() {
     }
     packing.append(editor.picker(order.id, assigned, { canPick: (!split || last) && !dispatched && packingCurrent
       && order.state !== 'closed' && !order.dispatchHeld && !order.exchangeAwaitingReturn && !order.manuallyCanceled }));
+    if (box?.tracking?.number) {
+      packing.append(element('small', `${box.tracking.carrierName} ${box.tracking.number}`, 'box-tracking'));
+      if (!box.completedAt && provider !== 'manual') {
+        packing.append(element('small', `${providerNames[provider] || provider || '판매채널'} 등록 미확인`));
+      }
+    }
+    if (box?.dispatched && !boxesWithAction.has(box.id)) {
+      boxesWithAction.add(box.id);
+      if (dispatchOnly && !pending && !box.completedAt && box.registeredAt && workDay(box.registeredAt) < dispatchDate) {
+        packing.append(element('small', '미출고분 · ' + workDay(box.registeredAt)));
+      }
+      if (box.canCheckNaver || box.canComplete || box.canUndo) {
+        const label = box.canUndo ? '완료 되돌리기' : hasSalesChannel ? '판매채널 등록 확인' : '출고 확인';
+        const button = element('button', label, 'intake-edit intake-box-edit dispatch-completion-action');
+        button.type = 'button'; button.disabled = busy;
+        button.setAttribute('aria-label', `${box.title} ${label}`);
+        const feedback = element('small', '', 'destination-attention'); feedback.setAttribute('role', 'alert');
+        button.addEventListener('click', () => box.canCheckNaver && !box.canUndo ? checkNaverBox(box, feedback) : saveBoxCompletion(box, feedback, hasSalesChannel));
+        packing.append(button, feedback);
+      }
+    }
     if (box?.hasDeliveryOverride) packing.append(element('small', '상자 배송 정보 별도 지정'));
     if (!dispatched && packingCurrent && !order.manuallyCanceled && box?.canEditDelivery) {
       const delivery = element('button', '상자 배송 정보', 'intake-edit intake-box-edit');
@@ -381,13 +442,18 @@ function renderOrders() {
   $('intake-rows').replaceChildren(rows);
   $('intake-table').hidden = !orders.length;
   $('intake-empty').hidden = Boolean(orders.length);
-  $('intake-empty').textContent = activeSearch ? '검색 조건에 맞는 주문이 없습니다.'
+  $('intake-empty').textContent = pending ? '등록 확인을 기다리는 상자가 없습니다.'
+    : dispatchOnly ? '표시할 출고 상자가 없습니다.' : activeSearch ? '검색 조건에 맞는 주문이 없습니다.'
     : '오늘 작업 주문과 이전 미출고 주문이 없습니다. 지난 주문은 작업일이나 수취인으로 검색할 수 있습니다.';
-  $('pack-actions').hidden = !orders.length;
+  $('pack-actions').hidden = dispatchOnly || !orders.length;
 }
 
 async function updateOrders(data) {
   ordersData = data;
+  if (new URLSearchParams(activeSearch).has('dispatch')) {
+    editor.setState(null);
+    return '';
+  }
   try {
     const packing = await api('/api/order-intake/packing');
     const retiredIds = new Set((data.dispatchBoxes || []).map(box => box.packingBoxId));
@@ -403,11 +469,18 @@ async function updateOrders(data) {
   return '';
 }
 
+function syncDispatchSearch(mode) {
+  $('search-dispatch').checked = mode === '1';
+  $('dispatch-pending-list').setAttribute('aria-pressed', String(mode === 'pending'));
+  $('search-date-label').textContent = mode ? '출고 등록일' : '작업일';
+}
+
 async function refreshOrders(search = activeSearch) {
   const query = new URLSearchParams(search);
   query.set('view', 'management');
   const data = await api(`/api/order-intake?${query}`);
   activeSearch = search;
+  syncDispatchSearch(query.get('dispatch'));
   $('reset-search').hidden = !search;
   return updateOrders(data);
 }
@@ -429,12 +502,6 @@ async function loadOrders(search = activeSearch) {
   finally { setBusy(false); }
 }
 
-function refreshDefaultCollectionDate() {
-  const input = $('collection-date');
-  if (!collectionDateChosen) input.value = koreaToday();
-  return input;
-}
-
 function naverConfirmationMessage(confirmation) {
   if (!confirmation || !confirmation.requestedCount && !confirmation.skippedCount) return '';
   const parts = [`네이버 발주확인 완료 ${count(confirmation.confirmedCount)}건`];
@@ -452,15 +519,9 @@ function naverConfirmationMessage(confirmation) {
   return parts.join(' · ');
 }
 
-async function runIntake(action, { file, selectedDate, naverPassword } = {}) {
+async function runIntake(action, { file, naverPassword } = {}) {
   if (!canUpdateOrders()) return;
   const naver = action === 'collect';
-  let workDate = selectedDate;
-  if ((naver || file) && workDate === undefined) {
-    const dateInput = refreshDefaultCollectionDate();
-    if (!dateInput.reportValidity()) return;
-    workDate = dateInput.value;
-  }
   const passwordDialog = $('naver-password-dialog');
   const passwordError = $('naver-password-error');
   const retryingNaverFile = action === 'naver-file' && passwordDialog.open;
@@ -472,23 +533,16 @@ async function runIntake(action, { file, selectedDate, naverPassword } = {}) {
     const options = { method: 'POST' };
     if (naver) {
       options.headers = { 'Content-Type': 'application/json' };
-      options.body = JSON.stringify({ lookbackDays: Number($('collection-range').value), workDate });
+      options.body = JSON.stringify({ lookbackDays: Number($('collection-range').value) });
     }
     if (file) {
       options.body = new FormData();
       options.body.append('file', file);
-      options.body.append('workDate', workDate);
       if (naverPassword !== undefined) options.body.append('naverPassword', naverPassword);
     }
     const data = await api(`/api/order-intake/${action}`, options);
     if (retryingNaverFile) passwordDialog.close();
-    const showCollectionDate = (naver || file) && workDate !== koreaToday();
-    const search = showCollectionDate ? new URLSearchParams({ workDate }).toString() : activeSearch;
-    const packingError = await refreshAfterWrite(search);
-    if (showCollectionDate && activeSearch === search) {
-      $('search-date').value = workDate;
-      $('search-recipient').value = '';
-    }
+    const packingError = await refreshAfterWrite();
     const result = data.collection;
     const summary = result
       ? [`새 주문 ${count(result.added)}건`, `변경 ${count(result.updated)}건`, `기존 ${count(result.unchanged)}건`,
@@ -499,7 +553,7 @@ async function runIntake(action, { file, selectedDate, naverPassword } = {}) {
       .filter(Boolean).join(' '), Boolean(data.namingError || packingError || data.confirmation?.failedCount || data.confirmation?.addressPendingCount));
   } catch (error) {
     if (action === 'naver-file' && ['naver_order_password_required', 'naver_order_password_invalid'].includes(error.code)) {
-      pendingNaverFile = { file, selectedDate: workDate };
+      pendingNaverFile = file;
       $('naver-password-filename').textContent = file.name;
       passwordError.textContent = error.message;
       passwordError.hidden = false;
@@ -546,9 +600,8 @@ function fillExchangeDestination() {
 }
 
 async function openManualOrder(original = null) {
-  const workDate = $('collection-date');
-  if (!canUpdateOrders() || !workDate.reportValidity()) return;
-  const draft = manualOrder = { workDate: workDate.value, original, originBoxes: original
+  if (!canUpdateOrders()) return;
+  const draft = manualOrder = { workDate: koreaToday(), original, originBoxes: original
     ? (ordersData.dispatchBoxes || []).filter(box => box.items.some(item => item.orderItemId === original.id)) : [] };
   $('manual-order-form').reset();
   $('manual-order-date').textContent = `작업일 ${draft.workDate}`;
@@ -772,6 +825,47 @@ async function saveCancellation(order) {
   } finally { setBusy(false); }
 }
 
+async function saveBoxCompletion(box, feedback, hasSalesChannel) {
+  if (!canUpdateOrders() || (!box.canComplete && !box.canUndo)) return;
+  const completed = !box.canUndo;
+  const confirmation = completed && box.tracking?.number
+    ? hasSalesChannel ? `${box.title}의 송장 ${box.tracking.number}가 판매채널에 등록됐고 실제로 출고됐나요?`
+      : `${box.title}의 송장 ${box.tracking.number}와 실제 출고를 확인했나요?`
+    : `${box.title}의 ${completed ? '실제 출고를 완료 처리할까요?' : '출고 완료를 되돌릴까요?'}`;
+  if (!window.confirm(confirmation)) return;
+  setBusy(true); feedback.textContent = ''; message('');
+  try {
+    const { boxes: [updated] } = await api('/api/dispatch-completion', {
+      method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ boxIds: [box.id], completed }),
+    });
+    const saved = ordersData.dispatchBoxes.find(row => row.id === box.id);
+    Object.assign(saved, { completedAt: updated.completedAt, completionSource: updated.source,
+      canComplete: updated.canComplete, canUndo: updated.canUndo });
+    renderOrders();
+    if (new URLSearchParams(activeSearch).get('dispatch') === 'pending') {
+      const error = await refreshAfterWrite();
+      const label = !completed ? '완료 되돌림' : hasSalesChannel ? '판매채널 송장 등록 완료' : '출고 완료';
+      message([`${box.title} ${label}`, error].filter(Boolean).join(' · '), Boolean(error));
+    }
+  } catch (error) { feedback.textContent = error.message; }
+  finally { setBusy(false); }
+}
+
+async function checkNaverBox(box, feedback) {
+  if (!canUpdateOrders() || !box.canCheckNaver) return;
+  setBusy(true); feedback.textContent = '네이버 송장 등록 상태를 확인하고 있습니다.'; message('');
+  try {
+    const result = await api(`/api/dispatch-completion/${box.id}/naver-check`, { method: 'POST' });
+    if (!result.completed) {
+      feedback.textContent = result.reason || '네이버의 송장 등록 상태를 확인해 주세요.';
+      return;
+    }
+    const error = await refreshAfterWrite();
+    message([`${box.title} 네이버 송장 등록 완료`, error].filter(Boolean).join(' · '), Boolean(error));
+  } catch (error) { feedback.textContent = error.message; }
+  finally { setBusy(false); }
+}
+
 async function deleteOrder(order) {
   if (!canUpdateOrders()) return;
   const confirmation = [`상품주문 ${orderNumber(order)}을 작업 목록에서 삭제할까요?`,
@@ -803,7 +897,7 @@ function initIntakeFreeze() {
   const header = $('intake-header'), toolbar = $('intake-sticky-toolbar'), results = $('intake-sticky-results');
   const columns = $('intake-table').tHead;
   const height = element => element.getBoundingClientRect().height;
-  const desktopColumns = window.matchMedia('(min-width: 721px)');
+  const desktopColumns = window.matchMedia('(min-width: 801px)');
   const updateOffsets = () => {
     if (!toggle.checked) return;
     const headerHeight = height(header), toolbarHeight = height(toolbar), resultsHeight = height(results);
@@ -832,26 +926,35 @@ function initIntakeFreeze() {
   apply();
 }
 
-refreshDefaultCollectionDate().addEventListener('input', event => {
-  collectionDateChosen = Boolean(event.currentTarget.value);
-});
 initIntakeFreeze();
-$('intake-search').addEventListener('submit', event => {
-  event.preventDefault();
+function searchOrders(mode = new URLSearchParams(activeSearch).get('dispatch')) {
+  if (!canUpdateOrders()) { syncDispatchSearch(new URLSearchParams(activeSearch).get('dispatch')); return; }
   const search = new URLSearchParams();
+  if (mode) search.set('dispatch', mode);
   if ($('search-date').value) search.set('workDate', $('search-date').value);
   if ($('search-recipient').value.trim()) search.set('recipient', $('search-recipient').value.trim());
   loadOrders(search.toString());
+}
+$('intake-search').addEventListener('submit', event => { event.preventDefault(); searchOrders(); });
+$('search-dispatch').addEventListener('change', () => searchOrders($('search-dispatch').checked ? '1' : null));
+$('dispatch-pending-list').addEventListener('click', async () => {
+  if (!canUpdateOrders()) return;
+  await loadOrders('dispatch=pending');
+  if (activeSearch === 'dispatch=pending') {
+    $('search-date').value = '';
+    $('search-recipient').value = '';
+  }
 });
 $('reset-search').addEventListener('click', () => {
   if (!canUpdateOrders()) return;
   $('intake-search').reset();
+  syncDispatchSearch(null);
   loadOrders('');
 });
 $('collect-button').addEventListener('click', () => runIntake('collect'));
 for (const [provider, action] of [['naver', 'naver-file'], ['coupang', 'coupang']]) {
   const input = $(`${provider}-file`);
-  $(`${provider}-button`).addEventListener('click', () => { if (canUpdateOrders() && refreshDefaultCollectionDate().reportValidity()) input.click(); });
+  $(`${provider}-button`).addEventListener('click', () => { if (canUpdateOrders()) input.click(); });
   input.addEventListener('change', () => {
     const [file] = input.files;
     input.value = '';
@@ -864,7 +967,7 @@ $('naver-password-form').addEventListener('submit', event => {
   const passwordInput = $('naver-file-password');
   const naverPassword = passwordInput.value;
   passwordInput.value = '';
-  runIntake('naver-file', { ...pendingNaverFile, naverPassword });
+  runIntake('naver-file', { file: pendingNaverFile, naverPassword });
 });
 $('cancel-naver-password').addEventListener('click', () => $('naver-password-dialog').close());
 $('naver-password-dialog').addEventListener('cancel', event => { if (busy) event.preventDefault(); });
@@ -900,5 +1003,14 @@ window.addEventListener('pageshow', event => {
   }
   loadOrders();
 });
-const linkedOrder = new URLSearchParams(window.location.search).get('orderNumber');
-loadOrders(linkedOrder ? orderLookup(linkedOrder) : '');
+const pageQuery = new URLSearchParams(window.location.search), initialSearch = new URLSearchParams();
+const linkedOrder = pageQuery.get('orderNumber');
+if (linkedOrder) initialSearch.set('orderNumber', linkedOrder);
+const linkedDispatchMode = pageQuery.get('dispatch');
+if (linkedDispatchMode === '1' || linkedDispatchMode === 'pending') {
+  initialSearch.set('dispatch', linkedDispatchMode);
+  $('search-date').value = pageQuery.get('workDate') || '';
+  if ($('search-date').value) initialSearch.set('workDate', $('search-date').value);
+  syncDispatchSearch(linkedDispatchMode);
+}
+loadOrders(initialSearch.toString());

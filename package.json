@@ -9,6 +9,8 @@
   "scripts": {
     "start": "node server.mjs",
     "test": "node --test test/*.test.mjs",
+    "test:business": "node scripts/check-business-scenarios.mjs",
+    "testbed:web": "node scripts/business-scenario-web.mjs",
     "naver:check": "node scripts/check-naver-api.mjs",
     "discord:start": "node scripts/discord-bot.mjs",
     "installer:build": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File installer/build.ps1",

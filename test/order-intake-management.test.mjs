@@ -446,6 +446,7 @@ test('주문 삭제는 합배송을 풀고 목록에서 숨기며 출고에 사�
     .map(table => db.prepare(`SELECT * FROM ${table} ORDER BY 1, 2`).all());
   const shipped = dispatchRecords(), originalBoard = (await board()).registered, originalLogen = await logen();
   assert.equal(originalBoard.boxCount, 1);
+  assert.equal(originalBoard.boxes[0].canRevertDispatch, true);
 
   assert.deepEqual(await remove(await saved(removed)), { deleted: true, releasedBoxCount: 1 });
   const remaining = await request(packingRoute);
@@ -474,6 +475,13 @@ test('주문 삭제는 합배송을 풀고 목록에서 숨기며 출고에 사�
   assert.deepEqual(history(item(done).id).slice(0, registeredSource.length), registeredSource);
   assert.deepEqual(reviews().slice(0, savedReviews.length), savedReviews);
   assert.deepEqual(dispatchRecords(), shipped);
-  assert.deepEqual((await board()).registered, originalBoard);
+  assert.deepEqual((await board()).registered, {
+    ...originalBoard,
+    boxes: originalBoard.boxes.map(box => ({ ...box, canRevertDispatch: false })),
+    groups: originalBoard.groups.map(group => ({ ...group,
+      shipments: group.shipments.map(box => ({ ...box, canRevertDispatch: false })),
+    })),
+  });
+  await request(route + '/dispatch/revert', json('POST', { boxId: shipment.dispatchBoxes[0].id }), 409);
   assert.ok((await logen()).equals(originalLogen));
 });

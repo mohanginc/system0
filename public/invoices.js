@@ -12,6 +12,7 @@ const itemChanges = new Map(), issueChanges = new Map(), trackingChanges = new M
 const registrationLabels = { unchecked: '등록 미조회', pending: '등록 미확인', complete: '등록 확인 완료', conflict: '송장 불일치' };
 const historyRegistrationLabels = { unchecked: '네이버 등록 미조회', pending: '네이버 미등록', partial: '네이버 일부 등록', complete: '네이버 등록 확인 완료', conflict: '네이버 송장 확인 필요' };
 const outsideLabels = { external_registered: '네이버 등록 확인 완료', pending: '발송대기 · 파일 누락 가능성', canceled: '취소 확인', returned: '반품 확인', attention: '일부 등록·상태 확인 필요', unknown: '등록 여부 미확인', naver_not_applicable: '네이버 조회 대상 아님', exchange: '맞교환 · 별도 출고' };
+const salesChannelLabels = new Map([['naver', '네이버'], ['coupang', '쿠팡'], ['manual', '수동 주문'], ['kakao', '카카오']]);
 
 function element(tag, text, className) {
   const node = document.createElement(tag);
@@ -32,16 +33,25 @@ function blockingKeys(item) { return item.blockingIssueKeys || (item.issues || [
 function refreshControls() {
   const dirty = isDirty(), unresolved = (current?.issues || []).filter(issue => issue.reviewRequired !== false && !issue.resolved).length;
   const pendingTracking = current?.trackingReview?.pendingCount || 0;
-  const exportable = downloadItems().length;
+  const collected = current?.run.targetSource === 'collected_orders';
+  const exportable = collected ? current.fileActions?.pendingCount || 0 : downloadItems().length;
+  const pendingStatus = collected ? downloadItems().filter(item => item.registrationState === 'unchecked' || !item.statusFresh).length : 0;
   const blocked = (current?.items || []).some(item => item.decision === 'include' && (item.registrationState === 'conflict' || blockingKeys(item).length));
   const needsReview = pendingTracking > 0 || unresolved > 0 || blocked || scopeUnavailable() || current?.rematchRequired;
   for (const control of document.querySelectorAll('button, input, select, textarea')) control.disabled = busy || control.dataset.locked === 'true';
-  $('import-button').disabled = busy || !previewReady || !$('naver-files').files.length || !$('courier-files').files.length || !$('carrier').value;
+  const hasNaverFiles = Boolean($('naver-files').files.length);
+  const carrier = $('carrier');
+  if (!hasNaverFiles) carrier.value = 'KGB';
+  carrier.disabled = busy || !hasNaverFiles;
+  $('naver-password-label').hidden = !hasNaverFiles;
+  $('import-button').disabled = busy || !previewReady || !$('courier-files').files.length || !carrier.value;
   $('rematch-saved-form').hidden = !current?.run.rematchAvailable;
-  if ($('rematch-saved-form').hidden) $('saved-naver-password').value = '';
-  $('rematch-saved-button').disabled = $('saved-naver-password').disabled = busy || dirty;
+  if ($('rematch-saved-form').hidden || collected) $('saved-naver-password').value = '';
+  $('saved-naver-password-label').hidden = $('saved-naver-password').hidden = collected;
+  $('rematch-saved-button').disabled = busy || dirty;
+  $('saved-naver-password').disabled = busy || dirty || collected;
   $('save-button').disabled = busy || !dirty || scopeUnavailable() || current?.rematchRequired;
-  $('export-button').disabled = busy || !current || dirty || needsReview || !exportable;
+  $('export-button').disabled = busy || !current || dirty || (collected ? !current.fileActions?.create : needsReview || !exportable);
   $('check-button').disabled = busy || !current || dirty || (!current.items.length && !current.outsideOrders?.length) || scopeUnavailable() || current.rematchRequired;
   $('check-button').textContent = checkingRegistration ? '조회 중…' : '등록 상태 확인';
   $('date-check-button').hidden = Boolean(current);
@@ -65,6 +75,8 @@ function refreshControls() {
   }
   $('save-button').textContent = busy && dirty ? '저장 중…' : '검토 내용 저장';
   if (current) $('export-note').textContent = dirty ? '변경한 검토 내용을 먼저 저장하세요.'
+    : collected && current.fileActions?.create ? `등록용 엑셀 대상 ${count(exportable)}건${pendingStatus ? ` · 등록 재확인 필요 ${count(pendingStatus)}건` : ''}`
+    : collected && current.fileActions?.reason ? current.fileActions.reason
     : scopeUnavailable() || current.rematchRequired ? '등록용 엑셀을 만들려면 파일을 다시 매칭하세요.'
     : pendingTracking ? `송장 선택 ${count(pendingTracking)}건이 남았습니다.`
     : unresolved ? '경고를 확인하고 검토 내용을 저장하세요.'
@@ -81,6 +93,13 @@ async function api(url, options = {}) {
   const data = await response.json();
   if (!response.ok) throw invoiceApiError(data, '송장 업무를 처리하지 못했습니다. 다시 시도해 주세요.');
   return data;
+}
+function salesChannels(values) {
+  const channels = values.filter(value => typeof value === 'string' && value.trim());
+  return [...new Set(channels.map(value => salesChannelLabels.get(value.trim().toLowerCase()) || value.trim()))].join(' · ') || '채널 미확인';
+}
+function orderChannels(order) {
+  return salesChannels(order.channels || order.providers || (order.sourceType === 'naver_only' ? ['naver'] : []));
 }
 function allowDiscard() { return !isDirty() || window.confirm('저장하지 않은 검토 내용이 있습니다. 변경 내용을 버리고 이동할까요?'); }
 function clearMatch() {
@@ -131,6 +150,7 @@ function renderPreview() {
     const row = element('tr', undefined, matchClass(order.state)), recipient = element('td'), product = element('td'), location = element('td'), state = element('td');
     recipient.append(element('strong', order.recipient || '수취인 정보 없음')); if (order.phone) recipient.append(element('small', order.phone));
     product.append(element('strong', order.cleanedName || order.originalName || '상품명 미정리'));
+    product.append(element('small', orderChannels(order)));
     location.append(element('small', sourceLocation(order.source), 'source-location'));
     state.append(element('span', matchLabel(order.state), `match-state ${matchClass(order.state)}`));
     for (const number of order.trackingNumbers || []) state.append(element('small', number));
@@ -155,7 +175,7 @@ async function loadPreview() {
     const data = await api(`/api/invoices/orders?${query}`);
     if (!Array.isArray(data.orders)) throw new Error('현재 실행 중인 서버가 이전 버전입니다. system0 서버를 재시작해 주세요.');
     previewOrders = data.currentOrders || data.orders; dateCheckAvailable = data.checkAvailable ?? Boolean(dayBatches.length);
-    previewReady = true; renderPreview(); $('preview-message').textContent = '선택한 날짜의 원본 주문과 최근 연결 결과입니다. 파일 매칭은 날짜와 관계없이 ① 네이버 주문에 해당하는 자료를 찾습니다.';
+    previewReady = true; renderPreview(); $('preview-message').textContent = '선택한 날짜의 원본 주문과 최근 연결 결과입니다. 파일에 해당하는 주문은 다른 날짜에서도 찾습니다.';
   } catch (error) { previewOrders = []; renderPreview(); $('preview-message').textContent = error.message; }
 }
 async function resumeSavedMatch() {
@@ -316,7 +336,7 @@ function matchLabel(state) {
   if (outsideLabels[state]) return outsideLabels[state];
   return { ready: '송장 찾음', complete: '등록 확인 완료', hold: '충돌·판단 필요', excluded: '제외',
     invalid_id: '연결 번호 확인 필요', missing_courier: '대응 송장 없음', missing_naver: '네이버 자료 없음', outside_scope: '선택한 작업에 없음',
-    missing_saved_order: '확인한 주문 자료 없음', unsupported_mall: '미지원 몰 확인 필요', source_deleted: '원본 자료 없음', not_matched: '송장 매칭 전', not_targeted: '최근 네이버 파일의 대상 아님', conflict: '충돌·판단 필요' }[state] || '확인 필요';
+    missing_saved_order: '확인한 주문 자료 없음', unsupported_mall: '미지원 몰 확인 필요', source_deleted: '원본 자료 없음', not_matched: '송장 매칭 전', not_targeted: '최근 송장 처리 대상 아님', conflict: '충돌·판단 필요' }[state] || '확인 필요';
 }
 function appendRegistrationComparison(target, appliedTrackingNumber, remote, perProduct = false) {
   if (!remote) return;
@@ -496,6 +516,7 @@ function renderItems() {
     const recipient = element('td'); recipient.append(element('strong', order.recipient || '수취인 정보 없음')); if (order.phone) recipient.append(element('small', order.phone));
     for (const item of linked) recipient.append(element('small', item.productOrderId));
     const product = element('td'); product.append(element('strong', order.cleanedName || order.originalName || '상품명 미정리'));
+    product.append(element('small', orderChannels(order)));
     if (['naver_only', 'saved_product'].includes(order.sourceType) && order.optionName && order.optionName !== order.cleanedName) product.append(element('small', `선택 옵션: ${order.optionName}`));
     const location = sourceLocation(order.source);
     const sources = [...new Set(linked.map(sourceDescription))].filter(Boolean);
@@ -571,6 +592,9 @@ function renderItems() {
         appendRegistrationComparison(registration, item.trackingNumber, remote, linked.length > 1);
         const onlyTrackingConflict = item.registrationProblems?.length === 1 && item.registrationProblems[0] === 'tracking_conflict';
         if (state === 'conflict' && item.registrationNote && !onlyTrackingConflict) registration.append(element('small', item.registrationNote));
+        if (current.run.targetSource === 'collected_orders' && state === 'unchecked' && item.registrationNote) {
+          registration.append(element('small', item.registrationNote));
+        }
         if (item.sourceRegistered && state !== 'complete') registration.append(element('small', '원본에 동일 송장 있음 · 중복 다운로드 제외'));
       }
       if (!linked.length) registration.append(element('small', order.state === 'not_matched' ? '매칭 전' : '등록 대상 미연결'));
@@ -608,6 +632,7 @@ function renderOutsideTarget() {
     recipient.append(element('strong', order.recipient || '수취인 정보 없음'));
     if (order.orderId) recipient.append(element('small', order.orderId));
     product.append(element('strong', order.cleanedName || order.originalName || '상품명 미정리'));
+    product.append(element('small', orderChannels(order)));
     status.append(element('span', outsideLabels[order.state] || '등록 여부 미확인', `match-state ${matchClass(order.state)}`));
     for (const number of order.trackingNumbers || []) status.append(element('small', number));
     if (order.reason && order.reason !== outsideLabels[order.state] && order.state !== 'pending') status.append(element('small', order.reason));
@@ -624,6 +649,7 @@ function renderUnmatched() {
     const row = element('tr', undefined, matchClass(courier.state)), location = element('td'), recipient = element('td');
     location.append(element('small', sourceLocation(courier.source || courier), 'source-location'));
     recipient.append(element('strong', courier.recipient || '수취인 정보 없음')); if (courier.phone) recipient.append(element('small', courier.phone));
+    recipient.append(element('small', salesChannels(courier.channels || courier.providers || [])));
     const internal = element('td', courier.internalId || '번호 없음'), tracking = element('td', courier.trackingNumber || '번호 없음'), status = element('td');
     const warnings = warningsForCourier(courier);
     status.append(element('span', matchLabel(courier.state), `match-state ${matchClass(courier.state)}`));
@@ -639,8 +665,11 @@ function showRun(data) {
   current = data; itemChanges.clear(); issueChanges.clear(); trackingChanges.clear(); $('upload-section').hidden = false; $('preview-section').hidden = true; $('run-section').hidden = false;
   $('saved-naver-password').value = '';
   renderPreview();
+  const collected = data.run.targetSource === 'collected_orders';
   const dates = [...new Set([...(data.batches || []).map(batch => workDate(batch.createdAt)), ...data.items.map(item => item.sourceDate).filter(Boolean)])].sort();
-  $('source-message').textContent = `처리 날짜 ${data.run.sourceDate || selectedSourceDate} · ${dates.length ? `원본 날짜 ${dates.join(' · ')}` : '연결된 저장 원본 없음'} · ① 네이버 파일 기준으로 매칭합니다.`;
+  $('source-message').textContent = `처리 날짜 ${data.run.sourceDate || selectedSourceDate} · ${dates.length ? `원본 날짜 ${dates.join(' · ')}` : '연결된 저장 원본 없음'} · ${collected ? '저장한 출고 상자 기준' : '네이버 파일 기준'}`;
+  $('items-description').textContent = `${collected ? '로젠 파일과 연결된 네이버 주문' : '네이버 파일에 있는 주문'}을 원본 날짜·작업별로 표시합니다. 합배송된 상품주문번호는 같은 행에 함께 표시합니다.`;
+  $('outside-target-title').textContent = collected ? '이번 송장 매칭에 포함되지 않은 관련 주문' : '이번 네이버 파일에 없는 관련 주문';
   const unavailable = scopeUnavailable();
   $('saved-files').hidden = unavailable && !data.run.rematchAvailable; $('import-form').hidden = !unavailable && !data.rematchRequired;
   $('saved-file-list').textContent = (data.files || []).map(file => `${file.kind === 'naver' ? '① 네이버' : '③ 택배사'}: ${file.name}`).join('\n');
@@ -661,7 +690,7 @@ function showRun(data) {
   const missing = currentSummary.missingSaved ?? data.items.filter(item => !item.sourceRows?.length).length;
   $('attention-count').textContent = count(missing); $('registered-count').textContent = count(data.currentSummary?.complete ?? data.items.filter(item => item.registrationState === 'complete' && item.statusFresh).length);
   $('naver-missing-note').hidden = !missing;
-  $('naver-missing-note').textContent = `① 최종 네이버 주문 중 ${count(missing)}건에 대응하는 ② 확인한 주문 자료가 없습니다. 아래 첫 그룹에서 송장 누락 여부를 확인하세요. 보류·제외된 상품주문은 엑셀에 포함하지 않습니다.`;
+  $('naver-missing-note').textContent = `이번 네이버 주문 중 ${count(missing)}건에 대응하는 저장 주문 자료가 없습니다. 아래 첫 그룹에서 송장 누락 여부를 확인하세요. 보류·제외된 상품주문은 엑셀에 포함하지 않습니다.`;
   const checkedAt = (data.currentOrders || []).map(order => order.latestStatus?.checkedAt).filter(Boolean).sort().at(-1) || data.run.statusCheckedAt;
   $('last-check').textContent = checkedAt ? `마지막 등록 조회: ${formatTime(checkedAt)}` : '아직 네이버 등록 상태를 조회하지 않았습니다.';
   renderRegistrationResult();
@@ -683,8 +712,21 @@ async function importFiles(event) {
   event.preventDefault(); if (busy || !$('import-form').reportValidity()) return;
   if (!previewReady) { message('날짜별 주문 조회가 끝난 뒤 매칭해 주세요.', true); return; }
   const form = new FormData($('import-form')); form.set('sourceDate', selectedSourceDate);
-  setBusy(true); message('송장을 매칭하고, 이번 네이버 파일에 없는 관련 주문의 등록 상태를 조회하고 있습니다.');
-  try { showRun(await api('/api/invoices/import', { method: 'POST', body: form })); $('naver-password').value = ''; message('매칭 결과와 경고를 확인한 뒤 엑셀을 다운로드하세요.'); await loadHistory(); }
+  const hasNaverFiles = Boolean($('naver-files').files.length);
+  if (!hasNaverFiles) {
+    form.delete('naverFiles'); form.delete('naverPassword');
+    form.set('deliveryCompanyCode', $('carrier').value);
+  }
+  setBusy(true); message(hasNaverFiles ? '송장을 매칭하고, 이번 네이버 파일에 없는 관련 주문의 등록 상태를 조회하고 있습니다.'
+    : '로젠 파일과 저장된 출고 상자를 매칭하고 네이버 등록 상태를 조회하고 있습니다.');
+  try {
+    const data = await api('/api/invoices/import', { method: 'POST', body: form });
+    showRun(data); $('naver-password').value = '';
+    if (data.run.targetStatusError && !data.fileActions?.create) {
+      message('송장을 매칭했습니다. 네이버 등록 상태를 확인하려면 ‘등록 상태 확인’을 다시 눌러 주세요.', true);
+    } else message('매칭 결과와 경고를 확인한 뒤 엑셀을 다운로드하세요.');
+    await loadHistory();
+  }
   catch (error) { message(error.message, true); }
   finally { setBusy(false); }
 }
@@ -971,6 +1013,11 @@ function openAdditionalExport(mode) {
 }
 function renderRegistrationResult() {
   const result = $('registration-result'); result.classList.remove('is-error');
+  if (current?.run.targetStatusError) {
+    result.textContent = `${current.run.targetStatusError}\n‘등록 상태 확인’을 눌러 다시 조회해 주세요.`;
+    result.classList.add('is-error');
+    return;
+  }
   if (current?.currentSummary) {
     const summary = current.currentSummary;
     result.textContent = `등록 확인 ${count(summary.complete)} · 송장 찾음 ${count(summary.ready)} · 취소 ${count(summary.canceled)} · 반품 ${count(summary.returned)} · 확인 필요 ${count((summary.unknown || 0) + (summary.attention || 0) + (summary.hold || 0))}`;
@@ -1017,7 +1064,7 @@ function replaceFiles() {
   $('import-form').reset(); $('carrier').value = current?.run.carrierCode || '';
   $('naver-file-list').textContent = '선택한 파일이 없습니다. 여러 파일을 함께 올릴 수 있습니다.';
   $('courier-file-list').textContent = '송장번호가 들어 있는 택배사 출력파일을 선택하세요.';
-  $('import-form').hidden = false; refreshControls(); $('naver-files').focus();
+  $('import-form').hidden = false; refreshControls(); $('courier-files').focus();
 }
 function toggleHistory() {
   const collapsed = !$('history-body').hidden;
@@ -1063,16 +1110,22 @@ $('recent-runs').addEventListener('click', () => { if (!busy) { showRecentHistor
 window.addEventListener('beforeunload', event => { if (isDirty() || busy) { event.preventDefault(); event.returnValue = ''; } });
 async function start() {
   $('source-date').value = selectedSourceDate;
+  const params = new URLSearchParams(window.location.search);
   setBusy(true);
   try {
     const data = await api('/api/invoices/meta');
     for (const carrier of data.carriers || []) $('carrier').add(new Option(carrier.name, carrier.code));
   } catch { message('택배사 목록을 가져오지 못했습니다. 화면을 새로고침해 주세요.', true); }
   setBusy(false);
-  const requestedRun = new URLSearchParams(window.location.search).get('run');
+  const requestedRun = params.get('run');
   if (requestedRun && /^[1-9]\d*$/.test(requestedRun) && Number.isSafeInteger(Number(requestedRun))) {
     await loadRun(Number(requestedRun));
   } else {
+    const requestedDate = params.get('date');
+    if (/^\d{4}-\d{2}-\d{2}$/.test(requestedDate || '')) {
+      $('source-date').value = requestedDate;
+      if (!$('source-date').value) $('source-date').value = selectedSourceDate;
+    }
     await loadSourceDate();
   }
 }

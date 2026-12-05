@@ -11,21 +11,24 @@ import { openDatabase, batchDetail, listBatches, deleteBatch, deleteRows } from 
 import { importFiles, exportDownload } from './lib/excel.mjs';
 import { normalizeBatch, reviseRows } from './lib/naming.mjs';
 import { listLlmPurposes, llmUsage } from './lib/llm.mjs';
-import { shippingBoard, shippingDates, shippingDayRange } from './lib/shipping.mjs';
+import { shippingBoard, shippingDates, shippingDayRange, listDispatchBoxes, dispatchCarryoverBoxIds, setShippingReadyStock } from './lib/shipping.mjs';
 import { checkDispatchCancellations } from './lib/dispatch-cancellations.mjs';
+import { dispatchCompletionActions, getDispatchCompletion, pendingDispatchBoxIds, setDispatchCompletion } from './lib/dispatch-completion.mjs';
 import { logenExport } from './lib/logen-export.mjs';
 import { createNaverClient } from './lib/naver.mjs';
+import { createNaverDispatchSchedule } from './lib/naver-dispatch-schedule.mjs';
 import { previewShippingBoard } from './lib/shipping-preview.mjs';
 import { productCatalog, addProduct, linkProductName, productCostHistory, addProductCost, setProductShippingFee } from './lib/products.mjs';
 import { getOrderIntake, getOrderManagement, collectOrderIntake, normalizeOrderIntake, reviseOrderIntake, reviseOrderDelivery,
   reviseManualCancellation, deleteIntakeOrder, importCoupangOrders, importNaverOrderFile, createManualOrder } from './lib/order-intake.mjs';
-import { getOrderPacking, reviseOrderPacking, reviseBoxDelivery, registerOrderDispatch } from './lib/order-packing.mjs';
+import { getOrderPacking, reviseOrderPacking, reviseBoxDelivery, registerOrderDispatch, revertOrderDispatch } from './lib/order-packing.mjs';
 import { createOrderExchange, getOrderExchange, listOrderExchanges, reviseExchangeRecovery, recordExchangeMovement,
   settleExchangeMovement, exchangeSettlement } from './lib/order-exchanges.mjs';
 import { attachExchangeTracking } from './lib/exchange-tracking.mjs';
 import { CARRIERS, unlockNaverFiles, classifyInvoiceFiles, prepareInvoiceFile, importInvoiceFiles, savedInvoiceInputs, listInvoiceRuns, listInvoiceDrafts, reviseInvoiceItems,
   exportInvoices, downloadInvoices, invoiceFileOrderIds, latestInvoice, refreshInvoiceStatus, refreshOutsideInvoiceStatus,
-  invoiceView, invoiceSourceView, invoiceDateRunIds, checkInvoiceDate, applyInvoiceTrackingReview, confirmInvoiceTracking, lookupInvoiceOrder } from './lib/invoices.mjs';
+  invoiceView, invoiceSourceView, invoiceDateRunIds, checkInvoiceDate, applyInvoiceTrackingReview, confirmInvoiceTracking, lookupInvoiceOrder,
+  checkNaverDispatchBox, dispatchBoxTracking, findNaverDispatchRun } from './lib/invoices.mjs';
 import { createInvoiceExportFile, listInvoiceExportFiles, downloadInvoiceExportFile } from './lib/invoice-export-files.mjs';
 import { readDiscordConfig, discordScopeAllowed, discordEnvPath } from './lib/discord-config.mjs';
 import { initializeDiscordWorkflow, claimDiscordRequest, finishDiscordRequest, discordContext, interpretDiscordRequest } from './lib/discord-workflow.mjs';
@@ -70,6 +73,7 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
   let previewRunning = false;
   let intakeRunning = false;
   const invoiceChecking = new Set();
+  let scheduleStopped = false;
   const app = express();
   app.disable('x-powered-by');
   app.locals.db = db;
@@ -216,7 +220,14 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
   const sendMatchedInvoice = async (response, detail) => {
     invoiceChecking.add(detail.run.id);
     try {
-      if (!detail.run.outsideCheckedAt || detail.outsideOrders.some(order => !order.checkedAt)) await refreshOutsideInvoiceStatus(db, detail.run.id, naver);
+      if (detail.run.targetSource === 'collected_orders') {
+        if (detail.items.some(item => !item.superseded)) {
+          // Keep the matched draft available for review when the read-only lookup fails.
+          await refreshInvoiceStatus(db, detail.run.id, naver).catch(() => {});
+        }
+      } else if (!detail.run.outsideCheckedAt || detail.outsideOrders.some(order => !order.checkedAt)) {
+        await refreshOutsideInvoiceStatus(db, detail.run.id, naver);
+      }
       response.status(201).json(invoiceView(db, detail.run.id));
     } finally { invoiceChecking.delete(detail.run.id); }
   };
@@ -275,7 +286,7 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
       const detail = importInvoiceFiles(db, { ...inputs, runningBatchIds: [...running] });
       audit.scope(request, { committed: detail.run.id > before, unchanged: detail.run.id <= before,
         runIds: [detail.run.id], details: { previousRunId: id, runId: detail.run.id } });
-      if (detail.run.id <= before) return response.json(invoiceView(db, detail.run.id));
+      if (detail.run.id <= before && detail.run.targetSource !== 'collected_orders') return response.json(invoiceView(db, detail.run.id));
       await sendMatchedInvoice(response, detail);
     } catch (error) {
       if (['invoice_source_password_required', 'invoice_source_password_invalid', 'invoice_rematch_unavailable', 'invoice_rematch_superseded'].includes(error.code)) {
@@ -410,14 +421,118 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
   const cancellationChecks = new Set();
   app.get('/api/shipping/board', (request, response) => response.json(shippingBoard(db,
     request.query.date, request.query.batchId, request.query.registeredAt)));
+  work('put', '/api/shipping/ready-stock', 'shipping.ready_stock.update', (request, response) => {
+    response.json(audit.write(request, () => {
+      const { changed, ...result } = setShippingReadyStock(db, request.body || {});
+      const { date, groupKey, readyStock } = result;
+      audit.scope(request, { unchanged: !changed, details: { date, groupKey, readyStock } });
+      return result;
+    }));
+  });
   app.get('/api/shipping/dates', (request, response) => response.json(shippingDates(db, request.query.month)));
+  const pendingBoxes = date => pendingDispatchBoxIds(db, ...(date ? shippingDayRange(date) : []));
+  const confirmationPendingBoxes = date => {
+    const candidates = pendingBoxes(date);
+    const tracking = dispatchBoxTracking(db, candidates);
+    return candidates.filter(id => tracking.get(id)?.number);
+  };
+  async function checkDispatchRegistration(boxId) {
+    const runId = findNaverDispatchRun(db, boxId);
+    if (invoiceChecking.has(runId)) throw Object.assign(new Error('관련 송장 등록 상태를 확인 중입니다. 완료 후 다시 실행해 주세요.'), { status: 409, code: 'work_in_progress' });
+    invoiceChecking.add(runId);
+    try { return await checkNaverDispatchBox(db, boxId, naver, runId); }
+    finally { invoiceChecking.delete(runId); }
+  }
+  app.locals.runNaverDispatchSchedule = createNaverDispatchSchedule(db, {
+    canRun: () => !scheduleStopped && !invoiceChecking.size,
+    async runPending() {
+      const candidates = [...getDispatchCompletion(db, pendingBoxes()).values()].filter(box => box.naverOnly && box.canComplete);
+      const tracking = dispatchBoxTracking(db, candidates.map(box => box.id));
+      const eligible = candidates.filter(box => dispatchCompletionActions(box, tracking.get(box.id)).canCheckNaver);
+      const summary = { eligible: eligible.length, complete: 0, pending: 0, conflict: 0, skipped: 0, failed: 0 };
+      for (const [index, box] of eligible.entries()) {
+        if (scheduleStopped) { summary.skipped += eligible.length - index; break; }
+        try {
+          const result = await checkDispatchRegistration(box.id);
+          summary[result.status]++;
+        } catch (error) {
+          summary[error.status === 409 ? 'skipped' : 'failed']++;
+        }
+      }
+      return summary;
+    },
+  });
+  let naverCheckTimer, naverCheck;
+  function runScheduledNaverCheck() {
+    if (naverCheck) return;
+    naverCheck = app.locals.runNaverDispatchSchedule()
+      .then(result => { if (result) console.log('네이버 출고 자동 확인 ' + JSON.stringify(result)); })
+      .catch(() => { console.error('네이버 출고 자동 확인을 마치지 못했습니다.'); })
+      .finally(() => { naverCheck = null; });
+  }
+  app.locals.startNaverDispatchSchedule = () => {
+    if (naverCheckTimer || scheduleStopped) return;
+    naverCheckTimer = setInterval(runScheduledNaverCheck, 30_000).unref();
+    runScheduledNaverCheck();
+  };
+  app.locals.stopNaverDispatchSchedule = () => {
+    scheduleStopped = true;
+    clearInterval(naverCheckTimer);
+    return naverCheck;
+  };
+  app.get('/api/dispatch-completion', (request, response) => {
+    const { date, pending } = request.query;
+    const selectedBoxIds = pending === '1' ? confirmationPendingBoxes(date) : undefined;
+    response.set('Cache-Control', 'no-store').json(listDispatchBoxes(db, date, { selectedBoxIds }));
+  });
+  work('patch', '/api/dispatch-completion', 'dispatch.completion.edit', (request, response) => {
+    try {
+      const result = audit.write(request, () => {
+        const saved = setDispatchCompletion(db, request.body || {}, { scope: targets => audit.scope(request, targets),
+          readTracking: ids => dispatchBoxTracking(db, ids) });
+        audit.scope(request, { unchanged: !saved.changedBoxIds.length, details: { completed: request.body.completed,
+          changedBoxCount: saved.changedBoxIds.length } });
+        return saved;
+      });
+      response.set('Cache-Control', 'no-store').json(result);
+    } catch (error) {
+      if ([400, 404, 409].includes(error.status)) response.status(error.status).json({ error: error.message });
+      else throw error;
+    }
+  });
+  work('post', '/api/dispatch-completion/:boxId/naver-check', 'dispatch.completion.naver_check', async (request, response) => {
+    const boxId = Number(request.params.boxId);
+    if (!Number.isSafeInteger(boxId) || boxId < 1) return response.status(400).json({ error: '출고 상자 번호를 확인해 주세요.' });
+    const box = getDispatchCompletion(db, [boxId]).get(boxId);
+    if (!box) return response.status(404).json({ error: '선택한 출고 상자를 찾을 수 없습니다.' });
+    audit.scope(request, { dispatchBoxIds: [boxId] });
+    if (!box.naverOnly) return response.status(409).json({ error: '네이버 단독 출고 상자를 선택해 주세요.' });
+    if (box.completedAt) {
+      audit.scope(request, { unchanged: true });
+      return response.json({ boxId, status: 'complete', completed: true, reason: '이미 출고 완료된 상자입니다.' });
+    }
+    const tracking = dispatchBoxTracking(db, [boxId]).get(boxId);
+    if (!dispatchCompletionActions(box, tracking).canCheckNaver) {
+      return response.status(409).json({ error: box.canComplete ? '상자에 적용할 송장번호를 먼저 확인해 주세요.' : '취소되거나 보류된 출고 상자는 완료할 수 없습니다.' });
+    }
+    try {
+      const result = await checkDispatchRegistration(boxId);
+      audit.scope(request, { committed: true, details: { runId: result.runId, registrationStatus: result.status, completed: result.completed } });
+      response.json(result);
+    } catch (error) {
+      request.workAudit.errorCode = error.code || 'status_check_incomplete';
+      response.status(error.status || 400).json({ error: error.message });
+    }
+  });
   work('post', '/api/shipping/cancellations/check', 'dispatch.cancellation.check', async (request, response) => {
     const { date } = request.body || {};
     const [from, to] = shippingDayRange(date);
     if (cancellationChecks.has(date)) return response.status(409).json({ error: '이 날짜의 네이버 취소 상태를 이미 확인하고 있습니다.' });
     cancellationChecks.add(date);
     try {
-      const check = await checkDispatchCancellations(db, from, to, naver);
+      const includeBoxIds = dispatchCarryoverBoxIds(db, date);
+      audit.scope(request, { carryoverBoxIds: includeBoxIds });
+      const check = await checkDispatchCancellations(db, from, to, naver, { includeBoxIds });
       response.json({ check, board: shippingBoard(db, date) });
     } finally {
       cancellationChecks.delete(date);
@@ -449,8 +564,14 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
   work('get', '/api/order-intake', 'order.search', {
     when: request => Boolean(request.query.workDate || request.query.recipient || request.query.orderNumber),
   }, (request, response) => {
-    const { view, workDate, recipient, orderNumber } = request.query;
-    const orders = view === 'management' ? getOrderManagement(db, { workDate, recipient, orderNumber }) : getOrderIntake(db);
+    const { view, workDate, recipient, orderNumber, dispatch } = request.query;
+    let dispatchBoxIds;
+    if (view === 'management' && dispatch === 'pending') dispatchBoxIds = confirmationPendingBoxes(workDate);
+    else if (view === 'management' && dispatch === '1') {
+      dispatchBoxIds = listDispatchBoxes(db, workDate || undefined, { includeTracking: false }).boxes.map(box => box.id);
+    }
+    const orders = view === 'management' ? getOrderManagement(db, { workDate: dispatchBoxIds === undefined ? workDate : undefined,
+      recipient, orderNumber, dispatchBoxIds }) : getOrderIntake(db);
     response.json({ ...orders, packing: getOrderPacking(db).summary, running: intakeRunning });
   });
   app.get('/api/order-intake/packing', (_request, response) => response.json(getOrderPacking(db)));
@@ -546,6 +667,20 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
     catch (error) {
       if (error.status === 409) response.status(409).json({ error: error.message });
       else throw error;
+    }
+  });
+  work('post', '/api/order-intake/dispatch/revert', 'dispatch.register.revert', (request, response) => {
+    if (intakeRunning) return response.status(409).json({ error: '주문 수집·상품명 정리가 진행 중입니다.' });
+    try {
+      const result = audit.write(request, () => {
+        const reverted = revertOrderDispatch(db, request.body || {}, targets => audit.scope(request, targets));
+        audit.scope(request, { details: { dispatchNumber: reverted.dispatchNumber, restoredQuantity: reverted.restoredQuantity } });
+        return reverted;
+      });
+      response.json(result);
+    } catch (error) {
+      if (![400, 404, 409].includes(error.status)) throw error;
+      response.status(error.status).json({ error: error.message });
     }
   });
   work('patch', '/api/order-intake/orders/:id', 'order.name.edit', (request, response) => {
@@ -666,7 +801,10 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   const port = Number(process.env.PORT || 3000);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('PORT는 1~65535 사이여야 합니다.');
   const app = createApp();
-  const server = app.listen(port, '127.0.0.1', () => console.log(`system0: http://127.0.0.1:${port}`));
+  const server = app.listen(port, '127.0.0.1', () => {
+    console.log(`system0: http://127.0.0.1:${port}`);
+    app.locals.startNaverDispatchSchedule();
+  });
   const cleanupTimer = app.locals.pruneDiscordConversations ? setInterval(() => {
     try { app.locals.pruneDiscordConversations(); }
     catch { console.error('만료된 디스코드 대화를 정리하지 못했습니다.'); }
@@ -674,6 +812,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   server.on('error', error => {
     console.error(error.code === 'EADDRINUSE' ? `포트 ${port}를 이미 사용 중입니다. PORT 값을 바꿔 주세요.` : '서버를 시작하지 못했습니다.');
     clearInterval(cleanupTimer);
+    app.locals.stopNaverDispatchSchedule();
     app.locals.db.close();
     process.exitCode = 1;
     if (process.connected) process.disconnect();
@@ -683,7 +822,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     if (closing) return;
     closing = true;
     clearInterval(cleanupTimer);
-    server.close(() => { app.locals.db.close(); process.exit(0); });
+    const naverCheck = app.locals.stopNaverDispatchSchedule();
+    server.close(async () => { await naverCheck; app.locals.db.close(); process.exit(0); });
   };
   process.on('SIGINT', close);
   process.on('SIGTERM', close);

@@ -7,7 +7,7 @@ import vm from 'node:vm';
 const read = name => readFileSync(new URL('../public/' + name, import.meta.url), 'utf8');
 const packingSource = read('order-packing.js').replace(/^export /gm, '');
 const exchangeSource = read('order-exchange.js').replace(/^export /gm, '');
-const intakeSource = read('order-intake.js').replace(/^import .*\n/gm, '');
+const intakeSource = read('order-intake.js').replace(/^import .*\r?\n/gm, '');
 const isChannelHeading = row => row.classList.contains('intake-channel-row');
 
 class Node {
@@ -51,7 +51,7 @@ function render(orders, boxes, { packingOrders = orders, scopeOrderIds, dispatch
     if (!nodes.has(id)) nodes.set(id, new Node('div'));
     return nodes.get(id);
   };
-  get('intake-table').tHead = { rows: [{ cells: ['채널', '원본', '정리', '수량', '상태', '상자에 담기'].map(textContent => ({ textContent })) }] };
+  get('intake-table').tHead = { rows: [{ cells: ['주문 · 배송 정보', '상품 · 수량', '상태 · 작업', '상자에 담기'].map(textContent => ({ textContent })) }] };
   const context = vm.createContext({ document: { getElementById: get, createElement: tag => new Node(tag),
     createDocumentFragment: () => new Node('fragment'), querySelectorAll: () => [] },
     window: { confirm: () => true }, AbortSignal, URLSearchParams, File, FormData, crypto: { randomUUID },
@@ -84,39 +84,41 @@ const order = (id, quantity, allocatedQuantity) => ({ id, provider: 'naver', pro
   allocatedQuantity, state: 'pending', destinationReady: true, namingStatus: 'confirmed', skuBarcode: '0000000000000', cleanedName: `상품 ${id}` });
 const box = (id, ...items) => ({ id, items: items.map(([orderItemId, quantity]) => ({ orderItemId, quantity })) });
 const descendants = (node, predicate) => [node, ...node.children.flatMap(child => descendants(child, predicate))].filter(predicate);
-const orderRows = (rows, id) => rows.filter(row => row.cells[0].textContent.includes(`test-order-${id}`));
+const deliveryCell = row => row.cells[0];
+const productCell = row => row.cells[1];
+const statusCell = row => row.cells[2];
+const packingCell = row => row.cells[3];
+const findClass = (node, css) => descendants(node, child => child.classList.contains(css))[0];
+const quantityText = row => findClass(productCell(row), 'intake-product-quantity').textContent;
+const orderRows = (rows, id) => rows.filter(row => deliveryCell(row).textContent.includes(`test-order-${id}`));
 const badges = rows => rows.flatMap(row => descendants(row, el => el.classList.contains('pack-kind')).map(el => el.textContent));
 
-test('주문 수집과 파일 업로드는 기본 날짜를 갱신하고 직접 지정한 날짜는 유지한다', async t => {
+test('주문 수집과 파일 업로드는 검색 작업일을 보내지 않고 서버 기본 날짜를 사용한다', async t => {
+  const html = read('order-intake.html');
+  assert.doesNotMatch(html, /id="collection-date"/);
+  assert.match(html, /id="search-date"/);
   for (const action of ['collect', 'naver-file', 'coupang']) {
     await t.test(action, async () => {
-      const workDates = [];
+      const requests = [];
       const isUpload = action !== 'collect';
       const { get, run } = render([], [], { fetch: async (route, options) => {
         if (route === '/api/order-intake/' + action) {
-          workDates.push(isUpload ? options.body.get('workDate') : JSON.parse(options.body).workDate);
+          requests.push(isUpload ? [...options.body.keys()] : JSON.parse(options.body));
         }
         return { ok: true, json: async () => ({ orders: [], boxes: [], summary: {},
           collection: { added: 0, updated: 0, unchanged: 0 } }) };
       } });
-      const date = get('collection-date');
-      const today = run('koreaToday()');
-      const collect = () => run(`runIntake('${action}', ${isUpload ? "{ file: new File([], '가상주문.xlsx') }" : '{}'})`);
-      date.reportValidity = () => true;
-      date.value = '2025-12-01';
-      await collect();
-      assert.equal(date.value, today);
-      date.value = '2025-12-02';
-      date.listeners.input({ currentTarget: date });
-      await collect();
-      assert.equal(date.value, '2025-12-02');
-      assert.deepEqual(workDates, [today, '2025-12-02']);
+      get('collection-range').value = '7';
+      get('search-date').value = '2025-12-01';
+      run("activeSearch = 'workDate=2025-12-01'");
+      await run(`runIntake('${action}', ${isUpload ? "{ file: new File([], '가상주문.xlsx') }" : '{}'})`);
+      assert.deepEqual(requests, [isUpload ? ['file'] : { lookbackDays: 7 }]);
     });
   }
 });
 
 test('수동 주문 폼에서 등록 상품과 임의 세트를 선택하고 실패 후 같은 요청으로 다시 저장한다', async () => {
-  const barcode = '8800000000003', workDate = '2025-12-01', writes = [], saved = [], gets = [];
+  const barcode = '8800000000003', writes = [], saved = [], gets = [];
   const ok = value => ({ ok: true, json: async () => value });
   const api = async (route, options) => {
     if (route === '/api/products') return ok({ products: [{ barcode, name: '등록 바코드 상품' }, { barcode: '8800000000010', name: '다른 상품' }] });
@@ -135,9 +137,8 @@ test('수동 주문 폼에서 등록 상품과 임의 세트를 선택하고 실
     return ok({ orders: saved, summary: {} });
   };
   const { get, readOrders, run } = render([], [], { fetch: api });
+  const workDate = run('koreaToday()');
   const value = (id, text) => { get(id).value = text; };
-  get('collection-date').reportValidity = () => true;
-  value('collection-date', workDate);
   get('manual-order-form').reset = () => {
     for (const name of ['product-query', 'product-barcode', 'detailed-address', 'postal-code']) value(`manual-${name}`, '');
     value('manual-product-kind', 'barcode');
@@ -173,10 +174,11 @@ test('수동 주문 폼에서 등록 상품과 임의 세트를 선택하고 실
   await submit();
   assert.equal(dialog.open, false);
   assert.deepEqual(writes[0], writes[1]);
+  assert.equal(writes[1].workDate, workDate);
   assert.deepEqual(writes[1].product, { barcode, quantity: 1 });
   assert.equal(writes[1].shipping.recipient, '가상 수취인');
-  assert.deepEqual(gets, [`/api/order-intake?workDate=${workDate}&view=management`, '/api/order-intake/packing']);
-  assert.match(readOrders()[0].cells[0].textContent, /수동 주문.*입금 20,000원/);
+  assert.deepEqual(gets, ['/api/order-intake?view=management', '/api/order-intake/packing']);
+  assert.match(deliveryCell(readOrders()[0]).textContent, /수동 주문.*입금 20,000원/);
 
   await run('openManualOrder()');
   value('manual-product-kind', 'name');
@@ -188,7 +190,7 @@ test('수동 주문 폼에서 등록 상품과 임의 세트를 선택하고 실
   await submit();
   assert.deepEqual(writes[2].product, { name: '쿠션 + 손수건 세트', quantity: 1 });
   assert.notEqual(writes[2].requestId, writes[1].requestId);
-  assert.match(readOrders()[1].cells[4].textContent, /바코드 없음/);
+  assert.match(statusCell(readOrders()[1]).textContent, /바코드 없음/);
 });
 
 test('직접 교환은 출고한 원주문에서 상자 배송지를 선택하고 회수와 입출금을 공용 API로 저장한다', async () => {
@@ -227,8 +229,6 @@ test('직접 교환은 출고한 원주문에서 상자 배송지를 선택하�
     get(id).showModal = () => { get(id).open = true; };
     get(id).close = () => { get(id).open = false; };
   }
-  get('collection-date').reportValidity = () => true;
-  value('collection-date', exchange.workDate);
   value('manual-product-query', '');
   const create = rows.flatMap(row => descendants(row, node => node.tagName === 'button' && node.textContent === '교환 출고 만들기'));
   assert.equal(create.length, 1);
@@ -248,13 +248,14 @@ test('직접 교환은 출고한 원주문에서 상자 배송지를 선택하�
   get('manual-product-quantity').valueAsNumber = 1;
   await run('saveManualOrder({ preventDefault() {} })');
   assert.equal(writes[0].route, path);
+  assert.equal(writes[0].body.workDate, run('koreaToday()'));
   assert.deepEqual(writes[0].body.product, { name: '가상 교환 세트', quantity: 1 });
   assert.equal(writes[0].body.originalItemId, 1);
   assert.equal(writes[0].body.originalBoxId, 18);
   assert.equal(writes[0].body.shipping.detailedAddress, '가상동 18호');
   assert.ok(!Object.hasOwn(writes[0].body, 'paymentAmount'));
   const row = readOrders()[0];
-  assert.match(row.cells[0].textContent, /직접 교환.*원주문/);
+  assert.match(deliveryCell(row).textContent, /직접 교환.*원주문/);
   assert.equal(descendants(row, node => node.tagName === 'a')[0].href, '/?orderNumber=test-order-1');
   const button = descendants(row, node => node.tagName === 'button' && node.textContent === '교환 관리')[0];
   exchange.dispatchBoxes = [{ id: 20, trackingNumber: '123456789000' }, { id: 21, dispatchNumber: '20261202-002' }];
@@ -294,17 +295,17 @@ test('분리배송은 상자별 수량과 그룹을 표시하며 주문 건수�
   assert.equal(rows.length, 5);
   const split = orderRows(rows, 1);
   assert.equal(split.length, 2);
-  assert.deepEqual(split.map(row => row.cells[3].textContent), ['1개', '1개']);
-  assert.match(split[0].cells[5].textContent, /상자 4 · 1개/);
-  assert.match(split[1].cells[5].textContent, /상자 5 · 1개/);
+  assert.deepEqual(split.map(quantityText), ['1개', '1개']);
+  assert.match(packingCell(split[0]).textContent, /상자 4 · 1개/);
+  assert.match(packingCell(split[1]).textContent, /상자 5 · 1개/);
   assert.ok(split.every(row => row.classList.contains('pack-group-split')));
   assert.ok(split[0].classList.contains('pack-group-start'));
   assert.ok(split[1].classList.contains('pack-group-end'));
   assert.deepEqual(badges(split), ['분리배송']);
-  assert.deepEqual(split.map(row => descendants(row.cells[2], el => el.classList.contains('intake-name-edit')).length), [1, 0]);
-  assert.deepEqual(split.map(row => descendants(row.cells[4], el => el.classList.contains('intake-order-actions')).length), [1, 0]);
+  assert.deepEqual(split.map(row => descendants(productCell(row), el => el.classList.contains('intake-name-edit')).length), [1, 0]);
+  assert.deepEqual(split.map(row => descendants(statusCell(row), el => el.classList.contains('intake-order-actions')).length), [1, 0]);
   assert.deepEqual(split.map(row => descendants(row, el => el.type === 'checkbox').length), [0, 1]);
-  assert.match(split[1].cells[5].textContent, /미배정 1개/);
+  assert.match(packingCell(split[1]).textContent, /미배정 1개/);
   const plain = orderRows(rows, 2);
   assert.equal(plain.length, 1);
   assert.deepEqual(badges(plain), []);
@@ -368,18 +369,20 @@ test('목록에서 이름만 저장하고 취소 또는 저장 충돌을 행에�
     return { ok: true, json: async () => ({ orders: [saved], summary: {} }) };
   };
   const { readOrders } = render([saved], [], { fetch: api });
-  const cell = () => readOrders()[0].cells[2];
-  const find = (parent, css) => descendants(parent, node => node.classList.contains(css))[0];
-  const [summary, meta] = cell().children;
-  assert.ok(summary.classList.contains('intake-name-summary'));
-  assert.equal(summary.textContent, saved.cleanedName);
-  assert.ok(meta.classList.contains('intake-name-meta'));
-  assert.equal(find(meta, 'sku-barcode').textContent, saved.skuBarcode);
-  assert.equal(find(meta, 'intake-name-edit').textContent, '수정');
+  const cell = () => productCell(readOrders()[0]);
+  const summary = findClass(cell(), 'intake-name-summary');
+  const meta = findClass(cell(), 'intake-name-meta');
+  const original = findClass(cell(), 'intake-original-product');
+  assert.equal(readOrders()[0].cells.length, 4);
+  assert.ok(summary.textContent.includes(saved.cleanedName));
+  assert.ok(original.textContent.includes(saved.productName));
+  assert.match(cell().textContent, /상품 1.*주문 원본 상품명/);
+  assert.equal(findClass(meta, 'sku-barcode').textContent, saved.skuBarcode);
+  assert.equal(findClass(meta, 'intake-name-edit').textContent, '수정');
   function edit(value) {
-    find(cell(), 'intake-name-edit').listeners.click();
-    const form = find(cell(), 'intake-name-editor');
-    const input = find(form, 'intake-name-input');
+    findClass(cell(), 'intake-name-edit').listeners.click();
+    const form = findClass(cell(), 'intake-name-editor');
+    const input = findClass(form, 'intake-name-input');
     assert.equal(input.value, saved.cleanedName);
     input.value = value;
     input.listeners.input({ target: input });
@@ -389,23 +392,23 @@ test('목록에서 이름만 저장하고 취소 또는 저장 충돌을 행에�
   const discarded = edit('저장하지 않을 이름');
   descendants(discarded, node => node.tagName === 'button' && node.textContent === '취소')[0].listeners.click();
   assert.match(cell().textContent, /상품 1/);
-  assert.equal(find(cell(), 'intake-name-editor'), undefined);
+  assert.equal(findClass(cell(), 'intake-name-editor'), undefined);
   assert.deepEqual(writes, []);
 
   const form = edit('  수정된 제품명  ');
   await form.listeners.submit({ preventDefault() {} });
   assert.deepEqual(writes, [{ route: '/api/order-intake/orders/1', body: { cleanedName: '수정된 제품명', expected: '2' } }]);
   assert.match(cell().textContent, /수정된 제품명.*0000000000000/);
-  assert.match(readOrders()[0].cells[1].textContent, /주문 원본 상품명/);
-  assert.equal(find(cell(), 'intake-name-editor'), undefined);
+  assert.match(findClass(cell(), 'intake-original-product').textContent, /주문 원본 상품명/);
+  assert.equal(findClass(cell(), 'intake-name-editor'), undefined);
 
   const stale = edit('보관할 편집 내용');
   saved = { ...saved, cleanedName: '다른 곳에서 수정한 이름', reviewVersion: '4' };
   await stale.listeners.submit({ preventDefault() {} });
   assert.equal(saved.cleanedName, '다른 곳에서 수정한 이름');
-  assert.equal(find(cell(), 'intake-name-input').value, '보관할 편집 내용');
-  assert.equal(find(cell(), 'intake-name-error').hidden, false);
-  assert.match(find(cell(), 'intake-name-error').textContent, /주문 상태가 변경되었습니다/);
+  assert.equal(findClass(cell(), 'intake-name-input').value, '보관할 편집 내용');
+  assert.equal(findClass(cell(), 'intake-name-error').hidden, false);
+  assert.match(findClass(cell(), 'intake-name-error').textContent, /주문 상태가 변경되었습니다/);
 });
 
 test('상태 칸에서 주문 작업 버튼을 바로 누를 수 있고 취소 주문에는 복원과 삭제를 남긴다', () => {
@@ -413,7 +416,7 @@ test('상태 칸에서 주문 작업 버튼을 바로 누를 수 있고 취소 �
   const canceled = { ...order(2, 1, 0), reviewVersion: '2', manuallyCanceled: true, canManuallyCancel: true };
   const { rows } = render([pending, canceled], []);
   const [active, inactive] = rows.map(row => {
-    const groups = row.cells[4].children.filter(node => node.classList.contains('intake-order-actions'));
+    const groups = statusCell(row).children.filter(node => node.classList.contains('intake-order-actions'));
     assert.equal(groups.length, 1);
     const [actions] = groups;
     assert.equal(actions.tagName, 'div');
@@ -423,15 +426,15 @@ test('상태 칸에서 주문 작업 버튼을 바로 누를 수 있고 취소 �
   });
   assert.deepEqual(active, ['바코드 연결', '배송 정보', '삭제', '수동 취소'].sort());
   assert.deepEqual(inactive, ['삭제', '취소 되돌리기'].sort());
-  assert.equal(descendants(rows[1].cells[2], node => node.classList.contains('intake-name-edit')).length, 0);
+  assert.equal(descendants(productCell(rows[1]), node => node.classList.contains('intake-name-edit')).length, 0);
 });
 
 test('분리된 상품이 다른 주문과 상자를 공유하면 해당 상자의 합배송도 표시한다', () => {
   const { rows } = render([order(1, 2, 2), order(2, 1, 1)], [box(4, [1, 1], [2, 1]), box(5, [1, 1])]);
   const split = orderRows(rows, 1);
   assert.deepEqual(badges(split), ['분리배송', '합배송']);
-  assert.match(split[0].cells[5].textContent, /합배송/);
-  assert.doesNotMatch(split[1].cells[5].textContent, /합배송/);
+  assert.match(packingCell(split[0]).textContent, /합배송/);
+  assert.doesNotMatch(packingCell(split[1]).textContent, /합배송/);
   assert.deepEqual(badges(orderRows(rows, 2)), ['합배송']);
 });
 
@@ -475,12 +478,12 @@ test('출고와 판매채널 취소를 표시하고 부분 출고의 남은 수�
   const canceled = { ...order(3, 0, 0), state: 'closed', canceled: true };
   const held = { ...order(4, 1, 0), state: 'hold', dispatchHeld: true, canEditDelivery: true };
   const { rows } = render([revised, partial, canceled, held], [], { packingOrders: [partial] });
-  assert.match(rows[0].cells[4].textContent, /^출고 등록$/);
+  assert.match(statusCell(rows[0]).textContent, /^출고 등록$/);
   assert.equal(descendants(rows[0], el => el.tagName === 'button' || el.type === 'checkbox').length, 0);
-  assert.match(rows[1].cells[4].textContent, /부분 출고 등록.*등록 1개 · 남음 1개/);
+  assert.match(statusCell(rows[1]).textContent, /부분 출고 등록.*등록 1개 · 남음 1개/);
   assert.equal(descendants(rows[1], el => el.type === 'checkbox').length, 1);
-  assert.match(rows[2].cells[4].textContent, /판매채널 취소/);
-  assert.match(rows[3].cells[4].textContent, /system0 출고 보류/);
+  assert.match(statusCell(rows[2]).textContent, /판매채널 취소/);
+  assert.match(statusCell(rows[3]).textContent, /system0 출고 보류/);
   assert.equal(descendants(rows[3], el => el.type === 'checkbox').length, 0);
 });
 
@@ -489,8 +492,8 @@ test('출고가 막힌 주문의 상태 바로 아래에 해당 주문의 사유
   const ready = { ...order(2, 1, 0), availableQuantity: 1 };
   const missingAddress = { ...order(3, 1, 0), availableQuantity: 1, destinationReady: false };
   const { rows } = render([pendingAddress, ready, missingAddress], [], { packingOrders: [ready, missingAddress] });
-  const notices = rows.map(row => descendants(row.cells[4], node => node.classList.contains('destination-attention')));
-  assert.match(rows[0].cells[4].children[0].textContent, /배송지 확인 필요/);
+  const notices = rows.map(row => descendants(statusCell(row), node => node.classList.contains('destination-attention')));
+  assert.match(findClass(statusCell(rows[0]), 'intake-statuses').textContent, /배송지 확인 필요/);
   assert.match(notices[0][0].textContent, /네이버에서 변경된 배송지를 아직 확인하지 못했습니다/);
   assert.equal(notices[1].length, 0);
   assert.match(notices[2][0].textContent, /수취인과 기본 주소/);
@@ -501,7 +504,7 @@ test('검색에서 일부만 보이는 상자와 숨겨진 주문은 출고 선�
   const second = { ...order(2, 1, 1), availableQuantity: 0 };
   const third = { ...order(3, 1, 0), availableQuantity: 1 };
   const { get, rows } = render([first], [box(4, [1, 1], [2, 1])], { packingOrders: [first, second, third], scopeOrderIds: [1] });
-  assert.match(rows[0].cells[5].textContent, /상자 4 · 1개/);
+  assert.match(packingCell(rows[0]).textContent, /상자 4 · 1개/);
   assert.equal(get('saved-section').hidden, true);
   get('open-dispatch').listeners.click();
   assert.equal(get('dispatch-choices').children.length, 1);
@@ -518,12 +521,12 @@ test('목록에서 수취인·연락처·전체 주소를 보고 갱신한 배�
   const boxes = [{ ...box(4, [1, 1]), canEditDelivery: true },
     { ...box(5, [1, 1]), canEditDelivery: true, hasDeliveryOverride: true, shipping: boxShipping }];
   const { rows, rerender } = render([split, shipped], boxes, { packingOrders: [split] });
-  const summaries = rows => rows.flatMap(row => descendants(row.cells[0], el => el.classList.contains('intake-delivery-summary')));
+  const summaries = rows => rows.flatMap(row => descendants(deliveryCell(row), el => el.classList.contains('intake-delivery-summary')));
   const [first, second] = orderRows(rows, 1);
   assert.match(summaries([first])[0]?.textContent, /박수취.*010-0000-1100.*서울시 테스트로 11 101호/);
   assert.match(summaries([second])[0]?.textContent, /최수취.*010-0000-3300.*경기도 테스트로 33 303호/);
-  assert.match(first.cells[5].textContent, /상자 배송 정보/);
-  assert.match(second.cells[5].textContent, /상자 배송 정보 별도 지정/);
+  assert.match(packingCell(first).textContent, /상자 배송 정보/);
+  assert.match(packingCell(second).textContent, /상자 배송 정보 별도 지정/);
   assert.match(summaries(orderRows(rows, 2))[0]?.textContent, /이수취.*서울시 테스트로 11 101호/);
 
   const updated = { ...shipping, recipient: '김수취', phone: '010-0000-2200', baseAddress: '서울시 테스트길 22', detailedAddress: '202호' };
@@ -547,27 +550,28 @@ test('등록한 합배송·분리배송은 읽기 전용으로 남고 부분 출
 
   const split = orderRows(rows, 1);
   assert.equal(split.length, 4);
-  assert.deepEqual(split.map(row => row.cells[3].textContent), ['1개', '1개', '1개', '1개']);
-  const boxLabels = split.map(row => row.cells[5].textContent).join(' ');
+  assert.deepEqual(split.map(quantityText), ['1개', '1개', '1개', '1개']);
+  const boxLabels = split.map(row => packingCell(row).textContent).join(' ');
   assert.match(boxLabels, /상자 4 · 1개/);
   assert.match(boxLabels, /상자 11 · 1개/);
   assert.match(boxLabels, /출고 상자 20261202-001 · 1개/);
   assert.doesNotMatch(boxLabels, /상자 12 · 1개/);
   assert.ok(badges(split).includes('분리배송'));
-  const old = split.filter(row => row.cells[4].textContent === '출고 등록');
+  const old = split.filter(row => statusCell(row).textContent === '출고 등록');
   assert.equal(old.length, 2);
-  assert.deepEqual(old.map(row => row.cells[3].textContent), ['1개', '1개']);
-  const signed = old.find(row => row.cells[0].textContent.includes(shippedShipping.recipient));
-  assert.match(signed?.cells[0].textContent, /등록 수취인.*010-0000-1200.*성남시 가상길 12 101호/);
+  assert.deepEqual(old.map(quantityText), ['1개', '1개']);
+  const signed = old.find(row => deliveryCell(row).textContent.includes(shippedShipping.recipient));
+  assert.ok(signed);
+  assert.match(deliveryCell(signed).textContent, /등록 수취인.*010-0000-1200.*성남시 가상길 12 101호/);
   assert.deepEqual(split.map(row => descendants(row, el => el.type === 'checkbox').length), [0, 0, 0, 1]);
-  assert.match(split.at(-1).cells[5].textContent, /미배정 1개/);
+  assert.match(packingCell(split.at(-1)).textContent, /미배정 1개/);
   assert.equal(split.flatMap(row => descendants(row, el => el.tagName === 'button' && el.textContent === '상자 배송 정보')).length, 1);
 
   const combined = [...orderRows(rows, 2), ...orderRows(rows, 3)];
   assert.deepEqual(badges(combined), ['합배송']);
   assert.ok(combined.every(row => row.classList.contains('pack-group-combined')));
   for (const row of [...old, ...combined]) {
-    assert.match(row.cells[4].textContent, /^출고 등록$/);
+    assert.match(statusCell(row).textContent, /^출고 등록$/);
     assert.equal(descendants(row, el => el.tagName === 'button' || el.type === 'checkbox').length, 0);
   }
 
@@ -583,6 +587,29 @@ test('등록한 합배송·분리배송은 읽기 전용으로 남고 부분 출
   assert.equal(unassigned.length, 3);
   const editable = unassigned.filter(row => descendants(row, el => el.type === 'checkbox').length);
   assert.equal(editable.length, 1);
-  assert.equal(editable[0].cells[3].textContent, '2개');
-  assert.match(editable[0].cells[5].textContent, /미배정 2개/);
+  assert.equal(quantityText(editable[0]), '2개');
+  assert.match(packingCell(editable[0]).textContent, /미배정 2개/);
+});
+
+test('송장 연결·판매채널 송장 등록 완료를 합배송과 분리배송의 상자별 상태로 표시한다', () => {
+  const [split, first, second, manual] = [1, 2, 3, 4].map(id => ({ ...order(id, 0, 0),
+    orderId: `test-order-${id}`, provider: id === 1 ? 'coupang' : id === 4 ? 'manual' : 'naver',
+    registeredQuantity: id === 1 ? 2 : 1 }));
+  const dispatchBoxes = [
+    { ...box(4, [1, 1]), tracking: { number: '45681000004', carrierName: '로젠택배' }, canComplete: true },
+    { ...box(5, [1, 1]), tracking: { number: '45681000005', carrierName: '로젠택배' },
+      completedAt: '2026-12-04T01:00:00.000Z', completionSource: 'manual', canUndo: true },
+    { ...box(6, [2, 1], [3, 1]), canCheckNaver: true },
+    { ...box(7, [4, 1]), completedAt: '2026-12-04T01:00:00.000Z', completionSource: 'manual' },
+  ];
+  const { rows } = render([split, first, second, manual], [], { dispatchBoxes });
+  const completionButtons = row => descendants(row, node => node.classList.contains('dispatch-completion-action'));
+  assert.deepEqual(orderRows(rows, 1).flatMap(completionButtons).map(button => button.textContent), ['판매채널 등록 확인', '완료 되돌리기']);
+  assert.equal([...orderRows(rows, 2), ...orderRows(rows, 3)].flatMap(completionButtons).length, 1);
+  assert.deepEqual(orderRows(rows, 1).map(row => statusCell(row).textContent), ['송장 연결', '판매채널 송장 등록 완료']);
+  assert.equal(statusCell(orderRows(rows, 4)[0]).textContent, '출고 완료');
+  const [pending, complete] = orderRows(rows, 1);
+  assert.match(packingCell(pending).textContent, /로젠택배 45681000004.*쿠팡 등록 미확인/);
+  assert.match(packingCell(complete).textContent, /로젠택배 45681000005/);
+  assert.doesNotMatch(packingCell(complete).textContent, /등록 미확인/);
 });

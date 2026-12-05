@@ -24,7 +24,6 @@
       <div class="intake-heading">
         <h1>주문 수집 및 관리</h1>
         <div class="intake-collection-controls">
-          <label class="intake-range" for="collection-date">수집 작업일 <input id="collection-date" type="date" required></label>
           <div class="intake-actions" role="group" aria-label="네이버 주문 조회">
             <div class="intake-range"><label for="collection-range">결제 기간</label>
               <select id="collection-range">
@@ -51,7 +50,7 @@
       <div class="intake-sticky-results" id="intake-sticky-results">
         <div class="review-heading intake-results-heading">
           <div>
-            <h2 id="intake-title">수집한 주문 <span id="row-count">—</span></h2>
+            <h2 id="intake-title"><span id="intake-title-label">수집한 주문</span> <span id="row-count">—</span></h2>
             <p id="intake-summary"></p>
           </div>
         <div class="intake-actions">
@@ -60,17 +59,19 @@
         </div>
         </div>
         <form id="intake-search" class="intake-search" role="search" aria-label="저장된 주문 검색">
-          <label class="intake-range" for="search-date">수집 작업일 <input id="search-date" type="date"></label>
+          <label class="intake-range" for="search-date"><span id="search-date-label">작업일</span> <input id="search-date" type="date"></label>
           <label class="intake-range" for="search-recipient">수취인 <input id="search-recipient" type="search" maxlength="100" autocomplete="off"></label>
           <button type="submit">검색</button>
           <button id="reset-search" type="button" hidden>기본 목록으로</button>
+          <label class="intake-dispatch-option"><input id="search-dispatch" type="checkbox"> 출고 상자만 보기</label>
+          <button id="dispatch-pending-list" type="button" aria-pressed="false">판매채널 등록 확인 대기</button>
           <label class="intake-freeze-option"><input id="intake-freeze" type="checkbox"> 상단 틀 고정</label>
         </form>
       </div>
       <form id="pack-form" novalidate>
         <fieldset id="pick-controls" disabled>
           <table id="intake-table" class="intake-table" hidden>
-            <thead><tr><th scope="col">주문 · 배송 정보</th><th scope="col">제품명 원본 · 옵션</th><th scope="col">정리된 제품명 · 바코드</th><th scope="col">수량</th><th scope="col">상태</th><th scope="col">상자에 담기</th></tr></thead>
+            <thead><tr><th scope="col">주문 · 배송 정보</th><th scope="col">상품 · 수량</th><th scope="col">상태 · 작업</th><th scope="col" id="packing-header">상자에 담기</th></tr></thead>
             <tbody id="intake-rows"></tbody>
           </table>
         </fieldset>

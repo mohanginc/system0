@@ -134,6 +134,15 @@ test('로젠 다운로드는 표시 중인 등록 작업의 시각을 보내고 
   assert.deepEqual(downloads, [filename, '로젠_업로드_2026-11-14.xlsx']);
 });
 
+test('포장 목록에서 송장이 연결된 상자를 빼도 작업의 로젠 다운로드는 유지한다', async () => {
+  const registered = { boxes: [{ id: 7, dispatchState: 'ready' }, { id: 8, dispatchState: 'canceled' }] };
+  const h = harness(async route => ({ ...boardFor(route), registered, fulfillment: { boxes: [], awaitingConfirmationBoxCount: 1 } }));
+  await h.run('loadBoard()');
+  assert.equal(h.run('canDownloadLogen()'), true);
+  h.run("boardData.fulfillment.boxes = [{ id: 7, completedAt: '2026-11-14T06:00:00Z' }]");
+  assert.equal(h.run('canDownloadLogen()'), false);
+});
+
 test('달력이 늦어도 월 이동을 막지 않고 이전 월 응답으로 현재 달력을 덮어쓰지 않는다', async () => {
   const november = deferred(), december = deferred(), requested = [];
   const h = harness(route => { const month = new URL(route, 'http://test').searchParams.get('month'); requested.push(month);
