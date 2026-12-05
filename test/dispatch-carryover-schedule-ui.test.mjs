@@ -165,3 +165,36 @@ test('테스트16 · 브라우저 송장 처리와 봇 보관본, 누락 상자�
     return '판매채널에 등록된 상자와 송장이 없는 상자를 확인했습니다.';
   }]);
 });
+
+test('완료와 취소로 처리된 출고 상자는 상태별 수량을 표시한다', {
+  skip: browserModule ? false : 'SYSTEM0_TEST_BROWSER_MODULE에 Playwright 모듈 경로를 지정하면 실행합니다.',
+}, async t => {
+  const { baseUrl, read } = await launchScenario(t);
+  const board = await read(`/api/shipping/board?date=${days.d2}`);
+  const completedAt = new Date(dateAt(days.d2, '02:00:00')).toISOString();
+  const completedShipments = Array.from({ length: 15 }, () => ({ completedAt, dispatchDate: days.d2 }));
+  const canceled = { dispatchDate: days.d2, dispatchState: 'canceled' };
+  const held = { dispatchDate: days.d2, dispatchState: 'hold' };
+  const settled = { key: 'settled', name: '처리된 가상 상품', boxCount: 0, totalBoxCount: 16, completedBoxCount: 15,
+    canceledBoxCount: 1, shipments: [...completedShipments, canceled] };
+  const heldGroup = { ...settled, key: 'held', name: '보류 가상 상품', totalBoxCount: 17, heldBoxCount: 1,
+    shipments: [...settled.shipments, held] };
+  const { chromium } = await import(browserModule);
+  const browser = await chromium.launch({ executablePath: process.env.SYSTEM0_TEST_CHROME_PATH || undefined });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.route('**/api/shipping/board?**', route => route.fulfill({ json: { ...board,
+    fulfillment: { ...board.fulfillment, totalBoxCount: 33, completedBoxCount: 30, canceledBoxCount: 2, heldBoxCount: 1,
+      groups: [settled, heldGroup] },
+  } }));
+  await page.goto(baseUrl + `/shipping-board.html?date=${days.d2}`);
+
+  const cards = page.locator('#registered-groups .shipment-card');
+  const settledCard = cards.filter({ has: page.getByRole('heading', { name: settled.name, exact: true }) });
+  await settledCard.getByText('출고 완료 15상자 · 취소 1상자', { exact: true }).waitFor();
+  assert.match(await settledCard.getAttribute('class'), /\bis-complete\b/);
+  assert.equal(await settledCard.locator('.bundle-number').count(), 0);
+  const heldCard = cards.filter({ has: page.getByRole('heading', { name: heldGroup.name, exact: true }) });
+  assert.doesNotMatch(await heldCard.getAttribute('class'), /\bis-complete\b/);
+  await heldCard.getByText(/보류 1상자/).waitFor();
+});

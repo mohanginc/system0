@@ -153,10 +153,13 @@ function renderGroup(group, open, view = 'confirmed') {
   const complete = registered ? group.completedBoxCount > 0 && group.completedBoxCount === registeredTotal(group)
     : invoiceState(group.invoiceState) === 'complete' && !group.unprepared && !group.needsAttention;
   const completedDispatch = registered && complete;
+  const mixedFinished = registered && group.boxCount === 0 && !group.heldBoxCount
+    && group.canceledBoxCount > 0 && group.canceledBoxCount < registeredTotal(group)
+    && group.shipments.every(shipment => shipment.completedAt || shipment.dispatchState === 'canceled');
   const allCanceled = registered && group.canceledBoxCount > 0 && group.canceledBoxCount === registeredTotal(group);
   const details = element('details', undefined, 'shipment-card'); details.dataset.key = group.key;
   details.dataset.invoiceState = invoiceState(group.invoiceState); details.open = open;
-  details.classList.toggle('is-complete', complete); details.classList.toggle('is-unprepared', Boolean(group.unprepared));
+  details.classList.toggle('is-complete', complete || mixedFinished); details.classList.toggle('is-unprepared', Boolean(group.unprepared));
   details.classList.toggle('is-attention', Boolean(group.needsAttention));
   details.classList.toggle('is-canceled', allCanceled);
   details.classList.toggle('has-ready-stock', hasReadyStock);
@@ -174,9 +177,13 @@ function renderGroup(group, open, view = 'confirmed') {
   const status = registered ? '' : group.needsAttention ? (view === 'confirmed' ? '출고 정보 확인이 필요합니다.' : '상품명 확인이 필요합니다. 상세 목록의 사유를 확인하세요.') : group.unprepared ? '상품명 정리가 필요합니다.'
     : complete ? '몰 송장 등록 확인 완료' : invoiceState(group.invoiceState) === 'pending' ? '송장 등록 확인 필요' : '';
   if (status) name.append(element('span', status, 'item-status'));
-  const dispatchLabels = registered && !completedDispatch ? dispatchStatusLabels(group) : [];
+  const dispatchLabels = registered && !completedDispatch && !mixedFinished ? dispatchStatusLabels(group) : [];
   if (completedDispatch && group.shipments.every(shipment => shipment.dispatchDate && shipment.dispatchDate < selectedDate)) {
     dispatchLabels.push('이전 날짜 등록 · 당일 확인');
+  }
+  if (mixedFinished) {
+    const completed = registeredTotal(group) - group.canceledBoxCount;
+    dispatchLabels.push(`출고 완료 ${count(completed)}상자 · 취소 ${count(group.canceledBoxCount)}상자`);
   }
   if (dispatchLabels.length) name.append(element('span', dispatchLabels.join(' · '), 'item-status'));
   if (canEnterStock && !hasReadyStock) name.append(element('small', '재고 입력', 'stock-entry-hint'));
@@ -189,13 +196,15 @@ function renderGroup(group, open, view = 'confirmed') {
       metric.append(element('dt', label), element('dd', count(value)));
       quantity.append(metric);
     }
-  } else {
+  } else if (!mixedFinished) {
     const displayedQuantity = completedDispatch ? group.completedBoxCount : registered ? group.boxCount : group.count;
     const displayedUnit = completedDispatch ? '출고 완료' : registered ? '상자' : preview ? '개' : '묶음';
     quantity.append(element('strong', count(displayedQuantity)), element('span', displayedUnit));
   }
   const arrow = element('span', undefined, 'expand-arrow'); arrow.setAttribute('aria-hidden', 'true');
-  summary.append(name, quantity, arrow); details.append(summary);
+  summary.append(name);
+  if (!mixedFinished) summary.append(quantity);
+  summary.append(arrow); details.append(summary);
   const container = element('div', undefined, 'shipment-details'), table = element('table', undefined, 'shipment-table');
   table.setAttribute('aria-label', `${group.name || '미정리 항목'} 상세 출고 목록`);
   const header = table.createTHead().insertRow();
