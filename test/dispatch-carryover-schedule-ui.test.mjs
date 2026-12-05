@@ -145,11 +145,17 @@ test('테스트16 · 브라우저 송장 처리와 봇 보관본, 누락 상자�
   await page.locator('.dispatch-completion-action').click();
   await page.getByText('등록 확인을 기다리는 상자가 없습니다.').waitFor();
   await page.goto(baseUrl + `/shipping-board.html?date=${days.d}`);
+  const todayCards = page.locator('#registered-groups .shipment-card');
+  const remainingBox = todayCards.filter({ hasText: `출고 상자 ${omitted.dispatchNumber}` });
+  await remainingBox.waitFor();
+  assert.equal(await todayCards.filter({ hasText: `출고 상자 ${included.dispatchNumber}` }).count(), 0);
+  assert.equal(await page.locator('#bundle-count').textContent(), '1');
+
+  await page.goto(baseUrl + `/shipping-board.html?date=${days.d2}`);
   const completed = page.locator('#registered-groups .shipment-card.is-complete .bundle-number');
   await completed.waitFor();
   assert.equal(await completed.locator('strong').textContent(), '1');
   assert.equal(await completed.locator('span').textContent(), '출고 완료');
-  assert.equal(await page.locator('#bundle-count').textContent(), '1');
   await bot('12월 3일 작업에서 판매채널 등록 확인이 끝난 상자를 확인해줘.', [boxesTool(days.d2), result => {
     assert.ok(result.boxes.find(box => box.id === included.id)?.completedAt);
     assert.equal(result.boxes.find(box => box.id === omitted.id)?.tracking, undefined);

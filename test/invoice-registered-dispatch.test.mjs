@@ -445,11 +445,13 @@ test('20상자 중 등록 일치 18상자를 완료하고 남은 네이버·쿠�
   await complete([waitingCoupang.id], true);
   const done = await board(later);
   assert.equal(done.fulfillment.boxCount, 0);
-  assert.equal(done.fulfillment.completedBoxCount, 2);
+  assert.equal(done.fulfillment.completedBoxCount, 0);
+  assert.deepEqual(done.fulfillment.groups, []);
   assert.equal((await board(workDate)).fulfillment.completedBoxCount, 20);
   naver.queryProductOrders = async () => [];
   await read(`/api/invoices/${run.run.id}/check`, 400, 'POST', {});
-  assert.equal((await board(later)).fulfillment.completedBoxCount, 2);
+  assert.equal((await board(later)).fulfillment.totalBoxCount, 0);
+  assert.equal((await board(workDate)).fulfillment.completedBoxCount, 20);
   const [, reference, receiver] = issued[19];
   await uploadFiles(request, workDate, naverWorkbook(products), courierWorkbook([...issued, ['45679999020', reference, receiver]]));
   const reviewed = await read(managementPath + workDate);
