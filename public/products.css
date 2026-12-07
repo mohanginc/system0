@@ -13,7 +13,12 @@
 .products-page .toolbar { padding: 10px 20px; }
 #unmatched-search { width: min(100%, 420px); }
 .products-page .table-wrap { max-height: 560px; }
-.products-page .catalog-wrap { max-height: 320px; }
+.products-page .catalog-wrap {
+  height: clamp(300px, 55dvh, 720px);
+  min-height: 180px;
+  max-height: none;
+  resize: vertical;
+}
 .product-table { min-width: 760px; }
 .product-table th, .product-table td { padding: 10px 16px; }
 .product-table th:nth-child(n) { width: auto; }
