@@ -38,7 +38,7 @@ function workbookRows(bytes) {
   return XLSX.utils.sheet_to_json(book.Sheets['주문'], { header: 1 });
 }
 
-async function boot(t, { botNaverPassword, botTrace, ...options } = {}) {
+async function boot(t, { botNaverPassword, botTrace, botWorkHistory = false, ...options } = {}) {
   const calls = [], modelRequests = [];
   const bytes = workbookBytes(original);
   const cdn = new Map([[attachmentUrl, bytes]]);
@@ -73,7 +73,8 @@ async function boot(t, { botNaverPassword, botTrace, ...options } = {}) {
     const call_id = 'call_work_' + modelRequests.length;
     return { output: [{ type: 'function_call', id: 'fc_' + modelRequests.length, call_id, name, arguments: JSON.stringify(args) }] };
   } } };
-  const app = createApp({ databasePath: ':memory:', apiKey: '', client, model: 'local-mock', discordConfig: config, ...options });
+  const discordConfig = botWorkHistory ? { ...config, plainMessageChannelIds: [scope.channelId] } : config;
+  const app = createApp({ databasePath: ':memory:', apiKey: '', client, model: 'local-mock', discordConfig, ...options });
   const server = await new Promise(resolve => {
     const listening = app.listen(0, '127.0.0.1', () => resolve(listening));
   });
@@ -97,11 +98,12 @@ async function boot(t, { botNaverPassword, botTrace, ...options } = {}) {
     assert.equal(requestUrl.origin, baseUrl, '실제 외부 URL에는 요청하지 않습니다.');
     return fetch(url, options).then(response => { call.status = response.status; return response; });
   };
-  const handle = createDiscordHandler({ config: { ...config, baseUrl, naverPassword: botNaverPassword }, fetcher, trace: botTrace });
+  const handle = createDiscordHandler({ config: { ...discordConfig, baseUrl, naverPassword: botNaverPassword }, fetcher, trace: botTrace });
   let eventId = 777777777777777770n;
   const run = (message, actions, attachments = []) => {
     steps = actions;
-    return handle({ ...scope, id: String(eventId++), kind: 'message', text: message, attachments });
+    return handle({ ...scope, id: String(eventId++), kind: 'message', text: message, attachments,
+      ...(botWorkHistory ? { botMessageId: String(eventId++) } : {}) });
   };
   const web = async (route, options, status = 200) => {
     const response = await fetch(baseUrl + route, options);
@@ -415,6 +417,96 @@ test('봇은 오전·오후 로젠 파일의 요약만 읽고 날짜 전체와 �
   }
   assert.equal(result.files, undefined);
   assert.doesNotMatch(JSON.stringify(session.modelRequests), /가상 101호|01234/);
+});
+
+test('봇이 앞서 안내한 이월분과 당일 로젠 엑셀을 요청받아 각각 첨부합니다', async t => {
+  const previous = '2026-12-02', today = '2026-12-07';
+  const firstJob = previous + 'T07:41:00.000Z', secondJob = today + 'T00:25:00.000Z';
+  t.mock.timers.enable({ apis: ['Date'], now: new Date(firstJob) });
+  const session = await boot(t, { botWorkHistory: true });
+  const exportPath = '/api/shipping/logen-export';
+  const shipments = [];
+  for (const [date, registeredAt] of [[previous, firstJob], [today, secondJob]]) {
+    t.mock.timers.setTime(Date.parse(registeredAt));
+    const { order } = await (await session.web('/api/order-intake/manual', json('POST', {
+      requestId: randomUUID(), workDate: date, product: { name: '가상 로젠 포장 상품', quantity: 1 }, paymentAmount: 18000,
+      shipping: { recipient: '가상 로젠 수령인', phone: '010-0000-2410', baseAddress: '서울 가상구 로젠검증로 1' },
+    }))).json();
+    const packing = await (await session.web('/api/order-intake/packing')).json();
+    const { dispatchBoxes: [box] } = await (await session.web('/api/order-intake/dispatch', json('POST', {
+      expectedVersion: packing.version, boxIds: [], orderItemIds: [order.id],
+    }))).json();
+    shipments.push({ order, box, date, registeredAt });
+  }
+
+  const boardPath = '/api/shipping/board?date=' + today;
+  const board = await (await session.web(boardPath)).json();
+  const olderScope = { date: previous, registeredAt: firstJob }, todayScope = { date: today, registeredAt: secondJob };
+  const question = '오늘 보드에서 보이는 이월분과 당일분을 나눠서 작업별 로젠 파일 링크를 알려줘.';
+  const links = await session.run(question, [
+    tool('get_shipping_board', { date: today, batchId: null, registeredAt: null, search: null }),
+    result => {
+      assert.equal(result.registered.boxCount, 2);
+      assert.deepEqual(result.registered.groups.flatMap(group => group.carryovers || []), [
+        { dispatchDate: previous, dispatchNumber: shipments[0].box.dispatchNumber },
+      ]);
+      return tool('get_logen_export', olderScope);
+    },
+    result => { assert.equal(result.boxCount, 1); return tool('get_logen_export', todayScope); },
+    result => { assert.equal(result.boxCount, 1); return '12월 2일 이월분과 12월 7일 당일분의 로젠 파일 링크입니다.'; },
+  ]);
+  assert.equal(links.files, undefined);
+  assert.equal((links.content.match(/logen-export\?/g) || []).length, 2);
+  assert.ok(session.calls.filter(call => call.route === exportPath).every(call => call.format === 'summary'));
+
+  const followup = '두 파일을 채팅에 첨부해줘.';
+  const reply = await session.run(followup, [
+    tool('attach_logen_export', olderScope),
+    result => { assert.equal(result.attached, true); return tool('attach_logen_export', todayScope); },
+    result => { assert.equal(result.attached, true); return '두 출고 작업의 로젠 엑셀을 첨부했습니다.'; },
+  ]);
+  const followupInput = session.modelRequests.filter(request => request.tools)
+    .map(request => JSON.parse(request.input[0].content)).find(input => input.text === followup);
+  assert.equal(followupInput.conversation.todayTurns.at(-1).userText, question);
+  assert.match(followupInput.conversation.todayTurns.at(-1).botText, /12월 2일 이월분과 12월 7일 당일분/);
+  assert.equal(reply.files?.length, 2, reply.content);
+  assert.deepEqual(session.calls.filter(call => call.route === exportPath && call.format === null), [
+    { route: exportPath, method: 'GET', format: null, registeredAt: firstJob, status: 200 },
+    { route: exportPath, method: 'GET', format: null, registeredAt: secondJob, status: 200 },
+  ]);
+
+  const rows = bytes => XLSX.utils.sheet_to_json(XLSX.read(Buffer.from(bytes), { type: 'buffer' }).Sheets.rus00, { header: 1 });
+  for (const [index, { order, box, date, registeredAt }] of shipments.entries()) {
+    const file = reply.files[index];
+    assert.match(file.name, new RegExp(`^로젠_업로드_${date}_.+\\.xlsx$`));
+    const expected = await session.web(exportPath + '?' + new URLSearchParams({ date, registeredAt }));
+    const attached = rows(file.attachment);
+    assert.deepEqual(attached, rows(await expected.arrayBuffer()));
+    assert.equal(attached.length, 2);
+    assert.equal(attached[1][15], order.orderId);
+    const [event] = listWorkAuditByOrder(session.db, order.productOrderId)
+      .filter(event => event.action === 'dispatch.logen.download' && event.source === 'discord');
+    assert.equal(event.actorId, scope.userId);
+    assert.equal(event.outcome, 'success');
+    assert.deepEqual(event.details.boxIds, [box.id]);
+  }
+  assert.deepEqual((await (await session.web(boardPath)).json()).fulfillment.boxes, board.fulfillment.boxes);
+  assert.doesNotMatch(JSON.stringify(session.modelRequests), /가상 로젠 수령인|010-0000-2410|로젠검증로 1/);
+
+  const partial = await session.run('12월 2일 오후 작업과 12월 3일 전체 로젠 파일을 각각 첨부해줘.', [
+    tool('attach_logen_export', olderScope),
+    result => {
+      assert.equal(result.attached, true);
+      return tool('attach_logen_export', { date: '2026-12-03', registeredAt: null });
+    },
+    result => {
+      assert.equal(result.ok, false);
+      assert.match(result.reason, /2026-12-03.*받을 등록 출고가 없습니다/);
+      return '12월 2일 파일을 첨부했습니다.';
+    },
+  ]);
+  assert.deepEqual(partial.files?.map(file => file.name), [reply.files[0].name]);
+  assert.match(partial.content, /미완료[\s\S]*2026-12-03.*받을 등록 출고가 없습니다/);
 });
 
 test('봇은 네이버 취소를 확인한 뒤 출고 가능 상자와 웹의 같은 결과를 안내합니다', async t => {
