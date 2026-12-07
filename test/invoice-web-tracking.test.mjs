@@ -207,6 +207,33 @@ test('등록용 엑셀은 등록할 주문이 없으면 비활성화된다', () 
   assert.match(h.nodes.get('export-note').textContent, /새로 등록할 주문이 없습니다/);
 });
 
+test('이전 경고 확인과 실제 배송지 확인을 구분하고 체크한 주문만 저장한다', async () => {
+  const issue = { key: 'address-1', kind: 'box_recipient_mismatch', message: '로젠 파일의 주소를 확인하세요.',
+    blocking: true, resolved: true, addressConfirmable: true, addressConfirmed: false };
+  const h = harness(detail({
+    items: [
+      { id: 1, decision: 'hold', issues: [issue.key] },
+      { id: 2, decision: 'hold', issues: ['address-2'] },
+      { id: 3, decision: 'include', issues: [], registrationState: 'pending' },
+    ],
+    issues: [issue, { ...issue, key: 'address-2', resolved: false }],
+    trackingReview: { groups: [], pendingCount: 0 },
+  }));
+  h.run('refreshControls()');
+  assert.equal(h.nodes.get('export-button').disabled, false);
+  const warning = h.run('warningReview([current.issues[0]])');
+  const [checkbox] = childrenWith(warning, 'input');
+  assert.equal(checkbox.checked, false);
+  assert.equal(checkbox.disabled, false);
+  assert.equal(childrenWith(warning, 'label')[0].children[1].textContent, '실제 배송지가 같습니다');
+  checkbox.checked = true; checkbox.listeners.get('change')();
+  assert.equal(h.nodes.get('export-button').disabled, true);
+  await h.run('saveReview()');
+  assert.deepEqual(h.calls, [{ url: '/api/invoices/8/items', body: {
+    expectedVersion: 'version-1', changes: [], issueResolutions: [{ key: 'address-1', note: '', addressConfirmed: true }],
+  } }]);
+});
+
 test('송장 선택이 남으면 새 파일 생성을 막고 정확한 남은 건수를 표시한다', () => {
   const h = harness(); h.run('refreshControls()');
   assert.equal(h.nodes.get('export-button').disabled, true);

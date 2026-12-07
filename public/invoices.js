@@ -26,12 +26,18 @@ function message(text, error = false) {
 function isDirty() { return itemChanges.size > 0 || issueChanges.size > 0 || trackingChanges.size > 0; }
 function draftItem(item) { return { ...item, ...itemChanges.get(String(item.id)) }; }
 function draftIssue(issue) { return { ...issue, ...issueChanges.get(issue.key) }; }
+function hasAddressConfirmation(issue) { return issue.addressConfirmable || issue.addressConfirmed; }
+function issueChecked(issue) { return Boolean(hasAddressConfirmation(issue) ? issue.addressConfirmed : issue.resolved); }
 function readOnlyOrder(order) { return Boolean(order.latestStatus?.readonly || ['canceled', 'returned'].includes(order.state)); }
 function scopeUnavailable() { return current && (current.scopeRequired || !Array.isArray(current.orders)); }
 function downloadItems() { return (current?.items || []).filter(item => item.decision === 'include' && item.registrationState !== 'complete' && !item.sourceRegistered); }
 function blockingKeys(item) { return item.blockingIssueKeys || (item.issues || []).filter(key => current.issues.some(issue => issue.key === key && issue.blocking)); }
 function refreshControls() {
-  const dirty = isDirty(), unresolved = (current?.issues || []).filter(issue => issue.reviewRequired !== false && !issue.resolved).length;
+  const dirty = isDirty(), unresolved = (current?.issues || []).filter(issue => {
+    if (issue.reviewRequired === false || issue.resolved) return false;
+    const related = issue.kind === 'box_recipient_mismatch' ? current.items.filter(item => item.issues.includes(issue.key)) : [];
+    return !related.length || related.some(item => item.decision === 'include');
+  }).length;
   const pendingTracking = current?.trackingReview?.pendingCount || 0;
   const collected = current?.run.targetSource === 'collected_orders';
   const exportable = collected ? current.fileActions?.pendingCount || 0 : downloadItems().length;
@@ -239,7 +245,8 @@ function warningReview(issues, showLocation = false, manualAvailable = false) {
     const issue = issues[0], keys = issues.map(value => value.key);
     const missingOrder = issue.kind === 'missing_saved_order', issueMessage = missingOrder ? '주문 누락 가능성있음' : issue.message;
     const draft = draftIssue(issue), row = element('div', undefined, 'record-warning');
-    row.classList.toggle('is-resolved', Boolean(draft.resolved));
+    const addressReview = hasAddressConfirmation(issue), checked = issueChecked(issue);
+    row.classList.toggle('is-resolved', issueChecked(draft));
     const description = element('div'); description.append(element('strong', issueMessage));
     const location = [];
     if (issue.productOrderId) location.push(`상품주문번호 ${issue.productOrderId}`);
@@ -253,30 +260,33 @@ function warningReview(issues, showLocation = false, manualAvailable = false) {
       row.append(description); return row;
     }
     const manualWarning = manualAvailable && ['parcel_uncertain', 'split_mapping', 'reprint_uncertain'].includes(issue.kind);
-    if (!missingOrder) description.append(element('small', issue.blocking
+    if (addressReview) description.append(element('small', checked ? '동일 배송지 확인을 저장했습니다.'
+      : '로젠 라벨이 실제 배송지와 같은 경우 선택하세요. 미확인 건은 등록용 엑셀에서 제외됩니다.'));
+    else if (!missingOrder) description.append(element('small', issue.blocking
       ? manualWarning ? '실제 송장 확인에서 사용한 송장을 확정하세요.' : `${issue.resolved ? '확인 내용이 저장되었습니다. ' : ''}관련 상품주문은 보류·제외해야 합니다.`
       : issue.resolved ? '확인 내용이 저장되었습니다.'
       : '경고 내용을 확인해 주세요.'));
     const review = element('div', undefined, 'issue-review'), label = element('label'), checkbox = element('input');
     row.dataset.issueKeys = JSON.stringify(keys);
-    checkbox.type = 'checkbox'; checkbox.checked = Boolean(draft.resolved); checkbox.dataset.locked = String(Boolean(issue.resolved)); checkbox.disabled = busy || Boolean(issue.resolved);
+    checkbox.type = 'checkbox'; checkbox.checked = issueChecked(draft); checkbox.dataset.locked = String(checked); checkbox.disabled = busy || checked;
     checkbox.className = 'issue-confirm';
-    label.append(checkbox, document.createTextNode('경고 내용을 확인했습니다'));
+    label.append(checkbox, document.createTextNode(addressReview ? '실제 배송지가 같습니다' : '경고 내용을 확인했습니다'));
     const note = element('input'); note.type = 'text'; note.value = draft.note || ''; note.maxLength = 1000;
     note.className = 'issue-note';
     note.placeholder = '메모 (선택)'; note.setAttribute('aria-label', `${issueMessage} 메모 (선택)`); note.disabled = busy;
     const update = () => {
       for (const original of issues) {
-        const value = { key: original.key, resolved: checkbox.checked, note: note.value };
-        if (value.resolved === Boolean(original.resolved) && value.note === (original.note || '')) issueChanges.delete(original.key);
+        const value = { key: original.key, resolved: checkbox.checked, note: note.value,
+          ...(addressReview ? { addressConfirmed: checkbox.checked } : {}) };
+        if (value.resolved === issueChecked(original) && value.note === (original.note || '')) issueChanges.delete(original.key);
         else issueChanges.set(original.key, value);
       }
       for (const warning of document.querySelectorAll('.record-warning[data-issue-keys]')) {
         const originals = JSON.parse(warning.dataset.issueKeys).map(key => current.issues.find(value => value.key === key));
         if (!originals.some(value => keys.includes(value.key))) continue;
-        const values = originals.map(draftIssue), confirmed = values.every(value => value.resolved);
+        const values = originals.map(draftIssue), confirmed = values.every(issueChecked);
         const input = warning.querySelector('.issue-confirm'), memo = warning.querySelector('.issue-note');
-        input.checked = confirmed; input.indeterminate = !confirmed && values.some(value => value.resolved);
+        input.checked = confirmed; input.indeterminate = !confirmed && values.some(issueChecked);
         if (memo !== document.activeElement) memo.value = values.every(value => value.note === values[0].note) ? values[0].note || '' : '';
         warning.classList.toggle('is-resolved', confirmed);
       }
@@ -288,7 +298,8 @@ function warningReview(issues, showLocation = false, manualAvailable = false) {
 function appendWarnings(target, issues, manualAvailable = false) {
   const groups = new Map();
   for (const issue of issues) {
-    const draft = draftIssue(issue), key = JSON.stringify([issue.message, Boolean(issue.blocking), Boolean(draft.resolved), draft.note || '']);
+    const draft = draftIssue(issue), key = hasAddressConfirmation(issue) ? issue.key
+      : JSON.stringify([issue.message, Boolean(issue.blocking), Boolean(draft.resolved), draft.note || '']);
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(issue);
   }
@@ -756,7 +767,10 @@ async function saveReview() {
     ?.candidates.some(candidate => candidate.trackingNumber === choice.trackingNumber && candidate.referenceOnly))) {
     message('상자에 붙인 원송장을 확인한 뒤 저장해 주세요.', true); return;
   }
-  const body = { changes: [...itemChanges.values()], issueResolutions: resolutions.filter(issue => issue.resolved).map(({ key, note }) => ({ key, note })) };
+  const body = { changes: [...itemChanges.values()], issueResolutions: resolutions.filter(issue => issue.resolved)
+    .map(({ key, note, addressConfirmed }) => ({
+      key, note, ...(addressConfirmed && !current.issues.find(issue => issue.key === key)?.addressConfirmed ? { addressConfirmed: true } : {}),
+    })) };
   let next = current, trackingSaved = false, reviewSaved = false;
   setBusy(true); message('검토 내용을 저장하고 있습니다.');
   try {

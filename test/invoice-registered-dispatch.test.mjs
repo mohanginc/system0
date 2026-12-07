@@ -152,6 +152,123 @@ async function boot(t, naver, { client = null, discordConfig = null } = {}) {
   return { db, request, baseUrl, scheduledNaverCheck: app.locals.runNaverDispatchSchedule };
 }
 
+test('배송지 확인은 엑셀에 반영하고 네이버 송장 일치는 주소 보류 상자의 이월을 끝낸다', async t => {
+  const workDate = '2026-12-06', date = '2026-12-07';
+  t.mock.timers.enable({ apis: ['Date'], now: new Date(workDate + 'T07:41:00Z') });
+  const products = Array.from({ length: 8 }, (_, index) => order(index + 1, '가상 주소 검토 ' + (index + 1),
+    String(2026120602501000 + index)));
+  const [normal, web, discord, manual, scheduled, wrongNumber, manualHold, unsafe] = products;
+  const tracking = item => String(45675002000 + products.indexOf(item));
+  const registered = new Map();
+  const naver = {
+    listNewOrders: async () => ({ orders: products }),
+    queryProductOrders: async ids => products.filter(item => ids.includes(item.productOrderId)).map(item => {
+      const number = registered.get(item.productOrderId);
+      return { productOrderId: item.productOrderId, orderId: item.orderId, recipient, phone, address: baseAddress,
+        detailAddress: detailedAddress, status: number ? 'DELIVERING' : 'PAYED', remainQuantity: 1,
+        deliveryCompanyCode: number ? 'KGB' : '', trackingNumber: number || '' };
+    }),
+  };
+  const scope = { guildId: '111111111111111111', channelId: '222222222222222222', userId: '333333333333333333' };
+  const config = { secret: 'address-confirmation-test-key', guildId: scope.guildId, channelIds: [scope.channelId],
+    userIds: [scope.userId], publicOrigin: 'https://system0.example' };
+  let runId;
+  const client = { responses: { create: async input => {
+    if (input.text?.format?.name === 'invoice_addresses') {
+      return { output_text: JSON.stringify({ items: JSON.parse(input.input).map(({ id }) => ({ id, verdict: 'uncertain' })) }) };
+    }
+    const results = input.input.filter(entry => entry.type === 'function_call_output').map(entry => JSON.parse(entry.output));
+    if (results.length === 2) {
+      assert.equal(results[1].ok, true);
+      return { output: [], output_text: '배송지가 같다는 확인을 저장했습니다.' };
+    }
+    const name = !results.length ? 'read_invoice' : 'confirm_invoice_address';
+    const args = !results.length ? { runId } : { runId, productOrderId: discord.productOrderId,
+      key: results[0].issues.find(issue => issue.productOrderIds.includes(discord.productOrderId) && issue.addressConfirmable).key };
+    assert.ok(input.tools.some(tool => tool.name === name));
+    return { output: [{ type: 'function_call', id: 'fc_' + name, call_id: 'call_' + name, name, arguments: JSON.stringify(args) }] };
+  } } };
+  const { request, baseUrl, scheduledNaverCheck } = await boot(t, naver, { client, discordConfig: config });
+  const json = (method, body) => ({ method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const read = async (url, options, status = 200) => JSON.parse(await responseBytes(await request(url, options), status));
+  await read('/api/order-intake/collect', json('POST', { workDate }));
+  const packing = await read('/api/order-intake/packing');
+  const { dispatchBoxes } = await read('/api/order-intake/dispatch', json('POST', {
+    expectedVersion: packing.version, boxIds: [],
+    orderItemIds: products.map(item => packing.orders.find(row => row.productOrderId === item.productOrderId).id),
+  }));
+  const boxFor = item => dispatchBoxes[products.indexOf(item)];
+  const courier = courierWorkbook(products.map(item => [tracking(item), dispatchReference(workDate, boxFor(item).id), recipient,
+    item === unsafe ? '010-9999-9999' : '010-****-0012',
+    item === normal ? address : '서울특별시 강남구 가상길 ** (가상동 ****) ****']));
+  t.mock.timers.setTime(Date.parse(date + 'T00:25:00Z'));
+  let view = await uploadFiles(request, date, null, courier);
+  runId = view.run.id;
+  const url = '/api/invoices/' + runId;
+  const issueFor = item => view.issues.find(issue => issue.productOrderId === item.productOrderId && issue.kind === 'box_recipient_mismatch');
+  const itemFor = item => view.items.find(row => row.productOrderId === item.productOrderId);
+  const patch = (body, status) => read(url + '/items', json('PATCH', { ...body, expectedVersion: view.viewVersion }), status);
+  const resultRows = bytes => workbookRows(bytes).slice(1).map(row => [row[0], row[3]]);
+  assert.equal(view.fileActions.pendingCount, 1);
+  const archived = await responseBytes(await request(url + '/file', json('POST', { mode: 'auto', expectedVersion: view.viewVersion })), 200);
+  assert.deepEqual(resultRows(archived), [[normal.productOrderId, tracking(normal)]]);
+
+  view = await read(url);
+  view = await patch({ issueResolutions: [{ key: issueFor(manual).key }] });
+  assert.equal(itemFor(manual).decision, 'hold');
+  assert.equal(view.fileActions.pendingCount, 1);
+  await patch({ issueResolutions: [{ key: issueFor(unsafe).key, addressConfirmed: true }] }, 400);
+  view = await patch({ issueResolutions: [{ key: issueFor(web).key, addressConfirmed: true }] });
+  assert.equal(itemFor(web).decision, 'include');
+  assert.equal(issueFor(web).addressConfirmed, true);
+
+  const handle = createDiscordHandler({ config: { ...config, baseUrl }, fetcher: (url, options) => {
+    assert.equal(new URL(url).origin, baseUrl);
+    return fetch(url, options);
+  } });
+  const reply = await handle({ ...scope, id: '555555555555557701', kind: 'message',
+    text: `송장 작업 #${runId}의 상품주문번호 ${discord.productOrderId}은 실제 배송지가 같으니 확인해서 엑셀에 포함해줘` });
+  assert.match(reply.content, /배송지.*확인/);
+  view = await read(url);
+  assert.equal(itemFor(discord).decision, 'include');
+  const additional = await read(url + '/additional-files', json('POST', {
+    expectedVersion: view.viewVersion, mode: 'pending',
+    productOrderIds: [web, discord, manual, scheduled].map(item => item.productOrderId),
+  }));
+  const bytes = await responseBytes(await request(url + '/additional-files/' + additional.file.id), 200);
+  assert.deepEqual(resultRows(bytes), [web, discord].map(item => [item.productOrderId, tracking(item)]));
+  assert.deepEqual(additional.skipped.map(item => item.productOrderId), [manual, scheduled].map(item => item.productOrderId));
+
+  view = await patch({ changes: [{ id: itemFor(manualHold).id, decision: 'hold', note: '직원이 별도 사유로 보류' }] });
+  const boxes = () => read('/api/dispatch-completion?date=' + workDate).then(result => result.boxes);
+  const packingTargets = () => read('/api/shipping/board?date=' + date).then(data => data.fulfillment.boxes);
+  assert.ok((await packingTargets()).some(box => box.id === boxFor(manual).id));
+  assert.ok((await packingTargets()).every(box => box.id !== boxFor(web).id && box.id !== boxFor(discord).id));
+
+  for (const item of [normal, web, discord, manual, manualHold, unsafe]) registered.set(item.productOrderId, tracking(item));
+  registered.set(wrongNumber.productOrderId, '45675002999');
+  view = await read(url + '/check', json('POST', {}));
+  assert.equal(itemFor(manual).registrationState, 'complete');
+  assert.equal(itemFor(manual).decision, 'hold');
+  assert.equal(view.currentOrders.find(row => row.itemIds.includes(itemFor(manual).id)).state, 'complete');
+  const afterManual = await boxes();
+  assert.ok(afterManual.find(box => box.id === boxFor(manual).id).completedAt);
+  assert.ok(afterManual.find(box => box.id === boxFor(manualHold).id).completedAt == null);
+  assert.ok(afterManual.find(box => box.id === boxFor(unsafe).id).completedAt == null);
+  assert.equal(itemFor(wrongNumber).registrationState, 'conflict');
+  assert.ok((await packingTargets()).every(box => box.id !== boxFor(manual).id));
+
+  registered.set(scheduled.productOrderId, tracking(scheduled));
+  t.mock.timers.setTime(Date.parse(date + 'T14:55:00Z'));
+  assert.ok((await scheduledNaverCheck()).complete >= 1);
+  const afterScheduled = await boxes();
+  assert.ok(afterScheduled.find(box => box.id === boxFor(scheduled).id).completedAt);
+  assert.ok(afterScheduled.find(box => box.id === boxFor(wrongNumber).id).completedAt == null);
+  assert.ok((await packingTargets()).every(box => box.id !== boxFor(scheduled).id));
+  const original = await responseBytes(await request(url + '/download'), 200);
+  assert.ok(original.equals(archived));
+});
+
 test('웹과 디스코드 재매칭은 배송지 판정을 공유하고 주소가 다르거나 불분명한 송장을 보류한다', async t => {
   const date = '2026-12-05', scope = { guildId: '111111111111111111', channelId: '222222222222222222', userId: '333333333333333333' };
   t.mock.timers.enable({ apis: ['Date'], now: Date.parse(date + 'T02:00:00Z') });
