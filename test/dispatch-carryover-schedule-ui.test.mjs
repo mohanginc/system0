@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { dispatchReference } from '../lib/dispatch-reference.mjs';
+import { listWorkAuditByRequest } from '../lib/work-audit.mjs';
 import { days, destination, json, launchScenario, multipart, naverOrder, workbook, workbookRows } from './fixtures/dispatch-carryover.mjs';
 
 const dateAt = (date, utcTime) => Date.parse(`${date}T${utcTime}Z`);
@@ -46,7 +47,7 @@ async function prepare(t, count) {
 }
 
 test('테스트14 · 23시 55분 이후 등록과 조회 실패·다른 송장은 다음 날 재확인한다', async t => {
-  const { boxes, bot, read, registered, lookupFailures, reads, scheduledNaverCheck } = await prepare(t, 3);
+  const { app, boxes, bot, read, registered, lookupFailures, reads, scheduledNaverCheck } = await prepare(t, 3);
   const file = labelsFor(boxes);
   const match = await read(invoicePath + '/import', multipart({ sourceDate: days.d2, deliveryCompanyCode: 'KGB' }, [['courierFiles', file]]), 201);
   assert.equal(match.fileActions.pendingCount, 3);
@@ -63,6 +64,17 @@ test('테스트14 · 23시 55분 이후 등록과 조회 실패·다른 송장�
   const firstState = id => first.items.find(item => item.productOrderId === id).registrationState;
   assert.deepEqual(boxes.map(box => firstState(box.productOrderId)), ['pending', 'unchecked', 'conflict']);
   assert.equal(reads.length, 3);
+  const attempts = listWorkAuditByRequest(app.locals.db, 'naver-schedule:' + days.d2);
+  assert.deepEqual(attempts.map(event => [event.source, event.details.boxIds[0], event.details.registrationStatus]), [
+    ['system', late.id, 'pending'], ['system', failed.id, 'failed'], ['system', mismatch.id, 'conflict'],
+  ]);
+  for (const [index, event] of attempts.entries()) {
+    const check = app.locals.db.prepare('SELECT run_id, status, results_json FROM invoice_checks WHERE id = ?').get(event.details.invoiceCheckId);
+    assert.equal(check.run_id, match.run.id);
+    assert.equal(JSON.parse(check.results_json).boxId, boxes[index].id);
+    assert.equal(check.status, index === 1 ? 'failed' : 'succeeded');
+    assert.ok(event.targets.some(target => target.productOrderId === boxes[index].productOrderId));
+  }
   const checkQueue = async (expected) => {
     const queue = (await read(targetPath)).dispatchBoxes.map(box => box.id).sort();
     assert.deepEqual(queue, expected.map(box => box.id).sort());

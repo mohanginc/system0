@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as XLSX from 'xlsx';
 import { createApp } from '../server.mjs';
+import { collectOrderIntake } from '../lib/order-intake.mjs';
 
 const order = (suffix, fields = {}) => ({
   productOrderId: '202612040000000' + suffix, orderId: '202612041000000' + suffix, store: 'test-store',
@@ -163,4 +164,43 @@ test('선물 수락 대기는 저장하거나 발주확인하지 않고 수락�
   assert.equal(savedOrders()[0].id, before[0].id);
   assert.deepEqual(accepted.orders.map(item => [item.giftReceivingStatus, item.placeOrderStatus, item.paidAt]),
     [['RECEIVED', 'OK', first.paidAt], ['RECEIVED', 'OK', legacy.paidAt]]);
+});
+
+test('수집 감사 근거에 실제 주문별 저장 결과와 발주확인 결과를 남긴다', async t => {
+  const [same, changed, missing, added, gift] = [order(1), order(2), order(3), order(4),
+    order(5, { giftReceivingStatus: 'WAIT_FOR_RECEIVING' })];
+  const from = '2026-12-01T00:00:00.000Z', to = '2026-12-07T01:00:00.000Z';
+  let listed = [same, changed, missing];
+  const naver = {
+    listNewOrders: async () => ({ from, to, orders: listed }),
+    queryProductOrders: async ids => {
+      if (ids.includes(missing.productOrderId)) throw new Error('비공개 네이버 오류 원문');
+      assert.deepEqual(ids, [added.productOrderId]);
+      return [];
+    },
+  };
+  const { db } = await start(t, naver);
+  await collectOrderIntake(db, { naver });
+  listed = [same, { ...changed, quantity: 2 }, added, gift];
+  naver.confirmProductOrders = async ids => ({
+    confirmedIds: ids.filter(id => id !== changed.productOrderId), addressChangedIds: [added.productOrderId],
+    failed: [{ productOrderId: changed.productOrderId, code: '1234', message: '비공개 발주 오류 원문' }],
+  });
+  const snapshots = [];
+  const result = await collectOrderIntake(db, { naver, workDate: '2026-12-07', onCollectionAudit: value => snapshots.push(value) });
+  assert.deepEqual(result.collection, { added: 1, updated: 1, unchanged: 1, unverified: 1 });
+  assert.equal(snapshots.length, 2);
+  assert.deepEqual([snapshots[1].date, snapshots[1].from, snapshots[1].to], ['2026-12-07', from, to]);
+  const byId = new Map(snapshots[1].orders.map(entry => [entry.productOrderId, entry]));
+  assert.deepEqual([...byId.values()].map(entry => [entry.disposition, entry.reasonCode, entry.confirmation, entry.address]), [
+    ['unchanged', undefined, 'confirmed', undefined], ['updated', undefined, 'failed', undefined],
+    ['added', undefined, 'confirmed', 'unverified'], ['excluded', 'gift_acceptance_pending', undefined, undefined],
+    ['unverified', 'detail_lookup_failed', undefined, undefined],
+  ]);
+  assert.equal(byId.get(changed.productOrderId).confirmationReasonCode, '1234');
+  assert.equal(byId.get(changed.productOrderId).externalRemainQuantity, 2);
+  assert.equal(byId.get(gift.productOrderId).externalGiftReceivingStatus, 'WAIT_FOR_RECEIVING');
+  assert.equal(byId.get(gift.productOrderId).orderItemId, undefined);
+  assert.ok(snapshots[0].orders.every(entry => !entry.confirmation));
+  assert.doesNotMatch(JSON.stringify(snapshots), /비공개|가상 수취인|010-0000|가상로|sourcePayload/);
 });

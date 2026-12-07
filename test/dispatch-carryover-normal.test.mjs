@@ -62,7 +62,7 @@ async function desk(t, source, datasets) {
         status: trackingNumber ? 'DELIVERING' : 'PAYED', deliveryCompanyCode: trackingNumber ? 'KGB' : '', trackingNumber };
     }),
   };
-  const { bot, web, read, scheduledNaverCheck } = await launchScenario(t, { naver: fakeNaver });
+  const { app, bot, web, read, scheduledNaverCheck } = await launchScenario(t, { naver: fakeNaver });
   const viaDiscord = source === 'discord';
   const setClock = (date, time) => t.mock.timers.setTime(clock(date, time));
   const bySellerOrder = new Map(datasets.flatMap(data => [
@@ -193,6 +193,14 @@ async function desk(t, source, datasets) {
       : result.boxes.filter(item => item.carriedOver).map(({ dispatchDate, dispatchNumber }) => ({ dispatchDate, dispatchNumber }));
     const packingNumbers = viaDiscord ? result.groups.flatMap(group => group.dispatchNumbers || [])
       : result.boxes.filter(box => box.dispatchState === 'ready' && !box.completedAt).map(box => box.dispatchNumber);
+    const event = app.locals.db.prepare("SELECT source, details_json FROM work_audit WHERE action = 'shipping.board.view' ORDER BY id DESC LIMIT 1").get();
+    const evidence = JSON.parse(event.details_json).board;
+    assert.equal(event.source, source);
+    assert.equal(evidence.date, date);
+    assert.equal(evidence.totals.readyBoxCount, result.boxCount);
+    assert.equal(evidence.totals.carryoverReadyBoxCount, result.carriedOverBoxCount);
+    assert.deepEqual(evidence.boxes.filter(box => box.boardState === 'ready' && box.dispatchDate !== date)
+      .map(({ dispatchNumber }) => dispatchNumber).sort(), carryovers.map(({ dispatchNumber }) => dispatchNumber).sort());
     return { boxCount: result.boxCount, carriedOver: result.carriedOverBoxCount, completed: result.completedBoxCount,
       awaiting: result.awaitingConfirmationBoxCount, packingNumbers: packingNumbers.sort(),
       carryovers: carryovers.sort((a, b) => a.dispatchNumber.localeCompare(b.dispatchNumber)) };

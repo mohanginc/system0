@@ -424,8 +424,11 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
   });
   app.use('/api/shipping', (_request, response, next) => { response.set('Cache-Control', 'no-store'); next(); });
   const cancellationChecks = new Set();
-  app.get('/api/shipping/board', (request, response) => response.json(shippingBoard(db,
-    request.query.date, request.query.batchId, request.query.registeredAt)));
+  const onBoardAudit = request => boardAudit => audit.scope(request, {
+    boardAudit, dispatchBoxIds: boardAudit.boxes.map(box => box.id),
+  });
+  work('get', '/api/shipping/board', 'shipping.board.view', (request, response) => response.json(shippingBoard(db,
+    request.query.date, request.query.batchId, request.query.registeredAt, { onAudit: onBoardAudit(request) })));
   work('put', '/api/shipping/ready-stock', 'shipping.ready_stock.update', (request, response) => {
     response.json(audit.write(request, () => {
       const { changed, ...result } = setShippingReadyStock(db, request.body || {});
@@ -441,27 +444,38 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
     const tracking = dispatchBoxTracking(db, candidates);
     return candidates.filter(id => tracking.get(id)?.number);
   };
-  async function checkDispatchRegistration(boxId) {
+  async function checkDispatchRegistration(boxId, reference) {
     const runId = findNaverDispatchRun(db, boxId);
+    reference.runId = runId;
     if (invoiceChecking.has(runId)) throw Object.assign(new Error('관련 송장 등록 상태를 확인 중입니다. 완료 후 다시 실행해 주세요.'), { status: 409, code: 'work_in_progress' });
     invoiceChecking.add(runId);
-    try { return await checkNaverDispatchBox(db, boxId, naver, runId); }
+    try {
+      return await checkNaverDispatchBox(db, boxId, naver, runId, { onCheckStarted: id => { reference.invoiceCheckId = id; } });
+    }
     finally { invoiceChecking.delete(runId); }
   }
   app.locals.runNaverDispatchSchedule = createNaverDispatchSchedule(db, {
     canRun: () => !scheduleStopped && !invoiceChecking.size,
-    async runPending() {
+    async runPending(date) {
       const candidates = [...getDispatchCompletion(db, pendingBoxes()).values()].filter(box => box.naverOnly && box.canComplete);
       const tracking = dispatchBoxTracking(db, candidates.map(box => box.id));
       const eligible = candidates.filter(box => dispatchCompletionActions(box, tracking.get(box.id)).canCheckNaver);
       const summary = { eligible: eligible.length, complete: 0, pending: 0, conflict: 0, skipped: 0, failed: 0 };
-      for (const [index, box] of eligible.entries()) {
-        if (scheduleStopped) { summary.skipped += eligible.length - index; break; }
+      for (const box of eligible) {
+        const startedAt = new Date().toISOString(), reference = {};
+        const event = { date, boxId: box.id, startedAt };
+        if (scheduleStopped) {
+          summary.skipped++;
+          audit.scheduledNaverCheck({ ...event, skipped: true }, reference);
+          continue;
+        }
         try {
-          const result = await checkDispatchRegistration(box.id);
+          const result = await checkDispatchRegistration(box.id, reference);
           summary[result.status]++;
+          audit.scheduledNaverCheck({ ...event, result }, reference);
         } catch (error) {
           summary[error.status === 409 ? 'skipped' : 'failed']++;
+          audit.scheduledNaverCheck({ ...event, error }, reference);
         }
       }
       return summary;
@@ -510,9 +524,11 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
     if (!Number.isSafeInteger(boxId) || boxId < 1) return response.status(400).json({ error: '출고 상자 번호를 확인해 주세요.' });
     const box = getDispatchCompletion(db, [boxId]).get(boxId);
     if (!box) return response.status(404).json({ error: '선택한 출고 상자를 찾을 수 없습니다.' });
-    audit.scope(request, { dispatchBoxIds: [boxId] });
+    const details = {};
+    audit.scope(request, { dispatchBoxIds: [boxId], details });
     if (!box.naverOnly) return response.status(409).json({ error: '네이버 단독 출고 상자를 선택해 주세요.' });
     if (box.completedAt) {
+      Object.assign(details, { registrationStatus: 'complete', completed: true });
       audit.scope(request, { unchanged: true });
       return response.json({ boxId, status: 'complete', completed: true, reason: '이미 출고 완료된 상자입니다.' });
     }
@@ -521,8 +537,9 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
       return response.status(409).json({ error: box.canComplete ? '상자에 적용할 송장번호를 먼저 확인해 주세요.' : '취소되거나 보류된 출고 상자는 완료할 수 없습니다.' });
     }
     try {
-      const result = await checkDispatchRegistration(boxId);
-      audit.scope(request, { committed: true, details: { runId: result.runId, registrationStatus: result.status, completed: result.completed } });
+      const result = await checkDispatchRegistration(boxId, details);
+      Object.assign(details, { registrationStatus: result.status, completed: result.completed });
+      audit.scope(request, { committed: true });
       response.json(result);
     } catch (error) {
       request.workAudit.errorCode = error.code || 'status_check_incomplete';
@@ -537,8 +554,15 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
     try {
       const includeBoxIds = dispatchCarryoverBoxIds(db, date);
       audit.scope(request, { carryoverBoxIds: includeBoxIds });
-      const check = await checkDispatchCancellations(db, from, to, naver, { includeBoxIds });
-      response.json({ check, board: shippingBoard(db, date) });
+      const check = await checkDispatchCancellations(db, from, to, naver, {
+        includeBoxIds, onAudit: naverLookup => audit.scope(request, { naverLookup,
+          committed: naverLookup.outcome === 'succeeded'
+            && naverLookup.orders.some(order => order.appliedState && order.retentionCode !== 'newer_check'),
+        }),
+      });
+      response.json({ check, board: shippingBoard(db, date, undefined, undefined, {
+        onAudit: boardAudit => audit.scope(request, { boardAudit }),
+      }) });
     } finally {
       cancellationChecks.delete(date);
     }
@@ -605,7 +629,8 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
   };
   const onCollected = request => orderItemIds => audit.scope(request, { orderItemIds, committed: true });
   work('post', '/api/order-intake/collect', 'order.collect.naver', runIntake(request => collectOrderIntake(db,
-    { ...intakeOptions, lookbackDays: request.body?.lookbackDays, workDate: request.body?.workDate, onCollected: onCollected(request) })));
+    { ...intakeOptions, lookbackDays: request.body?.lookbackDays, workDate: request.body?.workDate, onCollected: onCollected(request),
+      onCollectionAudit: collectionAudit => audit.scope(request, { collectionAudit }) })));
   work('post', '/api/order-intake/naver-file', 'order.collect.naver_file', naverOrderUpload, runIntake(request => {
     if (Object.keys(request.body || {}).some(key => !['workDate', 'naverPassword'].includes(key))) throw new Error('네이버 파일의 작업일과 암호를 확인해 주세요.');
     return importNaverOrderFile(db, { client: ai, model, file: request.file, workDate: request.body?.workDate,

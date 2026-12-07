@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { createDiscordHandler } from '../lib/discord-bot.mjs';
-import { listWorkAuditByOrder, listWorkAuditByRequest } from '../lib/work-audit.mjs';
+import { listWorkAuditByDate, listWorkAuditByOrder, listWorkAuditByRequest } from '../lib/work-audit.mjs';
 
 process.env.SYSTEM0_ENV_FILE = path.join(os.tmpdir(), 'absent-system0-' + randomUUID());
 process.env.DISCORD_ENV_FILE = path.join(os.tmpdir(), 'absent-discord-' + randomUUID());
@@ -28,7 +28,10 @@ test('웹에서 수정한 주문을 디스코드에서 출고 등록하면 두 �
   const collectedOrder = { productOrderId, orderId, status: 'PAYED', placeOrderStatus: 'NOT_YET',
     productName: '가상 수유쿠션', quantity: 1, sourcePayload: { content: { order: { orderId },
       productOrder: { shippingAddress: originalAddress } } } };
-  let selectedOrderId, dispatchRequestId, modelStep = 0;
+  const waitingId = '20261127200000124';
+  const waitingGift = { ...collectedOrder, productOrderId: waitingId, orderId: '20261127100000124', giftReceivingStatus: 'WAIT_FOR_RECEIVING' };
+  const from = '2026-11-21T01:00:00.000Z', to = '2026-11-28T01:00:00.000Z';
+  let selectedOrderId, selectedWorkDate, dispatchRequestId, modelStep = 0, listFailure = false, duplicateList = false;
   const model = { responses: { create: async request => {
     if (request.text?.format.name === 'product_names') {
       const items = JSON.parse(request.input).map(({ id }) => ({ id, cleanedName: '가상 수유쿠션', needsAttention: false, note: '' }));
@@ -36,6 +39,10 @@ test('웹에서 수정한 주문을 디스코드에서 출고 등록하면 두 �
     }
     const result = request.input.filter(entry => entry.type === 'function_call_output').at(-1);
     const step = ++modelStep;
+    if (step === 5) {
+      assert.equal(JSON.parse(result.output).registered.boxCount, 1);
+      return { output_text: '출고보드 상자 1개를 확인했습니다.' };
+    }
     if (step === 3) {
       assert.equal(JSON.parse(result.output).registeredCount, 1);
       return { output_text: '지정한 주문 1건을 출고 등록했습니다.' };
@@ -43,16 +50,31 @@ test('웹에서 수정한 주문을 디스코드에서 출고 등록하면 두 �
     if (step === 2) {
       assert.deepEqual(JSON.parse(result.output).orders.map(({ id }) => id), [selectedOrderId]);
     }
-    const name = step === 1 ? 'read_order_packing' : 'register_order_dispatch';
+    const name = step === 4 ? 'get_shipping_board' : step === 1 ? 'read_order_packing' : 'register_order_dispatch';
     assert.ok(request.tools.some(tool => tool.name === name));
-    const args = step === 1 ? { offset: 0, query: productOrderId } : { boxIds: [], orderItemIds: [selectedOrderId] };
+    const args = step === 4 ? { date: selectedWorkDate, registeredAt: null, batchId: null, search: null }
+      : step === 1 ? { offset: 0, query: productOrderId } : { boxIds: [], orderItemIds: [selectedOrderId] };
     return { output: [{ type: 'function_call', id: 'fc_audit_' + step, call_id: 'call_audit_' + step, name,
       arguments: JSON.stringify(args) }] };
   } } };
   const app = createApp({ databasePath: ':memory:', client: model, apiKey: '', discordConfig: config,
     resolveWebActor: request => request.get('cookie') === sessionCookie ? actor : null,
     resolveStaffId: ({ provider, id }) => provider === 'discord' && id === scope.userId ? discordStaffId : null,
-    naver: { async listNewOrders() { return { orders: [collectedOrder] }; } } });
+    naver: {
+      async listNewOrders() {
+        if (listFailure) throw new Error('가상 원본 응답 개인정보');
+        return { from, to, orders: duplicateList ? [collectedOrder, collectedOrder] : [collectedOrder, waitingGift] };
+      },
+      async confirmProductOrders(ids) {
+        assert.deepEqual(ids, [productOrderId]);
+        return { confirmedIds: ids };
+      },
+      async queryProductOrders(ids) {
+        assert.deepEqual(ids, [productOrderId]);
+        return [{ ...collectedOrder, placeOrderStatus: 'OK', remainQuantity: 1, phone: originalAddress.tel1,
+          address: originalAddress.baseAddress, detailAddress: originalAddress.detailedAddress }];
+      },
+    } });
   const server = await new Promise(resolve => { const listener = app.listen(0, '127.0.0.1', () => resolve(listener)); });
   t.after(async () => {
     await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
@@ -65,12 +87,13 @@ test('웹에서 수정한 주문을 디스코드에서 출고 등록하면 두 �
     assert.equal(response.status, status, JSON.stringify(body));
     return { body, requestId: response.headers.get('x-request-id') };
   };
-  await request(route + '/collect', json('POST', {}));
+  const collect = await request(route + '/collect', json('POST', {}));
   const orderUrl = route + '?view=management&orderNumber=' + productOrderId;
   const { body: before } = await request(orderUrl);
   const [order] = before.orders;
   assert.equal(order.productOrderId, productOrderId);
   selectedOrderId = order.id;
+  selectedWorkDate = order.workDate;
   const deliveryUrl = route + '/orders/' + order.id + '/delivery';
   const webHeaders = { cookie: sessionCookie, 'X-System0-Actor': 'invented-actor' };
   const revision = { expected: order.reviewVersion, shipping: { baseAddress: editedAddress }, actor: 'invented-actor' };
@@ -112,6 +135,16 @@ test('웹에서 수정한 주문을 디스코드에서 출고 등록하면 두 �
   const { body: after } = await request(orderUrl);
   assert.equal(after.orders[0].registeredQuantity, 1);
   assert.equal(after.dispatchBoxes[0].shipping.baseAddress, editedAddress);
+  const date = after.orders[0].workDate;
+  const board = await request('/api/shipping/board?date=' + date);
+  assert.equal(board.body.fulfillment.boxCount, 1);
+  assert.equal(board.body.boardAudit, undefined);
+  const boardMessageId = '777777777777777778';
+  const readBoard = await handle({ ...scope, id: boardMessageId, kind: 'message', text: '오늘 출고보드를 확인해줘.' });
+  assert.equal(modelStep, 5, readBoard.content);
+  assert.match(readBoard.content, /출고보드|출고 보드/);
+  const checked = await request('/api/shipping/cancellations/check', json('POST', { date }, webHeaders));
+  assert.equal(checked.body.check.matchedCount, 1);
 
   const audit = listWorkAuditByOrder(app.locals.db, productOrderId);
   assert.deepEqual(listWorkAuditByOrder(app.locals.db, orderId), audit);
@@ -136,6 +169,40 @@ test('웹에서 수정한 주문을 디스코드에서 출고 등록하면 두 �
   assert.notEqual(operations[2].requestId, operations[2].traceId);
   assert.ok(listWorkAuditByRequest(app.locals.db, messageId).some(event => event.requestId === dispatchRequestId));
   assert.equal(audit.find(event => event.action === 'order.collect.naver')?.actorId, null);
+  const [collected] = listWorkAuditByRequest(app.locals.db, collect.requestId);
+  assert.equal(collected.details.date, date);
+  assert.equal(collected.details.collectionEvidence.from, from);
+  assert.equal(collected.details.collectionEvidence.to, to);
+  const saved = collected.details.collectionEvidence.orders.find(order => order.productOrderId === productOrderId);
+  assert.equal(saved.disposition, 'added');
+  assert.equal(saved.confirmation, 'confirmed');
+  const [ignored] = listWorkAuditByOrder(app.locals.db, waitingId);
+  assert.equal(ignored.requestId, collect.requestId);
+  assert.equal(ignored.targets.find(order => order.productOrderId === waitingId).reasonCode, 'gift_acceptance_pending');
+  assert.ok(!after.orders.some(order => order.productOrderId === waitingId));
+  const [webBoard] = listWorkAuditByRequest(app.locals.db, board.requestId);
+  assert.equal(webBoard.action, 'shipping.board.view');
+  assert.equal(webBoard.details.board.totals.dateReadyBoxCount, 1);
+  assert.equal(webBoard.details.board.totals.carryoverReadyBoxCount, 0);
+  assert.equal(webBoard.details.board.boxes[0].items[0].orderItemId, selectedOrderId);
+  assert.deepEqual(listWorkAuditByDate(app.locals.db, date, { action: 'shipping.board.view', source: 'discord' })
+    .map(event => [event.traceId, event.details.board.totals]), [[boardMessageId, webBoard.details.board.totals]]);
+  const [lookup] = listWorkAuditByRequest(app.locals.db, checked.requestId);
+  assert.equal(lookup.details.naverLookup.outcome, 'succeeded');
+  assert.equal(lookup.details.naverLookup.orders[0].placeOrderStatus, 'OK');
+  assert.equal(lookup.details.naverLookup.orders[0].appliedState, 'ready');
+  assert.equal(lookup.details.naverLookup.orders[0].addressAvailable, true);
+  assert.equal(lookup.details.naverLookup.orders[0].addressTextMatchesSaved, true);
+  listFailure = true;
+  const failedCollect = await request(route + '/collect', json('POST', {}), 400);
+  const [failureEvent] = listWorkAuditByRequest(app.locals.db, failedCollect.requestId);
+  assert.equal(failureEvent.reasonCode, 'naver_order_list_failed');
+  assert.doesNotMatch(JSON.stringify(failureEvent), /가상 원본 응답 개인정보/);
+  listFailure = false;
+  duplicateList = true;
+  const duplicateCollect = await request(route + '/collect', json('POST', {}), 400);
+  const [duplicateEvent] = listWorkAuditByRequest(app.locals.db, duplicateCollect.requestId);
+  assert.equal(duplicateEvent.reasonCode, 'naver_order_list_invalid_response');
   const rejected = audit.find(event => event.requestId === forged.requestId);
   assert.equal(rejected?.reasonCode, 'discord_scope_denied');
   assert.equal(rejected.actorId, null);
