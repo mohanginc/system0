@@ -537,10 +537,10 @@ test('20상자 중 등록 일치 18상자를 완료하고 남은 네이버·쿠�
   assert.equal((await board(nextDay)).fulfillment.awaitingConfirmationBoxCount, 0);
   assert.deepEqual((await read(queuePath)).dispatchBoxes.map(box => box.id).sort(), outstandingIds);
 
-  t.mock.timers.setTime(Date.parse(nextDay + 'T02:55:00.000Z'));
+  t.mock.timers.setTime(Date.parse(nextDay + 'T14:55:00.000Z'));
   assert.deepEqual(await scheduledNaverCheck(), { eligible: 1, complete: 0, pending: 1, conflict: 0, skipped: 0, failed: 0 });
 
-  t.mock.timers.setTime(Date.parse(later + 'T02:54:59.000Z'));
+  t.mock.timers.setTime(Date.parse(later + 'T14:54:59.000Z'));
   assert.equal((await board(later)).fulfillment.awaitingConfirmationBoxCount, 0);
   remoteTracking.set(products.at(-1).productOrderId, issued[18][0]);
   const query = naver.queryProductOrders;
@@ -548,7 +548,7 @@ test('20상자 중 등록 일치 18상자를 완료하고 남은 네이버·쿠�
   naver.queryProductOrders = ids => { queried.push(ids); return query(ids); };
   assert.equal(await scheduledNaverCheck(), null);
   assert.deepEqual(queried, []);
-  t.mock.timers.setTime(Date.parse(later + 'T02:55:00.000Z'));
+  t.mock.timers.setTime(Date.parse(later + 'T14:55:00.000Z'));
   assert.deepEqual(await scheduledNaverCheck(), { eligible: 1, complete: 1, pending: 0, conflict: 0, skipped: 0, failed: 0 });
   assert.deepEqual(queried, [[products.at(-1).productOrderId]]);
   assert.equal(await scheduledNaverCheck(), null);

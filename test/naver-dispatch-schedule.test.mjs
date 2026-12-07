@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { openDatabase } from '../lib/database.mjs';
 import { createNaverDispatchSchedule } from '../lib/naver-dispatch-schedule.mjs';
 
-test('한국 시간 11시 55분부터 날짜별로 한 번 실행하며 DB를 다시 열어도 같은 날에는 중복 실행하지 않는다', async t => {
+test('한국 시간 23시 55분부터 날짜별로 한 번 실행하며 DB를 다시 열어도 같은 날에는 중복 실행하지 않는다', async t => {
   const work = fileURLToPath(new URL('../.work/', import.meta.url));
   mkdirSync(work, { recursive: true });
   const directory = mkdtempSync(join(work, 'naver-dispatch-schedule-'));
@@ -18,13 +18,16 @@ test('한국 시간 11시 55분부터 날짜별로 한 번 실행하며 DB를 �
     rmdirSync(directory);
   });
   const dates = [];
-  let clock = '2026-12-05T02:54:59.999Z';
+  let clock = '2026-12-05T02:55:00.000Z';
   const expected = { checked: 2, completed: 1 };
   const options = { now: () => new Date(clock), runPending: async date => { dates.push(date); return expected; } };
   const tick = createNaverDispatchSchedule(db, options);
 
   assert.equal(await tick(), null);
-  clock = '2026-12-05T02:55:00.000Z';
+  clock = '2026-12-05T14:54:59.999Z';
+  assert.equal(await tick(), null);
+  assert.deepEqual(dates, []);
+  clock = '2026-12-05T14:55:00.000Z';
   assert.deepEqual(await tick(), expected);
   const run = db.prepare('SELECT * FROM naver_dispatch_schedule_runs').get();
   assert.equal(run.work_date, '2026-12-05');
@@ -36,9 +39,11 @@ test('한국 시간 11시 55분부터 날짜별로 한 번 실행하며 DB를 �
   db.close();
   db = openDatabase(filename);
   const restarted = createNaverDispatchSchedule(db, options);
-  clock = '2026-12-05T04:01:00.000Z';
+  clock = '2026-12-05T14:56:00.000Z';
   assert.equal(await restarted(), null);
-  clock = '2026-12-06T03:01:00.000Z';
+  clock = '2026-12-05T15:00:00.000Z';
+  assert.equal(await restarted(), null);
+  clock = '2026-12-06T14:55:00.000Z';
   assert.deepEqual(await restarted(), expected);
   assert.deepEqual(dates, ['2026-12-05', '2026-12-06']);
 });
@@ -50,7 +55,7 @@ test('수동 조회 중에는 예약을 미루고 조회를 시작한 뒤에는 
   const run = Promise.withResolvers();
   let checks = 0;
   const options = {
-    now: () => new Date('2026-12-05T02:55:00.000Z'), canRun: () => !busy,
+    now: () => new Date('2026-12-05T14:55:00.000Z'), canRun: () => !busy,
     runPending: async () => { checks++; return run.promise; },
   };
   const tick = createNaverDispatchSchedule(db, options);
@@ -69,7 +74,7 @@ test('네이버 조회가 실패하면 실패 코드를 저장하고 같은 날 
   const db = openDatabase(':memory:');
   t.after(() => db.close());
   const tick = createNaverDispatchSchedule(db, {
-    now: () => new Date('2026-12-05T02:55:00.000Z'),
+    now: () => new Date('2026-12-05T14:55:00.000Z'),
     runPending: async () => { throw new Error('가상 주문 개인정보'); },
   });
 

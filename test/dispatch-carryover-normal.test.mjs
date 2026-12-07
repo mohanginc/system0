@@ -200,7 +200,7 @@ async function desk(t, source, datasets) {
 
   async function confirmNaver(date, rows) {
     for (const [pid, , , tracking] of rows) platformTracking.set(pid, tracking);
-    setClock(date, '11:55:00');
+    setClock(date, '23:55:00');
     return scheduledNaverCheck();
   }
 
@@ -278,8 +278,8 @@ test('3일 출고 시나리오와 웹·디스코드 결과 비교', async t => {
     assert.equal(previousBoard.completed, 13);
     assert.equal(previousBoard.awaiting, 0);
     assert.deepEqual(previousBoard.packingNumbers, [...state.oldNumbers, state.linkedNumber].sort());
-    await entry.register(d1, pids(preparedD1), '09:20:00');
-    await entry.register(d1, pids(waitingD1), '09:21:00');
+    await entry.register(d1, pids(preparedD1), '14:20:00');
+    await entry.register(d1, pids(waitingD1), '14:21:00');
     const board = await entry.board(d1.date), status = await entry.status(d1.date);
     assert.equal(board.boxCount, 16);
     assert.equal(board.carriedOver, 6);
@@ -291,8 +291,8 @@ test('3일 출고 시나리오와 웹·디스코드 결과 비교', async t => {
     return { board, status };
   });
 
-  await step('테스트5 · D-1 두 날짜의 로젠 9행을 매칭하고 네이버 8건을 등록용으로 내보낸다', async (entry, state) => {
-    const newLabels = await entry.logen(d1.date, '09:20:00', 8);
+  await step('테스트5 · D-1 오후 출고와 이월 로젠 9행을 매칭하고 당일 밤에 네이버 8건을 확인한다', async (entry, state) => {
+    const newLabels = await entry.logen(d1.date, '14:20:00', 8);
     assert.deepEqual(sorted(sellerRows(newLabels)), sorted(sellerIds(preparedD1)));
     const oldLabels = await entry.logen(d2.date, '09:21:00', 6);
     const old = oldLabels.find(row => row.sellerOrderId === d2.naver[13].orderId);

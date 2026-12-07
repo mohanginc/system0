@@ -45,7 +45,7 @@ async function prepare(t, count) {
   return { ...scenario, boxes, registered, lookupFailures, reads };
 }
 
-test('테스트14 · 11시 55분 이후 등록과 조회 실패·다른 송장은 다음 날 재확인한다', async t => {
+test('테스트14 · 23시 55분 이후 등록과 조회 실패·다른 송장은 다음 날 재확인한다', async t => {
   const { boxes, bot, read, registered, lookupFailures, reads, scheduledNaverCheck } = await prepare(t, 3);
   const file = labelsFor(boxes);
   const match = await read(invoicePath + '/import', multipart({ sourceDate: days.d2, deliveryCompanyCode: 'KGB' }, [['courierFiles', file]]), 201);
@@ -54,10 +54,10 @@ test('테스트14 · 11시 55분 이후 등록과 조회 실패·다른 송장�
   lookupFailures.add(failed.productOrderId);
   registered.set(mismatch.productOrderId, '45689500999');
   reads.length = 0;
-  t.mock.timers.setTime(dateAt(days.d2, '02:54:59'));
+  t.mock.timers.setTime(dateAt(days.d2, '14:54:59'));
   assert.equal(await scheduledNaverCheck(), null);
   assert.deepEqual(reads, []);
-  t.mock.timers.setTime(dateAt(days.d2, '02:55:00'));
+  t.mock.timers.setTime(dateAt(days.d2, '14:55:00'));
   assert.deepEqual(await scheduledNaverCheck(), { eligible: 3, complete: 0, pending: 1, conflict: 1, skipped: 0, failed: 1 });
   const first = await read(`${invoicePath}/${match.run.id}`);
   const firstState = id => first.items.find(item => item.productOrderId === id).registrationState;
@@ -77,7 +77,7 @@ test('테스트14 · 11시 55분 이후 등록과 조회 실패·다른 송장�
   for (const box of [late, failed, mismatch]) registered.set(box.productOrderId, box.trackingNumber);
   assert.equal(await scheduledNaverCheck(), null);
   assert.equal(reads.length, 3);
-  t.mock.timers.setTime(dateAt(days.d1, '02:55:00'));
+  t.mock.timers.setTime(dateAt(days.d1, '14:55:00'));
   assert.deepEqual(await scheduledNaverCheck(), { eligible: 3, complete: 3, pending: 0, conflict: 0, skipped: 0, failed: 0 });
   assert.equal(await scheduledNaverCheck(), null);
   assert.equal(reads.length, 6);
