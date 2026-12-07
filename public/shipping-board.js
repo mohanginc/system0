@@ -26,13 +26,16 @@ const jobTime = (value, hour12 = false, detail = {}) => new Date(value).toLocale
   timeZone: 'Asia/Seoul', hour: hour12 ? 'numeric' : '2-digit', minute: '2-digit', hour12, ...detail,
 });
 
-function dispatchStatusLabels(entry) {
+function dispatchStatusLabels(entry, shipments = []) {
+  const unpacked = shipments.filter(shipment => shipment.invoiceUnpacked);
+  const carriedOverCount = (entry?.carriedOverBoxCount || 0) - unpacked.filter(shipment => shipment.carriedOver).length;
+  const completedCount = (entry?.completedBoxCount || 0) - unpacked.filter(shipment => shipment.completedAt).length;
   const labels = [];
-  if (entry?.carriedOverBoxCount) labels.push(`미출고분 ${count(entry.carriedOverBoxCount)}상자`);
+  if (carriedOverCount > 0) labels.push(`미출고분 ${count(carriedOverCount)}상자`);
   if (entry?.invoiceUnpackedBoxCount) labels.push(`송장 입력 · 미포장 ${count(entry.invoiceUnpackedBoxCount)}상자`);
   if (entry?.additionalProduction) labels.push(`추가 생산 ${count(entry.additionalProduction)}개`);
   if (entry?.awaitingConfirmationBoxCount) labels.push(`판매채널 등록 확인 대기 ${count(entry.awaitingConfirmationBoxCount)}상자`);
-  if (entry?.completedBoxCount) labels.push(`출고 완료 ${count(entry.completedBoxCount)}상자`);
+  if (completedCount > 0) labels.push(`출고 완료 ${count(completedCount)}상자`);
   if (entry?.canceledBoxCount) labels.push(`취소 완료 ${count(entry.canceledBoxCount)}상자`);
   if (entry?.heldBoxCount) labels.push(`보류 ${count(entry.heldBoxCount)}상자`);
   return labels;
@@ -187,7 +190,7 @@ function renderGroup(group, open, view = 'confirmed') {
   const status = registered ? '' : group.needsAttention ? (view === 'confirmed' ? '출고 정보 확인이 필요합니다.' : '상품명 확인이 필요합니다. 상세 목록의 사유를 확인하세요.') : group.unprepared ? '상품명 정리가 필요합니다.'
     : complete ? '몰 송장 등록 확인 완료' : invoiceState(group.invoiceState) === 'pending' ? '송장 등록 확인 필요' : '';
   if (status) name.append(element('span', status, 'item-status'));
-  const dispatchLabels = registered && !completedDispatch ? dispatchStatusLabels({ ...group, additionalProduction: 0 }) : [];
+  const dispatchLabels = registered && !completedDispatch ? dispatchStatusLabels({ ...group, additionalProduction: 0 }, group.shipments) : [];
   if (completedDispatch && group.shipments.every(shipment => shipment.dispatchDate && shipment.dispatchDate < selectedDate)) {
     dispatchLabels.push('이전 날짜 등록 · 당일 확인');
   }
@@ -217,54 +220,60 @@ function renderGroup(group, open, view = 'confirmed') {
   table.setAttribute('aria-label', `${group.name || '미정리 항목'} 상세 출고 목록`);
   const header = table.createTHead().insertRow();
   const hasDispatchActions = registered && group.shipments.some(shipment => shipment.canRevertDispatch);
-  table.classList.toggle('has-dispatch-actions', hasDispatchActions);
+  const hasDispatchStatus = registered && group.shipments.some(shipment => shipment.invoiceUnpacked || shipment.completedAt
+    || shipment.dispatchState === 'canceled' || shipment.dispatchState === 'hold');
+  const hasDispatchDetails = hasDispatchActions || hasDispatchStatus;
+  table.classList.toggle('has-dispatch-details', hasDispatchDetails);
   const headings = ['수취인', '전화번호', '동네', '판매채널'];
   if (preview) headings.push('수량');
   for (const label of headings) {
     const th = element('th', label); th.scope = 'col'; header.append(th);
   }
-  if (hasDispatchActions) {
-    const actions = element('th', '작업', 'dispatch-action'); actions.scope = 'col'; header.append(actions);
+  if (hasDispatchDetails) {
+    const label = hasDispatchStatus ? (hasDispatchActions ? '상태 · 작업' : '상태') : '작업';
+    const th = element('th', label, 'dispatch-detail'); th.scope = 'col'; header.append(th);
   }
   const body = table.createTBody();
   for (const shipment of group.shipments) {
     const row = body.insertRow();
     const canceled = registered && shipment.dispatchState === 'canceled', hold = registered && shipment.dispatchState === 'hold';
     const carriedOver = registered && shipment.carriedOver;
-    row.classList.toggle('is-carryover', Boolean(carriedOver));
     row.classList.toggle('is-completed', registered && Boolean(shipment.completedAt) && !shipment.invoiceUnpacked);
     const data = [shipment.recipient || '미등록', shipment.phone || '미등록', shipment.neighborhood || '지역 정보 없음',
       shipment.channels?.join(' · ') || '—'];
     for (const value of data) row.insertCell().append(canceled ? element('s', value) : value);
+    const recipient = row.cells[0];
+    if (carriedOver) recipient.append(element('small', '미출고분', 'dispatch-badge carryover-badge'));
     if (registered && shipment.dispatchNumber) {
-      row.cells[0].append(element('br'), element('small', `출고 상자 ${shipment.dispatchNumber}`));
+      recipient.append(element('small', `출고 상자 ${shipment.dispatchNumber}`, 'dispatch-meta'));
     }
-    if (hasDispatchActions) {
-      const neighborhood = element('small', undefined, 'dispatch-neighborhood');
-      neighborhood.append(canceled ? element('s', data[2]) : data[2]); row.cells[0].append(neighborhood);
+    if (hasDispatchDetails) {
+      const location = [data[2], data[3]].join(' · ');
+      const contactDetails = element('small', undefined, 'dispatch-location');
+      contactDetails.append(canceled ? element('s', location) : location);
+      recipient.append(contactDetails);
     }
-    if (carriedOver) row.cells[0].append(element('small', '[미출고분]', 'dispatch-status'));
-    if (registered && shipment.invoiceUnpacked) row.cells[0].append(element('small', '송장 입력 · 미포장', 'dispatch-status'));
     if (registered && shipment.dispatchDate && shipment.dispatchDate !== selectedDate) {
-      row.cells[0].append(element('small', `최초 등록 ${shipment.dispatchDate}`, 'dispatch-reason'));
+      recipient.append(element('small', `최초 등록 ${shipment.dispatchDate}`, 'dispatch-meta'));
     }
-    if (registered && shipment.completedAt) {
-      const hasSalesChannel = shipment.channels?.some(channel => channel !== '수동 주문' && channel !== '직접 교환');
-      row.cells[0].append(element('small', hasSalesChannel ? '판매채널 송장 등록 완료' : '출고 완료', 'dispatch-status'));
-    }
-    if (canceled || hold) {
-      row.classList.add(canceled ? 'is-canceled' : 'is-hold');
-      row.cells[0].append(element('small', canceled ? shipment.dispatchReason || '취소 완료' : '보류', 'dispatch-status'));
-      if (hold && shipment.dispatchReason) row.cells[0].append(element('small', shipment.dispatchReason, 'dispatch-reason'));
-    }
-    if (hasDispatchActions) {
-      const actions = row.insertCell(); actions.className = 'dispatch-action';
+    if (hasDispatchDetails) {
+      const detail = row.insertCell(); detail.className = 'dispatch-detail';
+      if (shipment.invoiceUnpacked) detail.append(element('small', '송장 입력 · 미포장', 'dispatch-badge'));
+      if (shipment.completedAt) {
+        const hasSalesChannel = shipment.channels?.some(channel => channel !== '수동 주문' && channel !== '직접 교환');
+        detail.append(element('small', hasSalesChannel ? '판매채널 송장 등록 완료' : '출고 완료', 'dispatch-meta'));
+      }
+      if (canceled || hold) {
+        row.classList.add(canceled ? 'is-canceled' : 'is-hold');
+        detail.append(element('small', canceled ? shipment.dispatchReason || '취소 완료' : '보류', 'dispatch-status'));
+        if (hold && shipment.dispatchReason) detail.append(element('small', shipment.dispatchReason, 'dispatch-meta'));
+      }
       if (shipment.canRevertDispatch) {
         const button = element('button', '출고 되돌리기', 'dispatch-revert');
         button.type = 'button'; button.disabled = busy;
         button.setAttribute('aria-label', '출고 등록 되돌리기');
         button.addEventListener('click', () => revertDispatch(shipment));
-        actions.append(button);
+        detail.append(button);
       }
     }
     if (preview) {
@@ -328,7 +337,7 @@ function renderBoard(data) {
   $('registered-section').hidden = !totalRegistered && !waitingForConfirmation && !additionalProduction;
   $('logen-export-button').hidden = !canDownloadLogen();
   $('check-cancellations-button').hidden = !allJobsSelected() || !canCheckCancellations();
-  const dispatchLabels = dispatchStatusLabels(registered);
+  const dispatchLabels = dispatchStatusLabels(registered, registered?.boxes);
   $('registered-count').textContent = dispatchLabels.length
     ? [`전체 ${count(totalRegistered + awaitingConfirmation)}상자`, `${packingLabel} ${count(registered.boxCount)}상자`, ...dispatchLabels].join(' · ')
     : `상자 ${count(totalRegistered)}개`;

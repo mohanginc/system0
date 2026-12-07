@@ -211,3 +211,52 @@ test('완료와 취소로 처리된 출고 상자는 상태별 수량을 표시�
   assert.doesNotMatch(await heldCard.getAttribute('class'), /\bis-complete\b/);
   await heldCard.getByText(/보류 1상자/).waitFor();
 });
+
+test('미포장 상자와 당일 상자를 한 카드에서 구분하고 완료 수를 중복 표시하지 않는다', {
+  skip: browserModule ? false : 'SYSTEM0_TEST_BROWSER_MODULE에 Playwright 모듈 경로를 지정하면 실행합니다.',
+}, async t => {
+  const { baseUrl, read } = await launchScenario(t);
+  const board = await read(`/api/shipping/board?date=${days.d}`);
+  const today = { recipient: '가상 당일 수취인', phone: '010-0000-0001', neighborhood: '서울시 가상구',
+    channels: ['쿠팡'], items: [{ provider: 'coupang' }], dispatchState: 'ready',
+    dispatchNumber: '20261205-001', dispatchDate: days.d, canRevertDispatch: true };
+  const unpacked = { ...today, recipient: '가상 이월 수취인', channels: ['네이버'], dispatchNumber: '20261204-008', dispatchDate: days.d1,
+    canRevertDispatch: false, carriedOver: true, invoiceUnpacked: true, completedAt: new Date(dateAt(days.d, '02:00:00')).toISOString() };
+  const shipments = [unpacked, today];
+  const totals = { boxCount: 2, totalBoxCount: 2, carriedOverBoxCount: 1, completedBoxCount: 1, invoiceUnpackedBoxCount: 1 };
+  const group = { ...totals, key: 'mixed-packing', name: '가상 쿠션', readyStock: null, additionalProduction: null, shipments };
+  const { chromium } = await import(browserModule);
+  const browser = await chromium.launch({ executablePath: process.env.SYSTEM0_TEST_CHROME_PATH || undefined });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1080, height: 900 } });
+  await page.route('**/api/shipping/board?**', route => route.fulfill({ json: {
+    ...board, fulfillment: { ...board.fulfillment, ...totals, boxes: shipments, groups: [group] },
+  } }));
+  await page.goto(baseUrl + `/shipping-board.html?date=${days.d}`);
+  await page.getByRole('heading', { name: group.name, exact: true }).click();
+
+  const card = page.locator('#registered-groups .shipment-card');
+  const carriedRow = card.getByRole('row').filter({ hasText: unpacked.recipient });
+  const todayRow = card.getByRole('row').filter({ hasText: today.recipient });
+  const summary = '송장 입력 · 미포장 1상자';
+  assert.equal(await card.locator('.item-status').textContent(), summary);
+  assert.ok((await page.locator('#registered-count').textContent()).endsWith(summary));
+  assert.equal(await card.locator('.bundle-number strong').textContent(), '2');
+  const status = carriedRow.getByRole('cell', { name: /송장 입력 · 미포장/ });
+  assert.ok(await status.getByText('판매채널 송장 등록 완료', { exact: true }).isVisible());
+  assert.ok(await carriedRow.getByText('미출고분', { exact: true }).isVisible());
+  assert.equal(await todayRow.locator('.dispatch-badge').count(), 0);
+  const rowStyle = row => row.locator('td').first().evaluate(cell => {
+    const style = getComputedStyle(cell);
+    return [style.backgroundColor, style.borderTopWidth];
+  });
+  assert.deepEqual(await rowStyle(carriedRow), await rowStyle(todayRow));
+  assert.equal(await carriedRow.locator('td').first().evaluate(cell => getComputedStyle(cell).borderBottomWidth), '1px');
+  for (const width of [1080, 390]) {
+    await page.setViewportSize({ width, height: 900 });
+    assert.ok(await todayRow.getByRole('button', { name: '출고 등록 되돌리기' }).isVisible());
+    assert.ok(await carriedRow.getByText(unpacked.phone, { exact: true }).isVisible());
+    assert.ok(await carriedRow.getByText(/서울시 가상구/).filter({ visible: true }).isVisible());
+    assert.ok(await card.locator('.shipment-details').evaluate(details => details.scrollWidth <= details.clientWidth));
+  }
+});
