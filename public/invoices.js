@@ -4,6 +4,7 @@ const count = value => Number(value || 0).toLocaleString('ko-KR');
 const formatTime = value => value ? new Date(value).toLocaleString('ko-KR', { timeZone: 'Asia/Seoul', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }) : '—';
 const workDate = (value = Date.now()) => new Date(new Date(value).getTime() + 9 * 3600000).toISOString().slice(0, 10);
 let current = null, runs = [], busy = false, checkingRegistration = false;
+let unpackedBoxWrites = 0, unpackedBoxRequest = 0;
 let dayBatches = [], previewOrders = [], previewReady = false, selectedSourceDate = workDate();
 let showRecentHistory = false;
 let dateCheckAvailable = false;
@@ -58,6 +59,9 @@ function refreshControls() {
   $('saved-naver-password').disabled = busy || dirty || collected;
   $('save-button').disabled = busy || !dirty || scopeUnavailable() || current?.rematchRequired;
   $('export-button').disabled = busy || !current || dirty || (collected ? !current.fileActions?.create : needsReview || !exportable);
+  $('unpacked-boxes-button').hidden = !current?.items.some(item => item.sourceRows?.some(source => source.dispatchBoxId))
+    || scopeUnavailable() || current.rematchRequired;
+  $('unpacked-boxes-button').disabled = busy || dirty;
   $('check-button').disabled = busy || !current || dirty || (!current.items.length && !current.outsideOrders?.length) || scopeUnavailable() || current.rematchRequired;
   $('check-button').textContent = checkingRegistration ? '조회 중…' : '등록 상태 확인';
   $('date-check-button').hidden = Boolean(current);
@@ -99,6 +103,82 @@ async function api(url, options = {}) {
   const data = await response.json();
   if (!response.ok) throw invoiceApiError(data, '송장 업무를 처리하지 못했습니다. 다시 시도해 주세요.');
   return data;
+}
+
+function renderUnpackedBoxTracking(cell, box) {
+  cell.textContent = box.trackingNumber;
+  if (!box.history?.length) return;
+  const history = element('details');
+  history.append(element('summary', '변경 이력'));
+  for (const event of box.history) {
+    const state = event.clearedAt
+      ? `${formatTime(event.clearedAt)} ${event.clearSource === 'auto' ? '자동 해제' : '해제'}`
+      : `${formatTime(event.expiresAt)} 자동 해제 예정`;
+    history.append(element('p', `${formatTime(event.setAt)} 미포장 설정 · ${state}`));
+  }
+  cell.append(history);
+}
+
+async function openUnpackedBoxes() {
+  if (busy || isDirty() || !current) return;
+  const runId = current.run.id, url = `/api/invoices/${runId}/unpacked-boxes`;
+  const dialog = $('unpacked-boxes-dialog'), rows = $('unpacked-boxes-rows');
+  if (dialog.open) return;
+  const request = ++unpackedBoxRequest;
+  const status = $('unpacked-boxes-status'), errorNote = $('unpacked-boxes-error'), close = $('unpacked-boxes-close');
+  rows.replaceChildren();
+  status.textContent = '송장 매칭 상자를 불러오는 중입니다.';
+  errorNote.hidden = true;
+  dialog.showModal();
+  try {
+    const { boxes } = await api(url);
+    if (!dialog.open || request !== unpackedBoxRequest || current?.run.id !== runId) return;
+    const checkboxes = [];
+    const updateStatus = () => {
+      status.textContent = boxes.length ? `미포장 ${count(checkboxes.filter(input => input.checked).length)}상자` : '송장이 매칭된 출고 상자가 없습니다.';
+    };
+    const sorted = boxes.toSorted((left, right) => left.trackingNumber.localeCompare(right.trackingNumber, 'ko', { numeric: true }));
+    for (const box of sorted) {
+      const row = element('tr'), flag = element('td'), tracking = element('td');
+      const checkbox = element('input');
+      checkbox.type = 'checkbox';
+      checkbox.checked = box.unpacked;
+      checkbox.setAttribute('aria-label', `${box.trackingNumber} ${box.recipient} 미포장`);
+      checkboxes.push(checkbox);
+      checkbox.addEventListener('change', async () => {
+        const unpacked = checkbox.checked;
+        checkbox.disabled = close.disabled = true;
+        errorNote.hidden = true;
+        unpackedBoxWrites++;
+        updateStatus();
+        try {
+          const result = await api(url, { method: 'PUT', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ boxId: box.boxId, trackingNumber: box.trackingNumber, unpacked }) });
+          Object.assign(box, result.box);
+          renderUnpackedBoxTracking(tracking, box);
+        } catch (error) {
+          errorNote.textContent = error.message;
+          errorNote.hidden = false;
+        } finally {
+          unpackedBoxWrites--;
+          close.disabled = unpackedBoxWrites > 0;
+          checkbox.disabled = false;
+          checkbox.checked = box.unpacked;
+          updateStatus();
+        }
+      });
+      flag.append(checkbox);
+      renderUnpackedBoxTracking(tracking, box);
+      row.append(flag, tracking, element('td', box.recipient || '—'), element('td', box.phone || '—'));
+      rows.append(row);
+    }
+    updateStatus();
+  } catch (error) {
+    if (!dialog.open || request !== unpackedBoxRequest) return;
+    status.textContent = '';
+    errorNote.textContent = error.message;
+    errorNote.hidden = false;
+  }
 }
 function salesChannels(values) {
   const channels = values.filter(value => typeof value === 'string' && value.trim());
@@ -1103,6 +1183,9 @@ $('history-toggle').addEventListener('click', toggleHistory);
 $('save-button').addEventListener('click', saveReview);
 $('replace-tracking-button').addEventListener('click', replaceCurrentTracking);
 $('export-button').addEventListener('click', downloadRegistrationExcel);
+$('unpacked-boxes-button').addEventListener('click', openUnpackedBoxes);
+$('unpacked-boxes-close').addEventListener('click', () => $('unpacked-boxes-dialog').close());
+$('unpacked-boxes-dialog').addEventListener('cancel', event => { if (unpackedBoxWrites) event.preventDefault(); });
 $('pending-export-button').addEventListener('click', () => openAdditionalExport('pending'));
 $('full-export-button').addEventListener('click', () => openAdditionalExport('all'));
 $('invoice-action-close').addEventListener('click', () => $('invoice-action-dialog').close());

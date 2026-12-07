@@ -192,7 +192,14 @@ main.invoice-layout.history-collapsed { display: grid; grid-template-columns: 18
 .invoice-export-target { display: flex; align-items: start; gap: 8px; border-bottom: 1px solid #e5e5e2; padding: 6px 2px; }
 .invoice-export-target input { flex-shrink: 0; }
 .invoice-action-footer { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 12px; }
-#invoice-action-error { margin: 8px 0 0; color: #983757; font-size: 12px; }
+#invoice-action-error, #unpacked-boxes-error { margin: 8px 0 0; color: #983757; font-size: 12px; }
+.unpacked-boxes-table { width: 100%; min-width: 0; table-layout: auto; border-collapse: collapse; text-align: left; }
+.unpacked-boxes-table th, .unpacked-boxes-table td { padding: 8px 6px; border-bottom: 1px solid #e5e5e2; vertical-align: top; }
+.unpacked-boxes-table th:first-child, .unpacked-boxes-table td:first-child { width: 3.5rem; text-align: center; white-space: nowrap; }
+.unpacked-boxes-table input[type=checkbox] { min-height: 0; margin: 0; padding: 0; vertical-align: middle; }
+.unpacked-boxes-table details { margin-top: 4px; font-size: 11px; }
+.unpacked-boxes-table details summary { cursor: pointer; }
+.unpacked-boxes-table td:nth-child(2), .unpacked-boxes-table td:last-child { overflow-wrap: anywhere; }
 .check-registration p { color: #646b7c; }
 .check-registration .registration-result { font-size: 13px; font-weight: 600; color: var(--navy); }
 .check-registration .registration-result.is-error { color: #983757; }

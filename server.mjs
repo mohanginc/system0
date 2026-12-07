@@ -11,7 +11,8 @@ import { openDatabase, batchDetail, listBatches, deleteBatch, deleteRows } from 
 import { importFiles, exportDownload } from './lib/excel.mjs';
 import { normalizeBatch, reviseRows } from './lib/naming.mjs';
 import { listLlmPurposes, llmUsage } from './lib/llm.mjs';
-import { shippingBoard, shippingDates, shippingDayRange, listDispatchBoxes, dispatchCarryoverBoxIds, setShippingReadyStock } from './lib/shipping.mjs';
+import { shippingBoard, shippingDates, shippingDayRange, listDispatchBoxes, dispatchCarryoverBoxIds,
+  setShippingReadyStock, setShippingAdditionalProduction } from './lib/shipping.mjs';
 import { checkDispatchCancellations } from './lib/dispatch-cancellations.mjs';
 import { dispatchCompletionActions, getDispatchCompletion, pendingDispatchBoxIds, setDispatchCompletion } from './lib/dispatch-completion.mjs';
 import { logenExport } from './lib/logen-export.mjs';
@@ -30,6 +31,7 @@ import { CARRIERS, unlockNaverFiles, classifyInvoiceFiles, prepareInvoiceFile, i
   invoiceView, invoiceSourceView, invoiceDateRunIds, checkInvoiceDate, applyInvoiceTrackingReview, confirmInvoiceTracking, lookupInvoiceOrder,
   checkNaverDispatchBox, dispatchBoxTracking, findNaverDispatchRun, pendingNaverAddressReviewBoxIds } from './lib/invoices.mjs';
 import { createInvoiceExportFile, listInvoiceExportFiles, downloadInvoiceExportFile } from './lib/invoice-export-files.mjs';
+import { expireInvoiceUnpacked, listInvoiceUnpackedBoxes, setInvoiceUnpacked } from './lib/invoice-unpacked.mjs';
 import { readDiscordConfig, discordScopeAllowed, discordEnvPath } from './lib/discord-config.mjs';
 import { initializeDiscordWorkflow, claimDiscordRequest, finishDiscordRequest, discordContext, interpretDiscordRequest } from './lib/discord-workflow.mjs';
 import { initializeDiscordConversations, loadDiscordConversation, saveDiscordConversation, pruneDiscordConversations } from './lib/discord-conversations.mjs';
@@ -273,6 +275,29 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
     const id = ensureInvoice(request, response);
     if (id) response.json(invoiceView(db, id));
   });
+  app.get('/api/invoices/:id/unpacked-boxes', (request, response) => {
+    const id = ensureInvoice(request, response);
+    if (id) response.json({ boxes: listInvoiceUnpackedBoxes(db, id) });
+  });
+  work('put', '/api/invoices/:id/unpacked-boxes', 'invoice.unpacked.update', (request, response) => {
+    const id = ensureInvoice(request, response, true);
+    if (!id) return;
+    audit.scope(request, { productOrderIds: [] });
+    try {
+      const now = new Date();
+      expireInvoiceUnpacked(db, audit.scheduledInvoiceUnpackedExpiry, now.toISOString());
+      const result = audit.write(request, () => {
+        const { box, changed, transition } = setInvoiceUnpacked(db, id, request.body ?? {}, now);
+        audit.scope(request, { unchanged: !changed, dispatchBoxIds: [box.boxId],
+          details: { unpacked: box.unpacked, ...transition } });
+        return { box };
+      });
+      response.json(result);
+    } catch (error) {
+      if (error.status !== 409) throw error;
+      response.status(409).json({ error: error.message });
+    }
+  });
   work('post', '/api/invoices/:id/rematch', 'invoice.rematch', async (request, response) => {
     const id = ensureInvoice(request, response, true);
     if (!id) return;
@@ -437,6 +462,14 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
       return result;
     }));
   });
+  work('put', '/api/shipping/additional-production', 'shipping.additional_production.update', (request, response) => {
+    response.json(audit.write(request, () => {
+      const { changed, ...result } = setShippingAdditionalProduction(db, request.body || {});
+      const { date, groupKey, additionalProduction } = result;
+      audit.scope(request, { unchanged: !changed, details: { date, groupKey, additionalProduction } });
+      return result;
+    }));
+  });
   app.get('/api/shipping/dates', (request, response) => response.json(shippingDates(db, request.query.month)));
   const pendingBoxes = date => pendingDispatchBoxIds(db, ...(date ? shippingDayRange(date) : []));
   const confirmationPendingBoxes = date => {
@@ -482,8 +515,11 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
       return summary;
     },
   });
+  app.locals.runInvoiceUnpackedExpiry = () => expireInvoiceUnpacked(db, audit.scheduledInvoiceUnpackedExpiry);
   let naverCheckTimer, naverCheck;
   function runScheduledNaverCheck() {
+    try { app.locals.runInvoiceUnpackedExpiry(); }
+    catch { console.error('송장 입력 미포장 상태를 자동 해제하지 못했습니다.'); }
     if (naverCheck) return;
     naverCheck = app.locals.runNaverDispatchSchedule()
       .then(result => { if (result) console.log('네이버 출고 자동 확인 ' + JSON.stringify(result)); })

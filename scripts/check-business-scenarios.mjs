@@ -8,7 +8,7 @@ const tests = [
   'shipping-sku', 'product-shipping-fee', 'order-packing', 'order-dispatch', 'shipping-ready-stock', 'logen-export',
   'dispatch-cancellations', 'dispatch-cancellation-flow', 'dispatch-revert', 'manual-order', 'order-exchanges', 'exchange-tracking',
   // 저장 원본, 실물 송장과 등록 상태, 추가 파일
-  'invoice-registered-dispatch', 'naver-dispatch-completion', 'naver-dispatch-schedule', 'invoice-product-assignment', 'invoice-reprint', 'invoice-reprint-reference', 'invoice-manual-confirmation',
+  'invoice-registered-dispatch', 'invoice-unpacked', 'naver-dispatch-completion', 'naver-dispatch-schedule', 'invoice-product-assignment', 'invoice-reprint', 'invoice-reprint-reference', 'invoice-manual-confirmation',
   'invoice-export-files', 'weekend-invoices', 'outside-invoices', 'invoice-current-status',
   // 공용 API의 웹·디스코드 결과, 대화, 조작 이력
   'business-scenario-parity', 'discord-invoice-agent', 'discord-button-state', 'discord-tracking-integration', 'discord-work-agent',

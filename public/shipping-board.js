@@ -21,7 +21,7 @@ function canDownloadLogen() {
   return boardData.registered.boxes.some(box => box.dispatchState === 'ready' && !completed.has(box.id));
 }
 const canCheckCancellations = () => boardData?.registered?.naverBoxCount > 0
-  || boardData?.fulfillment?.boxes.some(box => !box.completedAt && box.items.some(item => item.provider === 'naver'));
+  || boardData?.fulfillment?.boxes.some(box => (!box.completedAt || box.invoiceUnpacked) && box.items.some(item => item.provider === 'naver'));
 const jobTime = (value, hour12 = false, detail = {}) => new Date(value).toLocaleTimeString('ko-KR', {
   timeZone: 'Asia/Seoul', hour: hour12 ? 'numeric' : '2-digit', minute: '2-digit', hour12, ...detail,
 });
@@ -29,6 +29,8 @@ const jobTime = (value, hour12 = false, detail = {}) => new Date(value).toLocale
 function dispatchStatusLabels(entry) {
   const labels = [];
   if (entry?.carriedOverBoxCount) labels.push(`미출고분 ${count(entry.carriedOverBoxCount)}상자`);
+  if (entry?.invoiceUnpackedBoxCount) labels.push(`송장 입력 · 미포장 ${count(entry.invoiceUnpackedBoxCount)}상자`);
+  if (entry?.additionalProduction) labels.push(`추가 생산 ${count(entry.additionalProduction)}개`);
   if (entry?.awaitingConfirmationBoxCount) labels.push(`판매채널 등록 확인 대기 ${count(entry.awaitingConfirmationBoxCount)}상자`);
   if (entry?.completedBoxCount) labels.push(`출고 완료 ${count(entry.completedBoxCount)}상자`);
   if (entry?.canceledBoxCount) labels.push(`취소 완료 ${count(entry.canceledBoxCount)}상자`);
@@ -123,41 +125,49 @@ function renderJobs(data) {
   }
   $('job-list').replaceChildren(fragment);
 }
-function renderReadyStockEditor(group) {
+const readyStockEditor = { field: 'readyStock', label: '기존 재고', button: '재고 저장', path: 'ready-stock' };
+const productionEditor = { field: 'additionalProduction', label: '추가 생산', button: '추가 생산 저장', path: 'additional-production' };
+
+function renderPackingEditor(group, editor) {
   const form = element('form', undefined, 'ready-stock-form');
   const fields = element('fieldset'); fields.disabled = busy;
-  const label = element('label', '기존 재고');
+  const label = element('label', editor.label);
   const input = element('input');
   input.type = 'number'; input.min = '0'; input.step = '1'; input.inputMode = 'numeric'; input.required = true;
-  input.value = group.readyStock ?? '';
+  input.value = group[editor.field] ?? '';
   label.append(input);
-  const save = element('button', '재고 저장'); save.type = 'submit';
+  const save = element('button', editor.button); save.type = 'submit';
   fields.append(label, save);
   const feedback = element('p', undefined, 'ready-stock-feedback'); feedback.setAttribute('role', 'status'); feedback.hidden = true;
-  if (group.readyStock !== null) {
+  if (group[editor.field] !== null) {
     const clear = element('button', '지우기'); clear.type = 'button';
-    clear.addEventListener('click', () => saveReadyStock(group, null, feedback));
+    clear.setAttribute('aria-label', `${editor.label} 입력 지우기`);
+    clear.addEventListener('click', () => savePackingQuantity(group, editor, null, feedback));
     fields.append(clear);
   }
   form.addEventListener('submit', event => {
     event.preventDefault();
-    if (form.reportValidity()) saveReadyStock(group, input.valueAsNumber, feedback);
+    if (form.reportValidity()) savePackingQuantity(group, editor, input.valueAsNumber, feedback);
   });
   form.append(fields, feedback);
   return form;
 }
 function renderGroup(group, open, view = 'confirmed') {
   const registered = view === 'registered', preview = view === 'new';
-  const canEnterStock = registered && group.readyStock !== undefined;
+  const canEnterStock = registered && group.boxCount > 0 && group.readyStock !== undefined;
+  const canEnterProduction = registered && group.additionalProduction !== undefined;
   const hasReadyStock = canEnterStock && group.readyStock !== null;
-  const complete = registered ? group.completedBoxCount > 0 && group.completedBoxCount === registeredTotal(group)
+  const hasAdditionalProduction = canEnterProduction && group.additionalProduction > 0;
+  const showPackingQuantity = hasReadyStock || hasAdditionalProduction;
+  const complete = registered ? !group.invoiceUnpackedBoxCount && !hasAdditionalProduction
+    && group.completedBoxCount > 0 && group.completedBoxCount === registeredTotal(group)
     : invoiceState(group.invoiceState) === 'complete' && !group.unprepared && !group.needsAttention;
-  const mixedFinished = registered && group.boxCount === 0 && !group.heldBoxCount
+  const mixedFinished = registered && !hasAdditionalProduction && group.boxCount === 0 && !group.heldBoxCount
     && group.canceledBoxCount > 0 && group.canceledBoxCount < registeredTotal(group)
     && group.shipments.every(shipment => shipment.completedAt || shipment.dispatchState === 'canceled');
   const completedDispatch = registered && (complete || mixedFinished);
   const completedCount = mixedFinished ? registeredTotal(group) - group.canceledBoxCount : group.completedBoxCount;
-  const allCanceled = registered && group.canceledBoxCount > 0 && group.canceledBoxCount === registeredTotal(group);
+  const allCanceled = registered && !hasAdditionalProduction && group.canceledBoxCount > 0 && group.canceledBoxCount === registeredTotal(group);
   const details = element('details', undefined, 'shipment-card'); details.dataset.key = group.key;
   details.dataset.invoiceState = invoiceState(group.invoiceState); details.open = open;
   details.classList.toggle('is-complete', complete || mixedFinished); details.classList.toggle('is-unprepared', Boolean(group.unprepared));
@@ -177,15 +187,18 @@ function renderGroup(group, open, view = 'confirmed') {
   const status = registered ? '' : group.needsAttention ? (view === 'confirmed' ? '출고 정보 확인이 필요합니다.' : '상품명 확인이 필요합니다. 상세 목록의 사유를 확인하세요.') : group.unprepared ? '상품명 정리가 필요합니다.'
     : complete ? '몰 송장 등록 확인 완료' : invoiceState(group.invoiceState) === 'pending' ? '송장 등록 확인 필요' : '';
   if (status) name.append(element('span', status, 'item-status'));
-  const dispatchLabels = registered && !completedDispatch ? dispatchStatusLabels(group) : [];
+  const dispatchLabels = registered && !completedDispatch ? dispatchStatusLabels({ ...group, additionalProduction: 0 }) : [];
   if (completedDispatch && group.shipments.every(shipment => shipment.dispatchDate && shipment.dispatchDate < selectedDate)) {
     dispatchLabels.push('이전 날짜 등록 · 당일 확인');
   }
   if (mixedFinished) dispatchLabels.push(`취소 ${count(group.canceledBoxCount)}상자`);
   if (dispatchLabels.length) name.append(element('span', dispatchLabels.join(' · '), 'item-status'));
-  if (hasReadyStock) {
+  if (showPackingQuantity) {
     const stockCounts = element('dl', undefined, 'stock-counts');
-    for (const [label, value] of [['전체 출고 개수', group.boxCount], ['기존 재고', group.readyStock]]) {
+    const metrics = [['전체 출고 개수', group.boxCount]];
+    if (hasReadyStock) metrics.push(['기존 재고', group.readyStock]);
+    if (hasAdditionalProduction) metrics.push(['추가 생산', group.additionalProduction]);
+    for (const [label, value] of metrics) {
       const metric = element('div');
       metric.append(element('dt', label), element('dd', count(value)));
       stockCounts.append(metric);
@@ -195,8 +208,8 @@ function renderGroup(group, open, view = 'confirmed') {
     name.append(element('small', '재고 입력', 'stock-entry-hint'));
   }
   const quantity = element('div', undefined, 'bundle-number');
-  const displayedQuantity = hasReadyStock ? group.packingBoxCount : completedDispatch ? completedCount : registered ? group.boxCount : group.count;
-  const displayedUnit = hasReadyStock ? '포장할 개수' : completedDispatch ? '출고 완료' : registered ? '상자' : preview ? '개' : '묶음';
+  const displayedQuantity = showPackingQuantity ? group.packingBoxCount : completedDispatch ? completedCount : registered ? group.boxCount : group.count;
+  const displayedUnit = showPackingQuantity ? '포장할 개수' : completedDispatch ? '출고 완료' : registered ? '상자' : preview ? '개' : '묶음';
   quantity.append(element('strong', count(displayedQuantity)), element('span', displayedUnit));
   const arrow = element('span', undefined, 'expand-arrow'); arrow.setAttribute('aria-hidden', 'true');
   summary.append(name, quantity, arrow); details.append(summary);
@@ -219,7 +232,7 @@ function renderGroup(group, open, view = 'confirmed') {
     const canceled = registered && shipment.dispatchState === 'canceled', hold = registered && shipment.dispatchState === 'hold';
     const carriedOver = registered && shipment.carriedOver;
     row.classList.toggle('is-carryover', Boolean(carriedOver));
-    row.classList.toggle('is-completed', registered && Boolean(shipment.completedAt));
+    row.classList.toggle('is-completed', registered && Boolean(shipment.completedAt) && !shipment.invoiceUnpacked);
     const data = [shipment.recipient || '미등록', shipment.phone || '미등록', shipment.neighborhood || '지역 정보 없음',
       shipment.channels?.join(' · ') || '—'];
     for (const value of data) row.insertCell().append(canceled ? element('s', value) : value);
@@ -231,6 +244,7 @@ function renderGroup(group, open, view = 'confirmed') {
       neighborhood.append(canceled ? element('s', data[2]) : data[2]); row.cells[0].append(neighborhood);
     }
     if (carriedOver) row.cells[0].append(element('small', '[미출고분]', 'dispatch-status'));
+    if (registered && shipment.invoiceUnpacked) row.cells[0].append(element('small', '송장 입력 · 미포장', 'dispatch-status'));
     if (registered && shipment.dispatchDate && shipment.dispatchDate !== selectedDate) {
       row.cells[0].append(element('small', `최초 등록 ${shipment.dispatchDate}`, 'dispatch-reason'));
     }
@@ -258,8 +272,14 @@ function renderGroup(group, open, view = 'confirmed') {
       if (shipment.note) row.cells[0].append(element('small', shipment.note, 'review-reason'));
     }
   }
-  if (canEnterStock) container.append(renderReadyStockEditor(group));
-  container.append(table); details.append(container); return details;
+  if (canEnterStock || canEnterProduction) {
+    const editors = element('div', undefined, 'packing-quantity-editors');
+    if (canEnterStock) editors.append(renderPackingEditor(group, readyStockEditor));
+    if (canEnterProduction) editors.append(renderPackingEditor(group, productionEditor));
+    container.append(editors);
+  }
+  if (group.shipments.length) container.append(table);
+  details.append(container); return details;
 }
 function renderBoard(data) {
   const sameScope = boardData?.date === data.date && boardData?.selectedBatchId === data.selectedBatchId
@@ -267,6 +287,7 @@ function renderBoard(data) {
   const open = sameScope ? new Set([...$('shipment-groups').querySelectorAll('details[open]')].map(node => node.dataset.key)) : new Set();
   const openRegistered = sameScope ? new Set([...$('registered-groups').querySelectorAll('details[open]')].map(node => node.dataset.key)) : new Set();
   const registered = data.fulfillment ?? data.registered, totalRegistered = registeredTotal(registered);
+  const additionalProduction = registered?.additionalProduction || 0;
   const registeredGroups = registered?.groups || [];
   const awaitingConfirmation = registered?.awaitingConfirmationBoxCount || 0;
   const waitingForConfirmation = awaitingConfirmation > 0;
@@ -281,7 +302,10 @@ function renderBoard(data) {
   $('bundle-count').textContent = count(data.summary.bundleCount);
   $('group-count').textContent = count(data.summary.groupCount);
   $('unprepared-count').textContent = count(data.summary.unpreparedCount);
-  if (!data.groups.length && registered?.completedBoxCount) {
+  if (!data.groups.length && registered?.invoiceUnpackedBoxCount) {
+    $('invoice-status').textContent = '송장 입력 · 미포장';
+    $('invoice-description').textContent = '';
+  } else if (!data.groups.length && registered?.completedBoxCount) {
     $('invoice-status').textContent = registered.completedBoxCount === totalRegistered && !waitingForConfirmation
       ? '모든 상자 출고 완료' : '일부 상자 출고 완료';
     $('invoice-description').textContent = '';
@@ -301,7 +325,7 @@ function renderBoard(data) {
   const groups = document.createDocumentFragment();
   for (const group of data.groups) groups.append(renderGroup(group, open.has(group.key)));
   $('shipment-groups').replaceChildren(groups);
-  $('registered-section').hidden = !totalRegistered && !waitingForConfirmation;
+  $('registered-section').hidden = !totalRegistered && !waitingForConfirmation && !additionalProduction;
   $('logen-export-button').hidden = !canDownloadLogen();
   $('check-cancellations-button').hidden = !allJobsSelected() || !canCheckCancellations();
   const dispatchLabels = dispatchStatusLabels(registered);
@@ -312,7 +336,7 @@ function renderBoard(data) {
   $('cancellation-checked-at').hidden = !checkedAt;
   $('cancellation-checked-at').textContent = checkedAt ? `최근 취소 확인 ${formatTime(checkedAt)}` : '';
   $('registered-groups').replaceChildren(...registeredGroups.map(group => renderGroup(group, openRegistered.has(group.key), 'registered')));
-  $('board-empty').hidden = Boolean(data.groups.length || totalRegistered);
+  $('board-empty').hidden = Boolean(data.groups.length || totalRegistered || additionalProduction);
   $('empty-title').textContent = waitingForConfirmation ? '포장할 출고 상자가 없습니다.'
     : data.batches.length ? '표시할 출고 묶음이 없습니다.' : '이 날짜에 저장된 작업이 없습니다.';
   $('empty-description').textContent = waitingForConfirmation ? '주문 수집 및 관리의 판매채널 등록 확인 대기 목록을 확인하세요.'
@@ -440,12 +464,12 @@ async function revertDispatch(shipment) {
   await loadBoard({ reloadCalendar: true,
     notice: `${label}의 상품 ${count(result.restoredQuantity)}개를 주문 수집 및 관리로 돌려보냈습니다.` });
 }
-async function saveReadyStock(group, quantity, feedback) {
+async function savePackingQuantity(group, editor, quantity, feedback) {
   if (busy || mode !== 'confirmed' || !allJobsSelected() || boardData?.date !== selectedDate) return;
   setBusy(true); feedback.hidden = true;
   let saved = false;
   try {
-    await api('/api/shipping/ready-stock', {
+    await api(`/api/shipping/${editor.path}`, {
       method: 'PUT', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ date: selectedDate, groupKey: group.key, quantity }),
     });
@@ -453,7 +477,7 @@ async function saveReadyStock(group, quantity, feedback) {
   } catch (error) {
     feedback.textContent = error.message; feedback.hidden = false;
   } finally { setBusy(false); }
-  if (saved) await loadBoard({ notice: quantity === null ? '기존 재고 입력을 지웠습니다.' : '기존 재고를 저장했습니다.' });
+  if (saved) await loadBoard({ notice: quantity === null ? `${editor.label} 입력을 지웠습니다.` : `${editor.label} 수량을 저장했습니다.` });
 }
 async function loadBoard({ reloadCalendar = false, notice = '' } = {}) {
   if (busy) return;
