@@ -52,6 +52,19 @@ function harness(initial = detail()) {
 const childrenWith = (node, tag) => [node, ...node.children.flatMap(child => childrenWith(child, tag))].filter(child => child.tagName === tag);
 const submit = h => h.nodes.get('invoice-action-form').onsubmit({ preventDefault() {} });
 
+test('송장 작업 카드는 파일 정보만 표시하고 해당 작업을 연다', () => {
+  const h = harness();
+  h.run(`const opened = []; loadRun = id => opened.push(id);
+    runs = [{ id: 7, fileCreatedAt: '2026-12-07T01:00:00Z', carrierName: '로젠택배',
+      files: [{ name: '로젠 출력완료.xlsx' }], registrationState: 'conflict', registrationSummary: { complete: 27, total: 28 } }];
+    renderHistory();`);
+  const [card] = childrenWith(h.nodes.get('run-list'), 'button');
+  assert.deepEqual(card.children.map(child => child.tagName), ['strong', 'small', 'small']);
+  assert.deepEqual(card.children.slice(1).map(child => child.textContent), ['로젠택배', '파일: 로젠 출력완료.xlsx']);
+  card.listeners.get('click')();
+  assert.deepEqual(h.plain('opened'), [7]);
+});
+
 test('저장한 원본의 재매칭은 첨부 없이 공용 API를 호출하고 새 작업을 연다', async () => {
   const prior = detail({ run: { id: 8, rematchAvailable: true } });
   const h = harness(prior), next = detail({ run: { id: 9, rematchAvailable: false } });

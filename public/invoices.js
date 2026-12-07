@@ -11,7 +11,6 @@ let dateCheckAvailable = false;
 const selectedBatches = new Map();
 const itemChanges = new Map(), issueChanges = new Map(), trackingChanges = new Map();
 const registrationLabels = { unchecked: '등록 미조회', pending: '등록 미확인', complete: '등록 확인 완료', conflict: '송장 불일치' };
-const historyRegistrationLabels = { unchecked: '네이버 등록 미조회', pending: '네이버 미등록', partial: '네이버 일부 등록', complete: '네이버 등록 확인 완료', conflict: '네이버 송장 확인 필요' };
 const outsideLabels = { external_registered: '네이버 등록 확인 완료', pending: '발송대기 · 파일 누락 가능성', canceled: '취소 확인', returned: '반품 확인', attention: '일부 등록·상태 확인 필요', unknown: '등록 여부 미확인', naver_not_applicable: '네이버 조회 대상 아님', exchange: '맞교환 · 별도 출고' };
 const salesChannelLabels = new Map([['naver', '네이버'], ['coupang', '쿠팡'], ['manual', '수동 주문'], ['kakao', '카카오']]);
 
@@ -300,9 +299,6 @@ function renderHistory() {
     button.setAttribute('aria-pressed', String(current?.run.id === run.id));
     button.append(element('strong', `파일 생성 ${formatTime(run.fileCreatedAt || run.generatedAt)}`), element('small', run.carrierName || '네이버'));
     for (const file of run.files || []) button.append(element('small', `파일: ${file.name}`));
-    const state = run.registrationState || 'unchecked';
-    button.append(element('span', historyRegistrationLabels[state] || '네이버 등록 확인 필요', `registration-badge ${state === 'complete' ? 'registered' : state}`));
-    if (run.registrationSummary?.total) button.append(element('small', `등록 확인 ${count(run.registrationSummary.complete)} / ${count(run.registrationSummary.total)}건`));
     button.addEventListener('click', () => { if (!busy && current?.run.id !== run.id && allowDiscard()) loadRun(run.id); });
     fragment.append(button);
   }
