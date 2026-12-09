@@ -71,7 +71,8 @@ main.board-layout { max-width: 1920px; margin: 0 auto; padding: 20px 28px; displ
 .registered-heading h2 { margin: 0; color: var(--navy); font-size: 16px; }
 .registered-info { display: grid; gap: 4px; }
 .registered-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 8px; }
-#registered-section { margin-bottom: 18px; }
+#registered-section, #awaiting-confirmation-section { margin-bottom: 18px; }
+#awaiting-confirmation-groups .shipment-card { background: #fffdfd; border-color: #dedfe5; }
 #updated-at { white-space: nowrap; font-variant-numeric: tabular-nums; }
 .shipment-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 560px), 1fr)); gap: 12px; align-items: start; }
 .shipment-card { border: 1px solid var(--board-rose-line); border-left: 4px solid #db91ac; border-radius: 12px; background: var(--board-rose); overflow: hidden; }
@@ -124,7 +125,14 @@ main.board-layout { max-width: 1920px; margin: 0 auto; padding: 20px 28px; displ
   white-space: nowrap; background: color-mix(in srgb, var(--pink) 18%, white); color: var(--navy);
 }
 .shipment-table .carryover-badge { margin-inline-start: 6px; }
-.shipment-table .dispatch-revert { padding-inline: 10px; font-size: 12px; white-space: nowrap; }
+.shipment-table :is(.dispatch-revert, .dispatch-confirm) { padding-inline: 10px; font-size: 12px; white-space: nowrap; }
+.shipment-table .dispatch-detail > button { margin-top: 6px; }
+.shipment-table .dispatch-tracking { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 7px; }
+.shipment-table .dispatch-tracking strong { font-variant-numeric: tabular-nums; }
+.shipment-table .dispatch-tracking small { color: var(--board-muted); }
+.shipment-table .dispatch-badge + .dispatch-tracking { margin-top: 4px; }
+.shipment-table .dispatch-feedback { display: block; margin-top: 4px; font-size: 11px; color: #805367; word-break: keep-all; }
+.shipment-table .dispatch-feedback:empty { display: none; }
 .shipment-table .is-completed td { background: #f0f0ef; }
 .shipment-table .is-hold td { background: #f9f0de; }
 .shipment-table .is-hold .dispatch-meta { color: #765923; }
@@ -176,7 +184,7 @@ html:fullscreen .bundle-number strong { font-size: 62px; }
   .shipment-table.has-dispatch-details :is(th, td):is(:nth-child(3), :nth-child(4)) { display: none; }
   .shipment-table.has-dispatch-details .dispatch-location { display: block; font-size: 11px; word-break: keep-all; }
   .shipment-table .dispatch-detail { width: min(34%, 154px); }
-  .shipment-table .dispatch-revert { padding-inline: 5px; font-size: 11px; }
+  .shipment-table :is(.dispatch-revert, .dispatch-confirm) { padding-inline: 5px; font-size: 11px; }
 }
 @media (max-width: 440px) {
   .board-sidebar { grid-template-columns: 1fr; }

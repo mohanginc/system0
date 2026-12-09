@@ -55,9 +55,10 @@ function message(text, error = false) {
 }
 function setBusy(value) {
   busy = value;
-  for (const control of document.querySelectorAll('.board-sidebar button, .board-modes button, #refresh-button, .registered-actions button, .dispatch-revert, .ready-stock-form fieldset')) control.disabled = value;
+  for (const control of document.querySelectorAll('.board-sidebar button, .board-modes button, #refresh-button, .registered-actions button, .dispatch-revert, .dispatch-confirm, .ready-stock-form fieldset')) control.disabled = value;
   $('shipment-groups').setAttribute('aria-busy', String(value));
   $('registered-groups').setAttribute('aria-busy', String(value));
+  $('awaiting-confirmation-groups').setAttribute('aria-busy', String(value));
   $('refresh-button').textContent = value ? (mode === 'new' ? '조회·상품명 정리 중…' : '조회 중…') : (mode === 'new' ? '갱신' : '새로고침');
 }
 async function api(url, options = {}) {
@@ -155,8 +156,33 @@ function renderPackingEditor(group, editor) {
   form.append(fields, feedback);
   return form;
 }
+function renderDispatchTracking(detail, shipment, ready) {
+  const trackingNumber = shipment.tracking?.number;
+  const hasSalesChannel = shipment.channels?.some(channel => channel !== '수동 주문' && channel !== '직접 교환');
+  if (trackingNumber) {
+    const tracking = element('div', undefined, 'dispatch-tracking');
+    tracking.append(element('strong', trackingNumber));
+    if (shipment.tracking.carrierName) tracking.append(element('small', shipment.tracking.carrierName));
+    detail.append(tracking);
+  }
+  if (shipment.completedAt) {
+    detail.append(element('small', hasSalesChannel ? '판매채널 송장 등록 완료' : '출고 완료', 'dispatch-meta'));
+  } else if (ready) {
+    const status = trackingNumber ? (hasSalesChannel ? '판매채널 등록 확인 대기' : '출고 확인 대기')
+      : shipment.tracking?.needsReview || shipment.invoiceUnpacked ? '송장 확인 필요' : '송장 연결 전';
+    detail.append(element('small', status, 'dispatch-meta'));
+  }
+  if (shipment.canCheckNaver || shipment.canComplete) {
+    const button = element('button', hasSalesChannel ? '등록 확인' : '출고 확인', 'dispatch-confirm');
+    button.type = 'button'; button.disabled = busy;
+    if (hasSalesChannel) button.setAttribute('aria-label', '판매채널 등록 확인');
+    const feedback = element('small', undefined, 'dispatch-feedback'); feedback.setAttribute('role', 'status');
+    button.addEventListener('click', () => confirmDispatchRegistration(shipment, hasSalesChannel, feedback));
+    detail.append(button, feedback);
+  }
+}
 function renderGroup(group, open, view = 'confirmed') {
-  const registered = view === 'registered', preview = view === 'new';
+  const awaiting = view === 'confirmation', registered = view === 'registered' || awaiting, preview = view === 'new';
   const canEnterStock = registered && group.boxCount > 0 && group.readyStock !== undefined;
   const canEnterProduction = registered && group.additionalProduction !== undefined;
   const hasReadyStock = canEnterStock && group.readyStock !== null;
@@ -211,27 +237,24 @@ function renderGroup(group, open, view = 'confirmed') {
     name.append(element('small', '재고 입력', 'stock-entry-hint'));
   }
   const quantity = element('div', undefined, 'bundle-number');
-  const displayedQuantity = showPackingQuantity ? group.packingBoxCount : completedDispatch ? completedCount : registered ? group.boxCount : group.count;
-  const displayedUnit = showPackingQuantity ? '포장할 개수' : completedDispatch ? '출고 완료' : registered ? '상자' : preview ? '개' : '묶음';
+  const displayedQuantity = awaiting ? registeredTotal(group)
+    : showPackingQuantity ? group.packingBoxCount : completedDispatch ? completedCount : registered ? group.boxCount : group.count;
+  const displayedUnit = awaiting ? '확인 대기' : showPackingQuantity ? '포장할 개수'
+    : completedDispatch ? '출고 완료' : registered ? '상자' : preview ? '개' : '묶음';
   quantity.append(element('strong', count(displayedQuantity)), element('span', displayedUnit));
   const arrow = element('span', undefined, 'expand-arrow'); arrow.setAttribute('aria-hidden', 'true');
   summary.append(name, quantity, arrow); details.append(summary);
   const container = element('div', undefined, 'shipment-details'), table = element('table', undefined, 'shipment-table');
   table.setAttribute('aria-label', `${group.name || '미정리 항목'} 상세 출고 목록`);
   const header = table.createTHead().insertRow();
-  const hasDispatchActions = registered && group.shipments.some(shipment => shipment.canRevertDispatch);
-  const hasDispatchStatus = registered && group.shipments.some(shipment => shipment.invoiceUnpacked || shipment.completedAt
-    || shipment.dispatchState === 'canceled' || shipment.dispatchState === 'hold');
-  const hasDispatchDetails = hasDispatchActions || hasDispatchStatus;
-  table.classList.toggle('has-dispatch-details', hasDispatchDetails);
+  table.classList.toggle('has-dispatch-details', registered);
   const headings = ['수취인', '전화번호', '동네', '판매채널'];
   if (preview) headings.push('수량');
   for (const label of headings) {
     const th = element('th', label); th.scope = 'col'; header.append(th);
   }
-  if (hasDispatchDetails) {
-    const label = hasDispatchStatus ? (hasDispatchActions ? '상태 · 작업' : '상태') : '작업';
-    const th = element('th', label, 'dispatch-detail'); th.scope = 'col'; header.append(th);
+  if (registered) {
+    const th = element('th', '송장 · 상태', 'dispatch-detail'); th.scope = 'col'; header.append(th);
   }
   const body = table.createTBody();
   for (const shipment of group.shipments) {
@@ -247,7 +270,7 @@ function renderGroup(group, open, view = 'confirmed') {
     if (registered && shipment.dispatchNumber) {
       recipient.append(element('small', `출고 상자 ${shipment.dispatchNumber}`, 'dispatch-meta'));
     }
-    if (hasDispatchDetails) {
+    if (registered) {
       const location = [data[2], data[3]].join(' · ');
       const contactDetails = element('small', undefined, 'dispatch-location');
       contactDetails.append(canceled ? element('s', location) : location);
@@ -256,13 +279,10 @@ function renderGroup(group, open, view = 'confirmed') {
     if (registered && shipment.dispatchDate && shipment.dispatchDate !== selectedDate) {
       recipient.append(element('small', `최초 등록 ${shipment.dispatchDate}`, 'dispatch-meta'));
     }
-    if (hasDispatchDetails) {
+    if (registered) {
       const detail = row.insertCell(); detail.className = 'dispatch-detail';
       if (shipment.invoiceUnpacked) detail.append(element('small', '송장 입력 · 미포장', 'dispatch-badge'));
-      if (shipment.completedAt) {
-        const hasSalesChannel = shipment.channels?.some(channel => channel !== '수동 주문' && channel !== '직접 교환');
-        detail.append(element('small', hasSalesChannel ? '판매채널 송장 등록 완료' : '출고 완료', 'dispatch-meta'));
-      }
+      renderDispatchTracking(detail, shipment, !canceled && !hold);
       if (canceled || hold) {
         row.classList.add(canceled ? 'is-canceled' : 'is-hold');
         detail.append(element('small', canceled ? shipment.dispatchReason || '취소 완료' : '보류', 'dispatch-status'));
@@ -294,10 +314,12 @@ function renderBoard(data) {
   const sameScope = boardData?.date === data.date && boardData?.selectedBatchId === data.selectedBatchId
     && boardData?.selectedRegisteredAt === data.selectedRegisteredAt;
   const open = sameScope ? new Set([...$('shipment-groups').querySelectorAll('details[open]')].map(node => node.dataset.key)) : new Set();
-  const openRegistered = sameScope ? new Set([...$('registered-groups').querySelectorAll('details[open]')].map(node => node.dataset.key)) : new Set();
+  const openRegistered = sameScope ? new Set([...document.querySelectorAll('#registered-groups details[open], #awaiting-confirmation-groups details[open]')]
+    .map(node => node.dataset.key)) : new Set();
   const registered = data.fulfillment ?? data.registered, totalRegistered = registeredTotal(registered);
   const additionalProduction = registered?.additionalProduction || 0;
   const registeredGroups = registered?.groups || [];
+  const awaitingGroups = registered?.awaitingConfirmationGroups || [];
   const awaitingConfirmation = registered?.awaitingConfirmationBoxCount || 0;
   const waitingForConfirmation = awaitingConfirmation > 0;
   const packingLabel = data.date === workDate() ? '포장 대상' : '출고 대상';
@@ -345,11 +367,11 @@ function renderBoard(data) {
   $('cancellation-checked-at').hidden = !checkedAt;
   $('cancellation-checked-at').textContent = checkedAt ? `최근 취소 확인 ${formatTime(checkedAt)}` : '';
   $('registered-groups').replaceChildren(...registeredGroups.map(group => renderGroup(group, openRegistered.has(group.key), 'registered')));
-  $('board-empty').hidden = Boolean(data.groups.length || totalRegistered || additionalProduction);
-  $('empty-title').textContent = waitingForConfirmation ? '포장할 출고 상자가 없습니다.'
-    : data.batches.length ? '표시할 출고 묶음이 없습니다.' : '이 날짜에 저장된 작업이 없습니다.';
-  $('empty-description').textContent = waitingForConfirmation ? '주문 수집 및 관리의 판매채널 등록 확인 대기 목록을 확인하세요.'
-    : data.batches.length ? '선택한 작업의 남아 있는 주문을 확인하세요.' : '달력에서 작업이 있는 날짜를 선택하세요.';
+  $('awaiting-confirmation-section').hidden = !awaitingGroups.length;
+  $('awaiting-confirmation-groups').replaceChildren(...awaitingGroups.map(group => renderGroup(group, openRegistered.has(group.key), 'confirmation')));
+  $('board-empty').hidden = Boolean(data.groups.length || totalRegistered || additionalProduction || waitingForConfirmation);
+  $('empty-title').textContent = data.batches.length ? '표시할 출고 묶음이 없습니다.' : '이 날짜에 저장된 작업이 없습니다.';
+  $('empty-description').textContent = data.batches.length ? '선택한 작업의 남아 있는 주문을 확인하세요.' : '달력에서 작업이 있는 날짜를 선택하세요.';
   $('updated-at').textContent = `${new Date().toLocaleTimeString('ko-KR', { timeZone: 'Asia/Seoul', hour: '2-digit', minute: '2-digit', hour12: false })} 조회`;
   renderJobs(data);
 }
@@ -369,6 +391,7 @@ function renderPreview(data) {
   $('updated-at').textContent = data ? `마지막 성공: ${formatTime(data.updatedAt)}` : '아직 조회하지 않음';
   $('board-notices').hidden = true;
   $('registered-section').hidden = true;
+  $('awaiting-confirmation-section').hidden = true;
   const groups = document.createDocumentFragment();
   for (const group of data?.groups || []) groups.append(renderGroup(group, open.has(group.key), 'new'));
   $('shipment-groups').replaceChildren(groups);
@@ -472,6 +495,38 @@ async function revertDispatch(shipment) {
   const label = result.dispatchNumber ? `출고 상자 ${result.dispatchNumber}` : '선택한 출고 상자';
   await loadBoard({ reloadCalendar: true,
     notice: `${label}의 상품 ${count(result.restoredQuantity)}개를 주문 수집 및 관리로 돌려보냈습니다.` });
+}
+async function confirmDispatchRegistration(shipment, hasSalesChannel, feedback) {
+  if (busy || mode !== 'confirmed') return;
+  const boxLabel = `출고 상자 ${shipment.dispatchNumber || shipment.boxId}`;
+  const trackingNumber = shipment.tracking.number;
+  if (shipment.canComplete) {
+    const prompt = hasSalesChannel
+      ? `${boxLabel}의 송장 ${trackingNumber}가 판매채널에 등록됐고 실제로 출고됐나요?`
+      : `${boxLabel}의 송장 ${trackingNumber}와 실제 출고를 확인했나요?`;
+    if (!window.confirm(prompt)) return;
+  }
+  setBusy(true); message('');
+  feedback.textContent = '확인 중…';
+  try {
+    if (shipment.canCheckNaver) {
+      const result = await api(`/api/dispatch-completion/${shipment.boxId}/naver-check`, { method: 'POST' });
+      if (!result.completed) {
+        feedback.textContent = result.reason || '네이버의 송장 등록 상태를 확인해 주세요.';
+        return;
+      }
+    } else {
+      await api('/api/dispatch-completion', {
+        method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ boxIds: [shipment.boxId], completed: true }),
+      });
+    }
+  } catch (error) {
+    feedback.textContent = error.name === 'TimeoutError' ? '응답이 늦어지고 있습니다. 새로고침해 결과를 확인해 주세요.' : error.message;
+    return;
+  } finally { setBusy(false); }
+  feedback.textContent = '';
+  await loadBoard({ notice: `${boxLabel} ${hasSalesChannel ? '판매채널 송장 등록 완료' : '출고 완료'}` });
 }
 async function savePackingQuantity(group, editor, quantity, feedback) {
   if (busy || mode !== 'confirmed' || !allJobsSelected() || boardData?.date !== selectedDate) return;

@@ -276,16 +276,15 @@ test('3일 출고 시나리오와 웹·디스코드 결과 비교', async t => {
     assert.deepEqual(board.packingNumbers, state.oldNumbers.slice().sort());
     const registeredExport = await entry.logen(d2.date, '09:20:00', 1);
     assert.deepEqual(sellerRows(registeredExport), sellerIds([d2.coupang[0]]));
-    state.linkedNumber = awaiting[0].number;
     return { status, awaiting, board, registeredExport };
   });
 
-  await step('테스트4 · D-1 신규 10건과 기존 6상자를 더하고 최초 날짜와 번호를 보존한다', async (entry, state) => {
+  await step('테스트4 · 송장 연결 상자는 원래 날짜의 확인 대기에 남고 기존 6상자만 이월한다', async (entry, state) => {
     assert.deepEqual(await entry.collect(d1), [8, 2]);
     const previousBoard = await entry.board(d2.date);
     assert.equal(previousBoard.completed, 13);
-    assert.equal(previousBoard.awaiting, 0);
-    assert.deepEqual(previousBoard.packingNumbers, [...state.oldNumbers, state.linkedNumber].sort());
+    assert.equal(previousBoard.awaiting, 1);
+    assert.deepEqual(previousBoard.packingNumbers, state.oldNumbers.slice().sort());
     await entry.register(d1, pids(preparedD1), '14:20:00');
     await entry.register(d1, pids(waitingD1), '14:21:00');
     const board = await entry.board(d1.date), status = await entry.status(d1.date);

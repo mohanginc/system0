@@ -155,9 +155,22 @@ test('테스트16 · 브라우저 송장 처리와 봇 보관본, 누락 상자�
   ]);
   assert.deepEqual(Buffer.from(reply.files[0].attachment), bytes);
 
+  await page.goto(baseUrl + `/shipping-board.html?date=${days.d2}`);
+  const pendingCard = page.locator('#awaiting-confirmation-groups .shipment-card');
+  await pendingCard.locator('summary').click();
+  const pendingDetail = pendingCard.getByRole('row')
+    .filter({ has: page.getByText(`출고 상자 ${included.dispatchNumber}`, { exact: true }) }).locator('.dispatch-detail');
+  await pendingDetail.getByText(included.trackingNumber, { exact: false }).waitFor();
+  await pendingDetail.getByText('판매채널 등록 확인 대기', { exact: true }).waitFor();
+  assert.equal(await pendingCard.getByText(`출고 상자 ${omitted.dispatchNumber}`, { exact: true }).count(), 0);
+
   registered.set(included.productOrderId, included.trackingNumber);
+  const checked = page.waitForResponse(response => response.url().endsWith(`/api/dispatch-completion/${included.id}/naver-check`)
+    && response.request().method() === 'POST');
+  await pendingDetail.getByRole('button', { name: '판매채널 등록 확인', exact: true }).click();
+  assert.equal((await checked).status(), 200);
+  await pendingCard.waitFor({ state: 'hidden' });
   await page.goto(baseUrl + '/?dispatch=pending');
-  await page.locator('.dispatch-completion-action').click();
   await page.getByText('등록 확인을 기다리는 상자가 없습니다.').waitFor();
   await page.goto(baseUrl + `/shipping-board.html?date=${days.d}`);
   const todayCards = page.locator('#registered-groups .shipment-card');
@@ -176,6 +189,62 @@ test('테스트16 · 브라우저 송장 처리와 봇 보관본, 누락 상자�
     assert.equal(result.boxes.find(box => box.id === omitted.id)?.tracking, undefined);
     return '판매채널에 등록된 상자와 송장이 없는 상자를 확인했습니다.';
   }]);
+});
+
+test('과거 출고보드에서 쿠팡 상자의 송장을 확인하고 등록 확인을 완료한다', {
+  skip: browserModule ? false : 'SYSTEM0_TEST_BROWSER_MODULE에 Playwright 모듈 경로를 지정하면 실행합니다.',
+}, async t => {
+  const { baseUrl, boxes: [naver], read, reads } = await prepare(t, 1);
+  const fullAddress = `${destination.baseAddress} ${destination.detailedAddress}`;
+  const coupangFile = workbook('가상 쿠팡 주문.xlsx', [
+    ['주문번호', '묶음배송번호', '옵션ID', '등록상품명', '구매수(수량)', '수취인이름', '수취인주소', '우편번호',
+      '수취인전화번호', '운송장번호', '출고일(발송일)'],
+    ['19104535100001', '100001', '200001', '가상 쿠팡 상품', 1, destination.name, fullAddress, destination.zipCode, destination.tel1, '', ''],
+  ]);
+  await read('/api/order-intake/coupang', multipart({ workDate: days.d2 }, [['file', coupangFile]]));
+  const packing = await read('/api/order-intake/packing');
+  const order = packing.orders.find(item => item.provider === 'coupang');
+  const { dispatchBoxes: [box] } = await read('/api/order-intake/dispatch', json('POST', {
+    expectedVersion: packing.version, boxIds: [], orderItemIds: [order.id],
+  }));
+  const coupang = { ...box, trackingNumber: '45689500901' };
+  await read(invoicePath + '/import', multipart({ sourceDate: days.d2, deliveryCompanyCode: 'KGB' },
+    [['courierFiles', labelsFor([naver, coupang])]]), 201);
+  t.mock.timers.setTime(dateAt(days.d, '00:30:00'));
+
+  const { chromium } = await import(browserModule);
+  const browser = await chromium.launch({ executablePath: process.env.SYSTEM0_TEST_CHROME_PATH || undefined });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1080, height: 960 } });
+  await page.clock.setFixedTime(new Date());
+  await page.goto(baseUrl + `/shipping-board.html?date=${days.d2}`);
+  const dispatchNumber = page.getByText(`출고 상자 ${coupang.dispatchNumber}`, { exact: true });
+  const pendingCard = page.locator('#awaiting-confirmation-groups .shipment-card').filter({ has: dispatchNumber });
+  await pendingCard.locator('summary').click();
+  const detail = pendingCard.locator('.dispatch-detail').filter({ hasText: coupang.trackingNumber });
+  await detail.getByText('판매채널 등록 확인 대기', { exact: true }).waitFor();
+  assert.equal(await page.locator('#bundle-count').textContent(), '0');
+  await page.setViewportSize({ width: 390, height: 960 });
+  assert.ok(await pendingCard.locator('.shipment-details').evaluate(details => details.scrollWidth <= details.clientWidth));
+  const lookupCount = reads.length;
+  page.once('dialog', dialog => dialog.accept());
+  const saved = page.waitForResponse(response => response.url().endsWith('/api/dispatch-completion')
+    && response.request().method() === 'PATCH');
+  await detail.getByRole('button', { name: '판매채널 등록 확인', exact: true }).click();
+  const response = await saved;
+  assert.equal(response.status(), 200);
+  assert.deepEqual(response.request().postDataJSON().boxIds, [coupang.id]);
+  assert.equal(reads.length, lookupCount);
+  await pendingCard.waitFor({ state: 'hidden' });
+  const completed = page.locator('#registered-groups .shipment-card').filter({ has: dispatchNumber });
+  await completed.locator('summary').waitFor();
+  if (await completed.getAttribute('open') === null) await completed.locator('summary').click();
+  const completedDetail = completed.locator('.dispatch-detail').filter({ hasText: coupang.trackingNumber });
+  await completedDetail.getByText('판매채널 송장 등록 완료', { exact: true }).waitFor();
+  assert.equal(await completedDetail.getByRole('button', { name: '판매채널 등록 확인', exact: true }).count(), 0);
+  const confirmed = (await read(`/api/dispatch-completion?date=${days.d2}`)).boxes.find(entry => entry.id === coupang.id);
+  assert.equal(confirmed.completionSource, 'manual');
+  assert.equal(confirmed.tracking.number, coupang.trackingNumber);
 });
 
 test('완료와 취소로 처리된 출고 상자는 상태별 수량을 표시한다', {
