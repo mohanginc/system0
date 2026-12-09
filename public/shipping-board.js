@@ -58,7 +58,6 @@ function setBusy(value) {
   for (const control of document.querySelectorAll('.board-sidebar button, .board-modes button, #refresh-button, .registered-actions button, .dispatch-revert, .dispatch-confirm, .ready-stock-form fieldset')) control.disabled = value;
   $('shipment-groups').setAttribute('aria-busy', String(value));
   $('registered-groups').setAttribute('aria-busy', String(value));
-  $('awaiting-confirmation-groups').setAttribute('aria-busy', String(value));
   $('refresh-button').textContent = value ? (mode === 'new' ? '조회·상품명 정리 중…' : '조회 중…') : (mode === 'new' ? '갱신' : '새로고침');
 }
 async function api(url, options = {}) {
@@ -182,11 +181,12 @@ function renderDispatchTracking(detail, shipment, ready) {
   }
 }
 function renderGroup(group, open, view = 'confirmed') {
-  const awaiting = view === 'confirmation', registered = view === 'registered' || awaiting, preview = view === 'new';
+  const registered = view === 'registered', preview = view === 'new';
   const canEnterStock = registered && group.boxCount > 0 && group.readyStock !== undefined;
   const canEnterProduction = registered && group.additionalProduction !== undefined;
   const hasReadyStock = canEnterStock && group.readyStock !== null;
   const hasAdditionalProduction = canEnterProduction && group.additionalProduction > 0;
+  const awaiting = registered && group.awaitingConfirmationBoxCount > 0 && !group.boxCount && !hasAdditionalProduction;
   const showPackingQuantity = hasReadyStock || hasAdditionalProduction;
   const complete = registered ? !group.invoiceUnpackedBoxCount && !hasAdditionalProduction
     && group.completedBoxCount > 0 && group.completedBoxCount === registeredTotal(group)
@@ -202,6 +202,7 @@ function renderGroup(group, open, view = 'confirmed') {
   details.classList.toggle('is-complete', complete || mixedFinished); details.classList.toggle('is-unprepared', Boolean(group.unprepared));
   details.classList.toggle('is-attention', Boolean(group.needsAttention));
   details.classList.toggle('is-canceled', allCanceled);
+  details.classList.toggle('is-awaiting-confirmation', awaiting);
   const summary = element('summary'), name = element('div', undefined, 'shipment-name');
   const title = element('h2'), titleText = group.name || '상품명 미정리';
   title.append(allCanceled ? element('s', titleText) : titleText);
@@ -216,7 +217,9 @@ function renderGroup(group, open, view = 'confirmed') {
   const status = registered ? '' : group.needsAttention ? (view === 'confirmed' ? '출고 정보 확인이 필요합니다.' : '상품명 확인이 필요합니다. 상세 목록의 사유를 확인하세요.') : group.unprepared ? '상품명 정리가 필요합니다.'
     : complete ? '몰 송장 등록 확인 완료' : invoiceState(group.invoiceState) === 'pending' ? '송장 등록 확인 필요' : '';
   if (status) name.append(element('span', status, 'item-status'));
-  const dispatchLabels = registered && !completedDispatch ? dispatchStatusLabels({ ...group, additionalProduction: 0 }, group.shipments) : [];
+  const dispatchLabels = registered && !completedDispatch ? dispatchStatusLabels({ ...group,
+    additionalProduction: 0, awaitingConfirmationBoxCount: awaiting ? 0 : group.awaitingConfirmationBoxCount,
+  }, group.shipments) : [];
   if (completedDispatch && group.shipments.every(shipment => shipment.dispatchDate && shipment.dispatchDate < selectedDate)) {
     dispatchLabels.push('이전 날짜 등록 · 당일 확인');
   }
@@ -237,7 +240,7 @@ function renderGroup(group, open, view = 'confirmed') {
     name.append(element('small', '재고 입력', 'stock-entry-hint'));
   }
   const quantity = element('div', undefined, 'bundle-number');
-  const displayedQuantity = awaiting ? registeredTotal(group)
+  const displayedQuantity = awaiting ? group.awaitingConfirmationBoxCount
     : showPackingQuantity ? group.packingBoxCount : completedDispatch ? completedCount : registered ? group.boxCount : group.count;
   const displayedUnit = awaiting ? '확인 대기' : showPackingQuantity ? '포장할 개수'
     : completedDispatch ? '출고 완료' : registered ? '상자' : preview ? '개' : '묶음';
@@ -262,6 +265,7 @@ function renderGroup(group, open, view = 'confirmed') {
     const canceled = registered && shipment.dispatchState === 'canceled', hold = registered && shipment.dispatchState === 'hold';
     const carriedOver = registered && shipment.carriedOver;
     row.classList.toggle('is-completed', registered && Boolean(shipment.completedAt) && !shipment.invoiceUnpacked);
+    row.classList.toggle('is-awaiting-confirmation', registered && Boolean(shipment.awaitingConfirmation));
     const data = [shipment.recipient || '미등록', shipment.phone || '미등록', shipment.neighborhood || '지역 정보 없음',
       shipment.channels?.join(' · ') || '—'];
     for (const value of data) row.insertCell().append(canceled ? element('s', value) : value);
@@ -310,16 +314,32 @@ function renderGroup(group, open, view = 'confirmed') {
   if (group.shipments.length) container.append(table);
   details.append(container); return details;
 }
+function registeredDisplayGroups(registered) {
+  const packingGroups = registered?.groups || [];
+  const confirmationGroups = registered?.awaitingConfirmationGroups || [];
+  if (!confirmationGroups.length) return packingGroups;
+  const groups = new Map(packingGroups.map(group => [group.key, group]));
+  for (const confirmation of confirmationGroups) {
+    const packing = groups.get(confirmation.key);
+    const awaitingShipments = confirmation.shipments.map(shipment => ({ ...shipment, awaitingConfirmation: true }));
+    groups.set(confirmation.key, {
+      ...(packing || confirmation),
+      shipments: [...(packing?.shipments || []), ...awaitingShipments].sort((a, b) => a.boxId - b.boxId),
+      totalBoxCount: registeredTotal(packing) + registeredTotal(confirmation),
+      awaitingConfirmationBoxCount: awaitingShipments.length,
+    });
+  }
+  const openCount = group => group.boxCount + (group.awaitingConfirmationBoxCount || 0);
+  return [...groups.values()].sort((a, b) => openCount(b) - openCount(a) || b.quantity - a.quantity || a.name.localeCompare(b.name, 'ko'));
+}
 function renderBoard(data) {
   const sameScope = boardData?.date === data.date && boardData?.selectedBatchId === data.selectedBatchId
     && boardData?.selectedRegisteredAt === data.selectedRegisteredAt;
   const open = sameScope ? new Set([...$('shipment-groups').querySelectorAll('details[open]')].map(node => node.dataset.key)) : new Set();
-  const openRegistered = sameScope ? new Set([...document.querySelectorAll('#registered-groups details[open], #awaiting-confirmation-groups details[open]')]
-    .map(node => node.dataset.key)) : new Set();
+  const openRegistered = sameScope ? new Set([...$('registered-groups').querySelectorAll('details[open]')].map(node => node.dataset.key)) : new Set();
   const registered = data.fulfillment ?? data.registered, totalRegistered = registeredTotal(registered);
   const additionalProduction = registered?.additionalProduction || 0;
-  const registeredGroups = registered?.groups || [];
-  const awaitingGroups = registered?.awaitingConfirmationGroups || [];
+  const registeredGroups = registeredDisplayGroups(registered);
   const awaitingConfirmation = registered?.awaitingConfirmationBoxCount || 0;
   const waitingForConfirmation = awaitingConfirmation > 0;
   const packingLabel = data.date === workDate() ? '포장 대상' : '출고 대상';
@@ -367,8 +387,6 @@ function renderBoard(data) {
   $('cancellation-checked-at').hidden = !checkedAt;
   $('cancellation-checked-at').textContent = checkedAt ? `최근 취소 확인 ${formatTime(checkedAt)}` : '';
   $('registered-groups').replaceChildren(...registeredGroups.map(group => renderGroup(group, openRegistered.has(group.key), 'registered')));
-  $('awaiting-confirmation-section').hidden = !awaitingGroups.length;
-  $('awaiting-confirmation-groups').replaceChildren(...awaitingGroups.map(group => renderGroup(group, openRegistered.has(group.key), 'confirmation')));
   $('board-empty').hidden = Boolean(data.groups.length || totalRegistered || additionalProduction || waitingForConfirmation);
   $('empty-title').textContent = data.batches.length ? '표시할 출고 묶음이 없습니다.' : '이 날짜에 저장된 작업이 없습니다.';
   $('empty-description').textContent = data.batches.length ? '선택한 작업의 남아 있는 주문을 확인하세요.' : '달력에서 작업이 있는 날짜를 선택하세요.';
@@ -391,7 +409,6 @@ function renderPreview(data) {
   $('updated-at').textContent = data ? `마지막 성공: ${formatTime(data.updatedAt)}` : '아직 조회하지 않음';
   $('board-notices').hidden = true;
   $('registered-section').hidden = true;
-  $('awaiting-confirmation-section').hidden = true;
   const groups = document.createDocumentFragment();
   for (const group of data?.groups || []) groups.append(renderGroup(group, open.has(group.key), 'new'));
   $('shipment-groups').replaceChildren(groups);

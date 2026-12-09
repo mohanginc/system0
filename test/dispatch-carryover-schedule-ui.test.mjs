@@ -18,9 +18,9 @@ function labelsFor(boxes) {
   ]);
 }
 
-async function prepare(t, count) {
+async function prepare(t, count, orderOverrides) {
   t.mock.timers.enable({ apis: ['Date'], now: dateAt(days.d2, '00:00:00') });
-  const orders = Array.from({ length: count }, (_, index) => naverOrder(index + 1));
+  const orders = Array.from({ length: count }, (_, index) => naverOrder(index + 1, orderOverrides));
   const registered = new Map(), lookupFailures = new Set(), reads = [];
   const naver = {
     async listNewOrders() { return { orders }; },
@@ -102,7 +102,7 @@ const browserModule = process.env.SYSTEM0_TEST_BROWSER_MODULE;
 test('테스트16 · 브라우저 송장 처리와 봇 보관본, 누락 상자의 작업 목록을 비교한다', {
   skip: browserModule ? false : 'SYSTEM0_TEST_BROWSER_MODULE에 Playwright 모듈 경로를 지정하면 실행합니다.',
 }, async t => {
-  const { baseUrl, boxes, bot, read, registered } = await prepare(t, 2);
+  const { baseUrl, boxes, bot, read, registered } = await prepare(t, 2, { productName: '같은 가상 상품' });
   const [included, omitted] = boxes;
   const file = labelsFor([included]);
   t.mock.timers.setTime(dateAt(days.d, '00:30:00'));
@@ -156,20 +156,42 @@ test('테스트16 · 브라우저 송장 처리와 봇 보관본, 누락 상자�
   assert.deepEqual(Buffer.from(reply.files[0].attachment), bytes);
 
   await page.goto(baseUrl + `/shipping-board.html?date=${days.d2}`);
-  const pendingCard = page.locator('#awaiting-confirmation-groups .shipment-card');
-  await pendingCard.locator('summary').click();
-  const pendingDetail = pendingCard.getByRole('row')
-    .filter({ has: page.getByText(`출고 상자 ${included.dispatchNumber}`, { exact: true }) }).locator('.dispatch-detail');
+  const card = page.locator('#registered-groups .shipment-card');
+  await card.locator('summary').click();
+  const pendingRow = card.locator('tbody tr').nth(0);
+  const packingRow = card.locator('tbody tr').nth(1);
+  await packingRow.getByText(`출고 상자 ${omitted.dispatchNumber}`, { exact: true }).waitFor();
+  await pendingRow.getByText(`출고 상자 ${included.dispatchNumber}`, { exact: true }).waitFor();
+  const pendingDetail = pendingRow.locator('.dispatch-detail');
   await pendingDetail.getByText(included.trackingNumber, { exact: false }).waitFor();
   await pendingDetail.getByText('판매채널 등록 확인 대기', { exact: true }).waitFor();
-  assert.equal(await pendingCard.getByText(`출고 상자 ${omitted.dispatchNumber}`, { exact: true }).count(), 0);
+  assert.equal(await card.count(), 1);
+  assert.equal(await page.locator('#awaiting-confirmation-groups').count(), 0);
+  assert.doesNotMatch(await card.getAttribute('class'), /\bis-awaiting-confirmation\b/);
+  assert.doesNotMatch(await packingRow.getAttribute('class') ?? '', /\bis-awaiting-confirmation\b/);
+  assert.match(await pendingRow.getAttribute('class'), /\bis-awaiting-confirmation\b/);
+  const rowColor = row => row.locator('td').first().evaluate(cell => getComputedStyle(cell).backgroundColor);
+  assert.equal(await rowColor(pendingRow), 'rgb(255, 255, 255)');
+  assert.notEqual(await rowColor(packingRow), await rowColor(pendingRow));
+  assert.equal(await packingRow.getByRole('button', { name: '판매채널 등록 확인', exact: true }).count(), 0);
+  assert.equal(await card.locator('.item-status').textContent(), '판매채널 등록 확인 대기 1상자');
+  assert.equal(await card.locator('.bundle-number strong').textContent(), '1');
+  assert.equal(await page.locator('#bundle-count').textContent(), '1');
+  const cardKey = await card.getAttribute('data-key');
 
   registered.set(included.productOrderId, included.trackingNumber);
   const checked = page.waitForResponse(response => response.url().endsWith(`/api/dispatch-completion/${included.id}/naver-check`)
     && response.request().method() === 'POST');
   await pendingDetail.getByRole('button', { name: '판매채널 등록 확인', exact: true }).click();
   assert.equal((await checked).status(), 200);
-  await pendingCard.waitFor({ state: 'hidden' });
+  await pendingRow.locator('.dispatch-detail').getByText('판매채널 송장 등록 완료', { exact: true }).waitFor();
+  assert.ok(await pendingRow.getByText(`출고 상자 ${included.dispatchNumber}`, { exact: true }).isVisible());
+  assert.ok(await packingRow.getByText(`출고 상자 ${omitted.dispatchNumber}`, { exact: true }).isVisible());
+  assert.doesNotMatch(await pendingRow.getAttribute('class'), /\bis-awaiting-confirmation\b/);
+  assert.equal(await pendingRow.getByRole('button', { name: '판매채널 등록 확인', exact: true }).count(), 0);
+  assert.equal(await card.getAttribute('data-key'), cardKey);
+  assert.equal(await card.locator('.bundle-number strong').textContent(), '1');
+  assert.equal(await page.locator('#bundle-count').textContent(), '1');
   await page.goto(baseUrl + '/?dispatch=pending');
   await page.getByText('등록 확인을 기다리는 상자가 없습니다.').waitFor();
   await page.goto(baseUrl + `/shipping-board.html?date=${days.d}`);
@@ -179,11 +201,6 @@ test('테스트16 · 브라우저 송장 처리와 봇 보관본, 누락 상자�
   assert.equal(await todayCards.filter({ hasText: `출고 상자 ${included.dispatchNumber}` }).count(), 0);
   assert.equal(await page.locator('#bundle-count').textContent(), '1');
 
-  await page.goto(baseUrl + `/shipping-board.html?date=${days.d2}`);
-  const completed = page.locator('#registered-groups .shipment-card.is-complete .bundle-number');
-  await completed.waitFor();
-  assert.equal(await completed.locator('strong').textContent(), '1');
-  assert.equal(await completed.locator('span').textContent(), '출고 완료');
   await bot('12월 3일 작업에서 판매채널 등록 확인이 끝난 상자를 확인해줘.', [boxesTool(days.d2), result => {
     assert.ok(result.boxes.find(box => box.id === included.id)?.completedAt);
     assert.equal(result.boxes.find(box => box.id === omitted.id)?.tracking, undefined);
@@ -219,13 +236,17 @@ test('과거 출고보드에서 쿠팡 상자의 송장을 확인하고 등록 �
   await page.clock.setFixedTime(new Date());
   await page.goto(baseUrl + `/shipping-board.html?date=${days.d2}`);
   const dispatchNumber = page.getByText(`출고 상자 ${coupang.dispatchNumber}`, { exact: true });
-  const pendingCard = page.locator('#awaiting-confirmation-groups .shipment-card').filter({ has: dispatchNumber });
-  await pendingCard.locator('summary').click();
-  const detail = pendingCard.locator('.dispatch-detail').filter({ hasText: coupang.trackingNumber });
+  const card = page.locator('#registered-groups .shipment-card').filter({ has: dispatchNumber });
+  await card.locator('summary').click();
+  const row = card.getByRole('row').filter({ has: dispatchNumber });
+  const detail = row.locator('.dispatch-detail').filter({ hasText: coupang.trackingNumber });
   await detail.getByText('판매채널 등록 확인 대기', { exact: true }).waitFor();
+  assert.match(await card.getAttribute('class'), /\bis-awaiting-confirmation\b/);
+  assert.match(await row.getAttribute('class'), /\bis-awaiting-confirmation\b/);
+  const cardKey = await card.getAttribute('data-key');
   assert.equal(await page.locator('#bundle-count').textContent(), '0');
   await page.setViewportSize({ width: 390, height: 960 });
-  assert.ok(await pendingCard.locator('.shipment-details').evaluate(details => details.scrollWidth <= details.clientWidth));
+  assert.ok(await card.locator('.shipment-details').evaluate(details => details.scrollWidth <= details.clientWidth));
   const lookupCount = reads.length;
   page.once('dialog', dialog => dialog.accept());
   const saved = page.waitForResponse(response => response.url().endsWith('/api/dispatch-completion')
@@ -235,13 +256,12 @@ test('과거 출고보드에서 쿠팡 상자의 송장을 확인하고 등록 �
   assert.equal(response.status(), 200);
   assert.deepEqual(response.request().postDataJSON().boxIds, [coupang.id]);
   assert.equal(reads.length, lookupCount);
-  await pendingCard.waitFor({ state: 'hidden' });
-  const completed = page.locator('#registered-groups .shipment-card').filter({ has: dispatchNumber });
-  await completed.locator('summary').waitFor();
-  if (await completed.getAttribute('open') === null) await completed.locator('summary').click();
-  const completedDetail = completed.locator('.dispatch-detail').filter({ hasText: coupang.trackingNumber });
-  await completedDetail.getByText('판매채널 송장 등록 완료', { exact: true }).waitFor();
-  assert.equal(await completedDetail.getByRole('button', { name: '판매채널 등록 확인', exact: true }).count(), 0);
+  await detail.getByText('판매채널 송장 등록 완료', { exact: true }).waitFor();
+  assert.equal(await card.getAttribute('data-key'), cardKey);
+  assert.doesNotMatch(await card.getAttribute('class'), /\bis-awaiting-confirmation\b/);
+  assert.match(await card.getAttribute('class'), /\bis-complete\b/);
+  assert.equal(await detail.getByRole('button', { name: '판매채널 등록 확인', exact: true }).count(), 0);
+  assert.equal(await page.locator('#bundle-count').textContent(), '0');
   const confirmed = (await read(`/api/dispatch-completion?date=${days.d2}`)).boxes.find(entry => entry.id === coupang.id);
   assert.equal(confirmed.completionSource, 'manual');
   assert.equal(confirmed.tracking.number, coupang.trackingNumber);

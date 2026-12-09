@@ -71,8 +71,7 @@ main.board-layout { max-width: 1920px; margin: 0 auto; padding: 20px 28px; displ
 .registered-heading h2 { margin: 0; color: var(--navy); font-size: 16px; }
 .registered-info { display: grid; gap: 4px; }
 .registered-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 8px; }
-#registered-section, #awaiting-confirmation-section { margin-bottom: 18px; }
-#awaiting-confirmation-groups .shipment-card { background: #fffdfd; border-color: #dedfe5; }
+#registered-section { margin-bottom: 18px; }
 #updated-at { white-space: nowrap; font-variant-numeric: tabular-nums; }
 .shipment-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 560px), 1fr)); gap: 12px; align-items: start; }
 .shipment-card { border: 1px solid var(--board-rose-line); border-left: 4px solid #db91ac; border-radius: 12px; background: var(--board-rose); overflow: hidden; }
@@ -94,6 +93,8 @@ main.board-layout { max-width: 1920px; margin: 0 auto; padding: 20px 28px; displ
 .expand-arrow { flex-shrink: 0; width: 9px; height: 9px; border: solid #886378; border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); margin: -5px 0 0 4px; }
 .shipment-card[open] .expand-arrow { transform: rotate(225deg); margin-top: 5px; }
 .shipment-card[open] summary { border-bottom: 1px solid var(--board-rose-line); }
+.shipment-card.is-awaiting-confirmation { background: #fffdfd; border-color: #dedfe5; }
+.shipment-card.is-awaiting-confirmation[open] summary { border-color: #dedfe5; }
 .shipment-details { background: #fffdfd; overflow-x: auto; container-type: inline-size; }
 .packing-quantity-editors { display: flex; flex-wrap: wrap; align-items: start; gap: 8px 20px; padding: 10px 18px; border-bottom: 1px solid #ece7e9; }
 .ready-stock-form { min-width: 0; }
@@ -134,6 +135,7 @@ main.board-layout { max-width: 1920px; margin: 0 auto; padding: 20px 28px; displ
 .shipment-table .dispatch-feedback { display: block; margin-top: 4px; font-size: 11px; color: #805367; word-break: keep-all; }
 .shipment-table .dispatch-feedback:empty { display: none; }
 .shipment-table .is-completed td { background: #f0f0ef; }
+.shipment-table .is-awaiting-confirmation td { background: #fff; }
 .shipment-table .is-hold td { background: #f9f0de; }
 .shipment-table .is-hold .dispatch-meta { color: #765923; }
 .shipment-card.is-canceled { background: #f0f0ef; border-color: #d9dbde; border-left-color: #a6aab2; }
