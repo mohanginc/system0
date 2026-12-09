@@ -132,7 +132,6 @@ API는 로컬 주소에서 호출하며, 오류는 `{ "error": "안내 문구" }
 | `DELETE /api/batches/:id` | 작업 삭제 표시. `{ deleted: true }` 응답 |
 | `DELETE /api/batches/:id/rows` | `{ rowIds: [...] }`로 주문 행 즉시 삭제 표시. 남은 작업 상세 응답, 기존 API 호환 유지 |
 | `GET /api/batches/:id/export?kind=orders` | 상품명 교체 주문 파일. `kind=names`는 검수용 목록 |
-| `POST /api/backup` | 원본·검수 내용·이력을 포함한 일관된 SQLite 백업 다운로드 |
 
 PATCH의 `deletedRowIds`는 생략할 수 있어 기존 수정 요청도 그대로 동작합니다. 삭제만 저장할 때는 `changes: []`와 삭제할 행 번호를 보냅니다. 수정과 삭제는 한 트랜잭션으로 반영하며, 같은 행을 수정·삭제에 동시에 넣거나 일부 변경이 잘못되면 전체 저장을 취소합니다. 화면의 항목 삭제는 이 PATCH를 사용합니다.
 

@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, readdirSync, mkdtempSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { readFileSync, readdirSync, mkdtempSync, rmSync, existsSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
@@ -324,9 +326,13 @@ test('API: 한글 업로드·선택 변환·진행 중 충돌 방지·외부 요
   assert.equal(invalidHostStatus, 403);
   assert.equal((await fetch(`${base}/.env`)).status, 404);
   const backupResponse = await fetch(`${base}/api/backup`, { method: 'POST' });
-  assert.equal(backupResponse.status, 200);
-  const backupPath = path.join(temp, 'restore.sqlite');
-  writeFileSync(backupPath, Buffer.from(await backupResponse.arrayBuffer()));
+  assert.equal(backupResponse.status, 404);
+  assert.equal(backupResponse.headers.get('content-disposition'), null);
+  assert.match(backupResponse.headers.get('content-type'), /application\/json/);
+  const page = await (await fetch(`${base}/product-names`)).text();
+  assert.doesNotMatch(page, /backup-button/);
+  const backupPath = execFileSync(process.execPath, [fileURLToPath(new URL('../lib/backup.mjs', import.meta.url)),
+    path.join(temp, 'data.sqlite'), temp], { encoding: 'utf8' }).trim();
   const restored = openDatabase(backupPath);
   try {
     assert.equal(batchDetail(restored, id).rows[0].cleanedName, '정리 새싹 쿠션');

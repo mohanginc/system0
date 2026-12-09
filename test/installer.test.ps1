@@ -104,7 +104,7 @@ try {
     const exported = XLSX.read(bytes, { type: 'buffer' });
     const expected = raw.map(row => [...row]); expected[1][1] = expected[2][1] = '직원 검수 테스트 제목';
     assert.deepEqual(XLSX.utils.sheet_to_json(exported.Sheets['주문'], { header: 1 }), expected);
-    assert.ok((await (await api('/api/backup', { method: 'POST' })).arrayBuffer()).byteLength > 1000);
+    assert.equal((await fetch(url + '/api/backup', { method: 'POST' })).status, 404);
   } else if (mode === 'verify') {
     const batches = (await (await api('/api/batches')).json()).batches; assert.equal(batches.length, 1);
     const rows = (await (await api(`/api/batches/${batches[0].id}`)).json()).rows; assert.equal(rows.length, 2);

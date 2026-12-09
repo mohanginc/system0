@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { backup } from 'node:sqlite';
 import os from 'node:os';
 import path from 'node:path';
 import * as XLSX from 'xlsx';
@@ -84,10 +85,9 @@ test('관리한 상품과 연결은 백업 복구·재시작 후에도 남고 �
   const { db, request } = await boot(t), initial = source(db, [unknown]);
   await request('/api/products', json({ barcode: newBarcode, name: '보존할 가상 상품' }));
   assert.equal((await request('/api/products/aliases', json({ name: unknown, barcode: newBarcode }))).status, 200);
-  const backup = await request('/api/backup', { method: 'POST' }); assert.equal(backup.status, 200);
   const directory = mkdtempSync(path.join(os.tmpdir(), 'system0-products-')), filename = path.join(directory, 'backup.sqlite');
   t.after(() => rmSync(directory, { recursive: true, force: true }));
-  writeFileSync(filename, Buffer.from(await backup.arrayBuffer()));
+  await backup(db, filename);
   const before = sourceState(db); let restored = openDatabase(filename);
   assert.equal(sourceState(restored), before); assert.equal(batchDetail(restored, initial.batch.id).rows[0].skuBarcode, newBarcode);
   assert.equal(restored.prepare('SELECT name FROM sku_products WHERE barcode=?').get(newBarcode).name, '보존할 가상 상품');

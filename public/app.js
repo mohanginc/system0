@@ -365,11 +365,6 @@ $('export-button').addEventListener('click', async () => {
   try { await download(`/api/batches/${current.batch.id}/export?kind=${$('export-kind').value}`, {}, $('export-kind').value === 'names' ? '상품명목록.xlsx' : '정리된주문.xlsx'); message('엑셀 파일을 다운로드했습니다.'); }
   catch (error) { message(error.message, true); } finally { button.textContent = '엑셀 다운로드'; setBusy(false); }
 });
-$('backup-button').addEventListener('click', async () => {
-  setBusy(true); message('');
-  try { await download('/api/backup', { method: 'POST' }, 'system0-backup.sqlite'); message('데이터 백업본을 다운로드했습니다. 이 파일을 OneDrive 등에 보관하세요.'); }
-  catch (error) { message(error.message, true); } finally { setBusy(false); }
-});
 window.addEventListener('beforeunload', (event) => { if (hasChanges()) { event.preventDefault(); event.returnValue = ''; } });
 async function start() {
   setBusy(true);

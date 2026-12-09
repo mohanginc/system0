@@ -14,9 +14,9 @@ const { createApp } = await import('../server.mjs');
 const publicOrigin = 'https://system0.babestellar.com';
 const publicHost = 'system0.babestellar.com';
 
-async function startApp(t, origin = '') {
+async function startApp(t, origin = '', discordConfig = null) {
   const directory = mkdtempSync(path.join(os.tmpdir(), 'system0-origin-'));
-  const app = createApp({ databasePath: path.join(directory, 'test.sqlite'), client: null, naver: {}, publicOrigin: origin });
+  const app = createApp({ databasePath: path.join(directory, 'test.sqlite'), client: null, naver: {}, publicOrigin: origin, discordConfig });
   const server = await new Promise(resolve => { const listening = app.listen(0, '127.0.0.1', () => resolve(listening)); });
   t.after(async () => {
     await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
@@ -26,10 +26,11 @@ async function startApp(t, origin = '') {
   return { port: server.address().port, server };
 }
 
-function request(port, { method = 'GET', host = `127.0.0.1:${port}`, origin, headers = {} } = {}) {
+function request(port, { method = 'GET', host = `127.0.0.1:${port}`, origin, headers = {},
+  route = method === 'GET' ? '/api/status' : '/api/batches/1' } = {}) {
   return new Promise((resolve, reject) => {
     const outgoing = http.request({ hostname: '127.0.0.1', port, method,
-      path: method === 'GET' ? '/api/status' : '/api/batches/1',
+      path: route,
       headers: { Host: host, ...(origin === undefined ? {} : { Origin: origin }), ...headers } }, incoming => {
       let body = '';
       incoming.setEncoding('utf8');
@@ -40,6 +41,21 @@ function request(port, { method = 'GET', host = `127.0.0.1:${port}`, origin, hea
     outgoing.end();
   });
 }
+
+test('운영 웹과 내부 봇 모두 전체 SQLite 다운로드 경로가 없다', async t => {
+  const config = { guildId: '11111111111111111', channelIds: ['22222222222222222'], userIds: ['33333333333333333'],
+    secret: 'backup-route-test-secret-for-discord' };
+  const { port } = await startApp(t, publicOrigin, config);
+  const route = '/api/backup', method = 'POST';
+  const web = await request(port, { route, method, host: publicHost, origin: publicOrigin });
+  const bot = await request(port, { route, method, headers: { 'X-System0-Discord-Key': config.secret,
+    'X-System0-Discord-Guild': config.guildId, 'X-System0-Discord-Channel': config.channelIds[0],
+    'X-System0-Discord-Actor': config.userIds[0], 'X-System0-Discord-Trace': 'test-backup' } });
+  for (const response of [web, bot]) {
+    assert.equal(response.status, 404);
+    assert.equal(response.body.error, '지원하지 않는 API입니다.');
+  }
+});
 
 test('기본 설정은 localhost 접속·로컬 쓰기를 유지하고 외부 Host와 Origin은 거부한다', async t => {
   const { port, server } = await startApp(t);

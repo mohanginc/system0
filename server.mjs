@@ -1,12 +1,11 @@
 import express from 'express';
 import multer from 'multer';
 import OpenAI from 'openai';
-import { existsSync, rmSync, realpathSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { loadEnvFile } from 'node:process';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { randomUUID } from 'node:crypto';
 import { openDatabase, batchDetail, listBatches, deleteBatch, deleteRows } from './lib/database.mjs';
 import { importFiles, exportDownload } from './lib/excel.mjs';
 import { normalizeBatch, reviseRows } from './lib/naming.mjs';
@@ -814,16 +813,6 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
     if (!id) return;
     const output = await exportDownload(db, id, request.query.kind || 'orders');
     response.attachment(output.filename).type(output.contentType).send(output.buffer);
-  });
-  app.post('/api/backup', (_request, response) => {
-    const backup = path.join(os.tmpdir(), `system0-backup-${randomUUID()}.sqlite`);
-    try {
-      db.prepare('VACUUM INTO ?').run(backup);
-      response.download(backup, `system0-backup-${new Date().toISOString().slice(0, 10)}.sqlite`, () => rmSync(backup, { force: true }));
-    } catch {
-      rmSync(backup, { force: true });
-      response.status(500).json({ error: '백업 파일을 만들지 못했습니다. 저장 공간과 권한을 확인해 주세요.' });
-    }
   });
   app.use('/api', (_request, response) => response.status(404).json({ error: '지원하지 않는 API입니다.' }));
   const publicRoot = path.join(projectRoot, 'public');
