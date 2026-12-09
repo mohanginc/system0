@@ -206,6 +206,20 @@ test('원송장 행 없이 번호만 있는 재출력도 두 후보를 표시하
   assert.deepEqual(h.calls[0].body.choices, [{ key: group.key, trackingNumber: '001234567001', mode: 'replace', acknowledgeOriginal: true }]);
 });
 
+test('합포장 상자에 송장이 두 장이면 적용 송장만 고르고 기존 검토 저장 버튼으로 저장한다', async () => {
+  const group = reviewGroup({ kind: 'box_representative', replaceEligible: true, splitEligible: false, replacementEligible: false,
+    candidates: ['001234567001', '001234567002'].map(trackingNumber => ({ trackingNumber, valid: null, selectable: true })) });
+  const h = harness(detail({ trackingReview: { groups: [group], pendingCount: 1 } }));
+  const controls = h.run("trackingChoices({recipient:'모의 수취인',trackingNumbers:[]},current.items)").children[0];
+  const select = controls.children[0].children[0];
+  assert.deepEqual(Array.from(select.children.slice(1), option => [option.value, option.disabled]),
+    [['001234567001', false], ['001234567002', false]]);
+  assert.equal(childrenWith(controls, 'select').length, 1);
+  select.value = '001234567002'; select.listeners.get('change')();
+  await h.run('saveReview()');
+  assert.deepEqual(h.calls[0].body.choices, [{ key: group.key, trackingNumber: '001234567002', mode: 'replace' }]);
+});
+
 test('등록용 엑셀은 등록할 주문이 없으면 비활성화된다', () => {
   const group = reviewGroup({ kind: 'reprint_reference', mode: 'replace', needsSelection: false });
   const initial = detail({ run: { id: 8, generatedAt: '2026-11-23T00:53:00Z', savedFileAvailable: true },

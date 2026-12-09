@@ -484,7 +484,7 @@ function shipmentHistory(items, courierRows = []) {
 function saveTrackingDraft(group, fields) {
   const next = { trackingNumber: group.selectedTrackingNumber || '', mode: group.mode || '', ...trackingChanges.get(group.key), ...fields };
   const candidate = group.candidates.find(candidate => candidate.trackingNumber === next.trackingNumber);
-  if (group.kind === 'reprint_reference') {
+  if (group.kind === 'reprint_reference' || group.kind === 'box_representative') {
     next.mode = candidate?.selectable && group.replaceEligible ? 'replace' : '';
     if (!candidate?.referenceOnly || !next.acknowledgeOriginal) delete next.acknowledgeOriginal;
   } else if (next.mode === 'replace' && !candidate?.currentFile
@@ -509,9 +509,9 @@ function trackingChoices(order, linked) {
   }
   for (const group of groups) {
     const assignment = group.kind === 'assignment';
-    const reference = group.kind === 'reprint_reference';
+    const reference = group.kind === 'reprint_reference', singleChoice = reference || group.kind === 'box_representative';
     const selected = group.selectedTrackingNumber || linked.find(item => group.itemIds.includes(item.id))?.trackingNumber || order.trackingNumbers[0] || '';
-    const eligible = candidate => reference ? group.replaceEligible && candidate.selectable
+    const eligible = candidate => singleChoice ? group.replaceEligible && candidate.selectable
       : candidate.valid === true && candidate.selectable !== false && (assignment ? group.assignEligible
         : group.splitEligible || group.replaceEligible && candidate.currentFile);
     let editor = container;
@@ -537,17 +537,17 @@ function trackingChoices(order, linked) {
         ? /^\d{2}:\d{2}:\d{2}$/.test(candidate.printedAt) ? candidate.printedAt : formatTime(candidate.printedAt) : '',
         registered.size === 1 && registered.has(candidate.trackingNumber) ? '네이버 등록' : ''].filter(Boolean).join(' · ');
       const option = new Option(label, candidate.trackingNumber);
-      option.disabled = reference ? !candidate.selectable : candidate.valid === false || candidate.selectable === false;
+      option.disabled = singleChoice ? !candidate.selectable : candidate.valid === false || candidate.selectable === false;
       number.add(option);
     }
     number.value = draft.trackingNumber;
-    number.disabled = assignment && group.assignEligible === false || reference && !group.replaceEligible;
+    number.disabled = assignment && group.assignEligible === false || singleChoice && !group.replaceEligible;
     if (number.disabled) number.dataset.locked = 'true';
     number.addEventListener('change', () => saveTrackingDraft(group, { trackingNumber: number.value,
       ...(assignment ? { mode: number.value ? 'assign' : '' } : {}), ...(reference ? { acknowledgeOriginal: false } : {}) }));
     numberLabel.append(number); controls.append(numberLabel);
-    if (reference) {
-      if (group.candidates.some(candidate => candidate.trackingNumber === draft.trackingNumber && candidate.referenceOnly)) {
+    if (singleChoice) {
+      if (reference && group.candidates.some(candidate => candidate.trackingNumber === draft.trackingNumber && candidate.referenceOnly)) {
         const label = element('label', undefined, 'tracking-reference-check');
         const check = element('input'); check.type = 'checkbox'; check.checked = Boolean(draft.acknowledgeOriginal);
         check.addEventListener('change', () => saveTrackingDraft(group, { acknowledgeOriginal: check.checked }));
