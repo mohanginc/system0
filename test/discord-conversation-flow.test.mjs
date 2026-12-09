@@ -183,7 +183,12 @@ test('봇 답장으로 한 업무의 송장 후보를 이어받아 웹에 두 �
   const after = await s.get(target.view.run.id);
   assert.equal(after.items[0].trackingNumber, target.second.trackingNumber);
   assert.equal(after.items[0].trackingSelection.mode, 'replace');
-  assert.equal((await s.get(unrelated.view.run.id)).viewVersion, unrelated.view.viewVersion);
+  const unrelatedAfter = await s.get(unrelated.view.run.id);
+  assert.deepEqual(unrelatedAfter.items, unrelated.view.items);
+  assert.deepEqual(unrelatedAfter.trackingReview, unrelated.view.trackingReview);
+  const outsideTarget = unrelatedAfter.currentOutsideOrders.find(row => row.orderId === target.product.orderId);
+  assert.equal(outsideTarget.latestStatus.readonly, true);
+  assert.deepEqual(outsideTarget.trackingNumbers, [target.second.trackingNumber]);
   const mutations = s.workerCalls.filter(call => call.path === `/api/invoices/${target.view.run.id}/tracking`);
   assert.deepEqual(mutations.map(call => [call.body.validateOnly === true, call.status]), [[true, 200], [false, 200]]);
 });
@@ -253,7 +258,12 @@ test('업무 채널의 다른 직원이 답장으로 송장 업무를 넘겨받�
   assert.equal(current.items[0].trackingNumber, first.second.trackingNumber);
   assert.equal(current.items[0].trackingSelection.mode, 'replace');
   assert.equal(current.items[0].trackingSelection.actor, `discord:${otherUser}`);
-  assert.equal((await s.get(secondId)).viewVersion, secondViewBefore.viewVersion);
+  const secondViewAfter = await s.get(secondId);
+  assert.deepEqual(secondViewAfter.items, secondViewBefore.items);
+  assert.deepEqual(secondViewAfter.trackingReview, secondViewBefore.trackingReview);
+  const outsideFirst = secondViewAfter.currentOutsideOrders.find(row => row.orderId === first.product.orderId);
+  assert.equal(outsideFirst.latestStatus.readonly, true);
+  assert.deepEqual(outsideFirst.trackingNumbers, [first.second.trackingNumber]);
   const trackingCalls = s.workerCalls.filter(call => /\/tracking$/.test(call.path));
   assert.deepEqual(trackingCalls.map(call => [call.path, call.body.validateOnly === true, call.status]),
     [[`/api/invoices/${firstId}/tracking`, true, 200], [`/api/invoices/${firstId}/tracking`, false, 200]]);

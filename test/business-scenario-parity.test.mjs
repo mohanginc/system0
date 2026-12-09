@@ -198,7 +198,7 @@ test('웹 출고 등록 후 디스코드가 이월 상자를 완료하고 웹에
     result => {
       assert.equal(result.boxes[0].id, box.id);
       assert.equal(result.boxes[0].carriedOver, true);
-      return ['set_dispatch_completion', { boxIds: [result.boxes[0].id], completed: true }];
+      return ['set_dispatch_completion', { boxIds: [result.boxes[0].id], completed: true, addressReviewKey: null }];
     },
     ['get_shipping_board', { date: nextDate, batchId: null, registeredAt: null, search: null }],
     '가상 상자를 출고 완료했고 남은 출고는 없습니다.',

@@ -382,6 +382,7 @@ function renderOrders() {
     const labels = element('div', '', 'intake-statuses');
     if (box?.completedAt) labels.append(element('span', hasSalesChannel ? '판매채널 송장 등록 완료' : '출고 완료', 'status dispatch-complete'));
     else if (box?.tracking?.number) labels.append(element('span', '송장 연결', 'status tracking-recorded'));
+    else if (box?.canConfirmAddress) labels.append(element('span', '배송지 확인 필요', 'status attention'));
     else if (box?.tracking?.needsReview) labels.append(element('span', '송장 확인 필요', 'status attention'));
     else if (dispatched || (registered && !hasHistory)) {
       labels.append(element('span', dispatched ? '출고 등록' : '부분 출고 등록', 'status dispatched'));
@@ -407,8 +408,9 @@ function renderOrders() {
     }
     packing.append(editor.picker(order.id, assigned, { canPick: (!split || last) && !dispatched && packingCurrent
       && order.state !== 'closed' && !order.dispatchHeld && !order.exchangeAwaitingReturn && !order.manuallyCanceled }));
-    if (box?.tracking?.number) {
-      packing.append(element('small', `${box.tracking.carrierName} ${box.tracking.number}`, 'box-tracking'));
+    const tracking = box?.canConfirmAddress ? box.tracking.addressReview : box?.tracking;
+    if (tracking?.number) {
+      packing.append(element('small', `${tracking.carrierName} ${tracking.number}`, 'box-tracking'));
       if (!box.completedAt && provider !== 'manual') {
         packing.append(element('small', `${providerNames[provider] || provider || '판매채널'} 등록 미확인`));
       }
@@ -418,8 +420,8 @@ function renderOrders() {
       if (dispatchOnly && !pending && !box.completedAt && box.registeredAt && workDay(box.registeredAt) < dispatchDate) {
         packing.append(element('small', '미출고분 · ' + workDay(box.registeredAt)));
       }
-      if (box.canCheckNaver || box.canComplete || box.canUndo) {
-        const label = box.canUndo ? '완료 되돌리기' : hasSalesChannel ? '판매채널 등록 확인' : '출고 확인';
+      if (box.canCheckNaver || box.canComplete || box.canUndo || box.canConfirmAddress) {
+        const label = box.canUndo ? '완료 되돌리기' : box.canConfirmAddress ? '배송지·등록 확인' : hasSalesChannel ? '판매채널 등록 확인' : '출고 확인';
         const button = element('button', label, 'intake-edit intake-box-edit dispatch-completion-action');
         button.type = 'button'; button.disabled = busy;
         button.setAttribute('aria-label', `${box.title} ${label}`);
@@ -826,9 +828,12 @@ async function saveCancellation(order) {
 }
 
 async function saveBoxCompletion(box, feedback, hasSalesChannel) {
-  if (!canUpdateOrders() || (!box.canComplete && !box.canUndo)) return;
+  if (!canUpdateOrders() || (!box.canComplete && !box.canUndo && !box.canConfirmAddress)) return;
   const completed = !box.canUndo;
-  const confirmation = completed && box.tracking?.number
+  const addressReview = box.canConfirmAddress ? box.tracking.addressReview : null;
+  const confirmation = addressReview
+    ? `${box.title} · ${addressReview.number}\n주문 배송지: ${addressReview.dispatchAddress}\n로젠 배송지: ${addressReview.courierAddress}\n\n같은 배송지이고 이 송장을 쿠팡에 등록해 실제로 출고했나요?`
+    : completed && box.tracking?.number
     ? hasSalesChannel ? `${box.title}의 송장 ${box.tracking.number}가 판매채널에 등록됐고 실제로 출고됐나요?`
       : `${box.title}의 송장 ${box.tracking.number}와 실제 출고를 확인했나요?`
     : `${box.title}의 ${completed ? '실제 출고를 완료 처리할까요?' : '출고 완료를 되돌릴까요?'}`;
@@ -836,11 +841,12 @@ async function saveBoxCompletion(box, feedback, hasSalesChannel) {
   setBusy(true); feedback.textContent = ''; message('');
   try {
     const { boxes: [updated] } = await api('/api/dispatch-completion', {
-      method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ boxIds: [box.id], completed }),
+      method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ boxIds: [box.id], completed, addressReviewKey: addressReview?.key }),
     });
     const saved = ordersData.dispatchBoxes.find(row => row.id === box.id);
     Object.assign(saved, { completedAt: updated.completedAt, completionSource: updated.source,
-      canComplete: updated.canComplete, canUndo: updated.canUndo });
+      canComplete: updated.canComplete, canUndo: updated.canUndo, canConfirmAddress: updated.canConfirmAddress,
+      tracking: updated.tracking ?? saved.tracking });
     renderOrders();
     if (new URLSearchParams(activeSearch).get('dispatch') === 'pending') {
       const error = await refreshAfterWrite();

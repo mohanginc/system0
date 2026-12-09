@@ -29,7 +29,7 @@ import { attachExchangeTracking } from './lib/exchange-tracking.mjs';
 import { CARRIERS, unlockNaverFiles, classifyInvoiceFiles, prepareInvoiceFile, importInvoiceFiles, reviewInvoiceImportAddresses, savedInvoiceInputs, listInvoiceRuns, listInvoiceDrafts, reviseInvoiceItems,
   exportInvoices, downloadInvoices, invoiceFileOrderIds, latestInvoice, refreshInvoiceStatus, refreshOutsideInvoiceStatus,
   invoiceView, invoiceSourceView, invoiceDateRunIds, checkInvoiceDate, applyInvoiceTrackingReview, confirmInvoiceTracking, lookupInvoiceOrder,
-  checkNaverDispatchBox, dispatchBoxTracking, findNaverDispatchRun, pendingNaverAddressReviewBoxIds } from './lib/invoices.mjs';
+  checkNaverDispatchBox, confirmCoupangDispatchAddress, dispatchBoxTracking, findNaverDispatchRun, pendingNaverAddressReviewBoxIds } from './lib/invoices.mjs';
 import { createInvoiceExportFile, listInvoiceExportFiles, downloadInvoiceExportFile } from './lib/invoice-export-files.mjs';
 import { expireInvoiceUnpacked, listInvoiceUnpackedBoxes, setInvoiceUnpacked } from './lib/invoice-unpacked.mjs';
 import { readDiscordConfig, discordScopeAllowed, discordEnvPath } from './lib/discord-config.mjs';
@@ -219,20 +219,6 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
     finally { for (const id of runIds) invoiceChecking.delete(id); }
   });
   app.get('/api/invoices', (request, response) => response.json({ runs: listInvoiceRuns(db, request.query.date) }));
-  const sendMatchedInvoice = async (response, detail) => {
-    invoiceChecking.add(detail.run.id);
-    try {
-      if (detail.run.targetSource === 'collected_orders') {
-        if (detail.items.some(item => !item.superseded)) {
-          // Keep the matched draft available for review when the read-only lookup fails.
-          await refreshInvoiceStatus(db, detail.run.id, naver).catch(() => {});
-        }
-      } else if (!detail.run.outsideCheckedAt || detail.outsideOrders.some(order => !order.checkedAt)) {
-        await refreshOutsideInvoiceStatus(db, detail.run.id, naver);
-      }
-      response.status(201).json(invoiceView(db, detail.run.id));
-    } finally { invoiceChecking.delete(detail.run.id); }
-  };
   work('post', '/api/invoices/import', 'invoice.match', invoiceUpload, async (request, response) => {
     if (invoiceChecking.size) return response.status(409).json({ error: '송장 등록 상태를 확인 중입니다. 완료 후 파일을 올려 주세요.' });
     const carrier = CARRIERS.find(value => value.code === request.body?.deliveryCompanyCode);
@@ -258,7 +244,7 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
     if (invoiceChecking.size) return response.status(409).json({ error: '송장 등록 상태를 확인 중입니다. 완료 후 파일을 올려 주세요.' });
     const detail = importInvoiceFiles(db, { ...inputs, runningBatchIds: [...running] });
     audit.scope(request, { committed: true, runIds: [detail.run.id], details: { runId: detail.run.id } });
-    await sendMatchedInvoice(response, detail);
+    response.status(201).json(invoiceView(db, detail.run.id));
   });
   const ensureInvoice = (request, response, mutating = false) => {
     const id = Number(request.params.id);
@@ -317,7 +303,7 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
       audit.scope(request, { committed: detail.run.id > before, unchanged: detail.run.id <= before,
         runIds: [detail.run.id], details: { previousRunId: id, runId: detail.run.id } });
       if (detail.run.id <= before && detail.run.targetSource !== 'collected_orders') return response.json(invoiceView(db, detail.run.id));
-      await sendMatchedInvoice(response, detail);
+      response.status(201).json(invoiceView(db, detail.run.id));
     } catch (error) {
       if (['invoice_source_password_required', 'invoice_source_password_invalid', 'invoice_rematch_unavailable', 'invoice_rematch_superseded'].includes(error.code)) {
         return response.status(error.status || 400).json({ error: error.message, code: error.code });
@@ -545,9 +531,13 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
     try {
       const result = audit.write(request, () => {
         const saved = setDispatchCompletion(db, request.body || {}, { scope: targets => audit.scope(request, targets),
-          readTracking: ids => dispatchBoxTracking(db, ids) });
+          readTracking: (ids, addressReviewKey) => {
+            if (addressReviewKey) confirmCoupangDispatchAddress(db, ids[0], addressReviewKey);
+            return dispatchBoxTracking(db, ids);
+          } });
         audit.scope(request, { unchanged: !saved.changedBoxIds.length, details: { completed: request.body.completed,
-          changedBoxCount: saved.changedBoxIds.length } });
+          changedBoxCount: saved.changedBoxIds.length,
+          ...(request.body.addressReviewKey && saved.changedBoxIds.length ? { addressReviewConfirmed: true } : {}) } });
         return saved;
       });
       response.set('Cache-Control', 'no-store').json(result);

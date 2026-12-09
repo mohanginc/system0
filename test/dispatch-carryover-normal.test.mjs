@@ -150,21 +150,34 @@ async function desk(t, source, datasets) {
       .map(row => [bySellerOrder.get(row.sellerOrderId).productOrderId, '택배,등기,소포', '로젠택배', row.tracking]).sort();
     let output;
     if (viaDiscord) {
-      const reply = await bot(`첨부 로젠 출력완료 파일을 ${date} 작업으로 매칭해서 네이버 등록용 엑셀을 만들어줘.`, [
+      let runId;
+      const reply = await bot(`첨부 로젠 출력완료 파일을 ${date} 작업으로 매칭하고 네이버 등록 상태를 조회한 뒤 등록용 엑셀을 만들어줘.`, [
         ['import_invoice_files', { date }],
         result => {
           assert.equal(result.ok, true, JSON.stringify(result));
           assert.equal(result.targetSource, 'collected_orders');
+          assert.equal(result.fileActions.pendingCount, 0);
+          runId = result.runId;
+          return ['check_invoice_registration', { date }];
+        },
+        result => {
+          assert.ok(result.runIds.includes(runId));
+          assert.equal(result.summary.succeeded, 1);
+          return ['read_invoice', { runId }];
+        },
+        result => {
           assert.equal(result.fileActions.pendingCount, expected.length);
-          return ['get_invoice_file', { runId: result.runId, mode: 'export' }];
+          return ['get_invoice_file', { runId, mode: 'export' }];
         },
         result => { assert.equal(result.attached, true, JSON.stringify(result)); return '네이버 등록용 엑셀을 첨부했습니다.'; },
       ], [attach]);
       assert.equal(reply.files?.length, 1, reply.content);
       output = workbookRows(reply.files[0].attachment, '발송처리');
     } else {
-      const preview = await read(invoiceImport, multipart({ sourceDate: date, deliveryCompanyCode: 'KGB' }, [['courierFiles', attach]]), 201);
-      assert.equal(preview.run.targetSource, 'collected_orders');
+      const matched = await read(invoiceImport, multipart({ sourceDate: date, deliveryCompanyCode: 'KGB' }, [['courierFiles', attach]]), 201);
+      assert.equal(matched.run.targetSource, 'collected_orders');
+      assert.equal(matched.fileActions.pendingCount, 0);
+      const preview = await read(`/api/invoices/${matched.run.id}/check`, json('POST', {}));
       assert.equal(preview.fileActions.pendingCount, expected.length);
       const response = await web(`/api/invoices/${preview.run.id}/file`, json('POST', { mode: 'export', expectedVersion: preview.viewVersion }));
       output = await sheet(response, '발송처리');

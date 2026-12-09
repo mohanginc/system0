@@ -152,7 +152,9 @@ test('옛 outside 조회 근거도 맞교환과 분리하고 새 맞교환의 �
   for (const version of ['c057', '9843']) await t.test(version, async t => {
     const original = sale(), current = sale(2), later = sale(3), h = await boot(t, [original, current, later]);
     const originalBatch = await h.add([original, current, exchange(original)], '2026-11-05');
-    const detail = await h.match([current], [current]); persistOldContract(h, detail.run.id, version);
+    const detail = await h.match([current], [current]);
+    await h.check(detail);
+    persistOldContract(h, detail.run.id, version);
     await h.add([exchange(original), later], '2026-11-07');
     const newer = await h.match([later], [later], '2026-11-07');
     const scope = JSON.parse(h.db.prepare('SELECT scope_json FROM invoice_runs WHERE id=?').get(newer.run.id).scope_json);

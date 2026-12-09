@@ -82,21 +82,36 @@ function naverRows(bytes) {
 async function matchAndExport(scenario, mode, date, carrierFile, targetFile) {
   if (mode === 'web') {
     const files = [['courierFiles', carrierFile], ...(targetFile ? [['naverFiles', targetFile]] : [])];
-    const view = await scenario.read(invoice + '/import', multipart({ sourceDate: date, deliveryCompanyCode: 'KGB' }, files), 201);
+    const matched = await scenario.read(invoice + '/import', multipart({ sourceDate: date, deliveryCompanyCode: 'KGB' }, files), 201);
+    if (!targetFile) assert.equal(matched.fileActions.create, false);
+    const view = targetFile ? matched : await scenario.read(`${invoice}/${matched.run.id}/check`, json('POST', {}));
     assert.equal(view.fileActions.create, true);
     const response = await scenario.web(`${invoice}/${view.run.id}/file`, json('POST', { mode: 'export', expectedVersion: view.viewVersion }));
     return { view, rows: naverRows(Buffer.from(await response.arrayBuffer())) };
   }
 
-  let view;
-  const reply = await scenario.bot('첨부한 출력완료 파일대로 네이버 등록용 엑셀을 만들어줘.', [
+  let view, runId;
+  const exportFile = result => {
+    assert.equal(result.fileActions.create, true);
+    view = result;
+    return ['get_invoice_file', { runId, mode: 'export' }];
+  };
+  const message = targetFile ? '첨부한 출력완료 파일대로 네이버 등록용 엑셀을 만들어줘.'
+    : '첨부한 출력완료 파일을 매칭하고, 네이버 등록 상태를 조회한 뒤 등록용 엑셀을 만들어줘.';
+  const reply = await scenario.bot(message, [
     ['import_invoice_files', { date }],
     result => {
       assert.equal(result.ok, true);
-      assert.equal(result.fileActions.create, true);
-      view = result;
-      return ['get_invoice_file', { runId: result.runId, mode: 'export' }];
+      runId = result.runId;
+      if (targetFile) return exportFile(result);
+      assert.equal(result.fileActions.create, false);
+      return ['check_invoice_registration', { date }];
     },
+    ...(targetFile ? [] : [result => {
+      assert.ok(result.runIds.includes(runId));
+      assert.equal(result.summary.succeeded, 1);
+      return ['read_invoice', { runId }];
+    }, exportFile]),
     result => { assert.equal(result.attached, true); return '확인한 대상의 파일을 첨부했습니다.'; },
   ], targetFile ? [carrierFile, targetFile] : [carrierFile]);
   assert.equal(reply.files.length, 1);
@@ -134,7 +149,7 @@ test('테스트7 쿠팡 송장 연결 여부와 웹·디스코드 완료·되돌
       return completionQuery(days.d2);
     }, result => {
       assert.equal(result.boxes.find(box => box.id === unprinted.id).canComplete, false);
-      return ['set_dispatch_completion', { boxIds: [unprinted.id], completed: true }];
+      return ['set_dispatch_completion', { boxIds: [unprinted.id], completed: true, addressReviewKey: null }];
     }, result => {
       assert.equal(result.ok, false);
       assert.match(result.reason, /송장번호/);
@@ -150,7 +165,7 @@ test('테스트7 쿠팡 송장 연결 여부와 웹·디스코드 완료·되돌
       const box = result.boxes.find(row => row.id === linked.id);
       assert.ok(box.completedAt && box.canUndo);
       assert.equal(box.tracking.number, tracking);
-      return ['set_dispatch_completion', { boxIds: [linked.id], completed: false }];
+      return ['set_dispatch_completion', { boxIds: [linked.id], completed: false, addressReviewKey: null }];
     }, result => {
       assert.deepEqual(result.changedBoxIds, [linked.id]);
       assert.equal(result.boxes[0].completedAt, null);
@@ -162,11 +177,11 @@ test('테스트7 쿠팡 송장 연결 여부와 웹·디스코드 완료·되돌
   await bot('네이버 주문을 수동 완료할 수 있는지 확인하고, 쿠팡 송장은 판매채널 등록을 확인했으니 완료해줘.', [
     completionQuery(null), result => {
       assert.ok(result.boxes.find(box => box.id === naver.id).canCheckNaver);
-      return ['set_dispatch_completion', { boxIds: [naver.id], completed: true }];
+      return ['set_dispatch_completion', { boxIds: [naver.id], completed: true, addressReviewKey: null }];
     }, result => {
       assert.equal(result.ok, false);
       assert.match(result.reason, /네이버.*조회/);
-      return ['set_dispatch_completion', { boxIds: [linked.id], completed: true }];
+      return ['set_dispatch_completion', { boxIds: [linked.id], completed: true, addressReviewKey: null }];
     }, result => {
       assert.deepEqual(result.changedBoxIds, [linked.id]);
       assert.equal(result.boxes[0].source, 'manual');

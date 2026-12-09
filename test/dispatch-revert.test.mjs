@@ -68,6 +68,7 @@ test('웹과 디스코드에서 출고 등록을 되돌리고 합포장·분리�
   assert.deepEqual(readRefs(originalLogen), dispatch.dispatchBoxes.map(ref).sort());
   const originalMatch = await match(courier([[tracking[0], linkedBox]]));
   const oldInvoice = `${invoicePath}/${originalMatch.run.id}`;
+  await read(oldInvoice + '/check', json('POST', {}));
   const archived = await bytes(oldInvoice + '/export');
   const linkedOrderId = orders.at(-1).productOrderId;
   assert.deepEqual(workbookRows(archived).slice(1).map(row => [row[0], row[3]]), [[linkedOrderId, tracking[0]]]);
@@ -114,7 +115,8 @@ test('웹과 디스코드에서 출고 등록을 되돌리고 합포장·분리�
   assert.deepEqual(readRefs(await bytes(labelsPath)), [otherSplitBox, linkedBox, newCombined, newSplit].map(ref).sort());
 
   const retiredAndCurrent = courier([[tracking[1], combinedBox], [tracking[2], newCombined]]);
-  const rematch = await match(retiredAndCurrent);
+  const rematched = await match(retiredAndCurrent);
+  const rematch = await read(`${invoicePath}/${rematched.run.id}/check`, json('POST', {}));
   assert.ok(rematch.issues.some(issue => issue.kind === 'reverted_dispatch'));
   assert.equal(rematch.fileActions.pendingCount, 2, JSON.stringify({
     issues: rematch.issues.map(({ kind, message, internalId }) => ({ kind, message, internalId })),

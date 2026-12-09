@@ -64,10 +64,14 @@ async function prepare(t, orders, { states = new Map(), split = [], combined = [
 
 async function match(session, source, file, verify = () => {}) {
   if (source === 'web') {
-    const view = await session.read(invoices + '/import', multipart({ sourceDate: days.d, deliveryCompanyCode: 'KGB' },
+    const matched = await session.read(invoices + '/import', multipart({ sourceDate: days.d, deliveryCompanyCode: 'KGB' },
       [['courierFiles', file]]), 201);
+    const runId = matched.run.id;
+    const checked = await session.read(invoices + '/check-date', json('POST', { date: days.d }));
+    assert.ok(checked.runIds.includes(runId));
+    const view = await session.read(`${invoices}/${runId}`);
     verify(view);
-    return view.run.id;
+    return runId;
   }
   let runId;
   await session.bot('이틀 전 출고까지 로젠 파일로 송장을 연결하고 네이버 등록 상태를 조회해줘.', [
@@ -76,6 +80,11 @@ async function match(session, source, file, verify = () => {}) {
       assert.equal(result.targetSource, 'collected_orders');
       assert.equal(result.sourceDate, days.d);
       runId = result.runId;
+      return ['check_invoice_registration', { date: days.d }];
+    }, result => {
+      assert.ok(result.runIds.includes(runId));
+      return ['read_invoice', { runId }];
+    }, result => {
       verify(result);
       return '이전 상자의 로젠 송장 연결과 등록 상태를 확인했습니다.';
     },

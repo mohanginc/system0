@@ -13,8 +13,8 @@ const invoicePath = '/api/invoices';
 function labelsFor(boxes) {
   return workbook('로젠 출력완료.xlsx', [
     ['운송장번호', '주문번호', '차수', '수취인명', '전화번호', '주소'],
-    ...boxes.map(({ id, trackingNumber }) => [trackingNumber, dispatchReference(days.d2, id), 1,
-      destination.name, destination.tel1, `${destination.baseAddress} ${destination.detailedAddress}`]),
+    ...boxes.map(({ id, trackingNumber, courierAddress }) => [trackingNumber, dispatchReference(days.d2, id), 1,
+      destination.name, destination.tel1, courierAddress || `${destination.baseAddress} ${destination.detailedAddress}`]),
   ]);
 }
 
@@ -49,12 +49,13 @@ async function prepare(t, count, orderOverrides) {
 test('테스트14 · 23시 55분 이후 등록과 조회 실패·다른 송장은 다음 날 재확인한다', async t => {
   const { app, boxes, bot, read, registered, lookupFailures, reads, scheduledNaverCheck } = await prepare(t, 3);
   const file = labelsFor(boxes);
+  reads.length = 0;
   const match = await read(invoicePath + '/import', multipart({ sourceDate: days.d2, deliveryCompanyCode: 'KGB' }, [['courierFiles', file]]), 201);
-  assert.equal(match.fileActions.pendingCount, 3);
+  assert.equal(match.fileActions.pendingCount, 0);
+  assert.deepEqual(reads, []);
   const [late, failed, mismatch] = boxes;
   lookupFailures.add(failed.productOrderId);
   registered.set(mismatch.productOrderId, '45689500999');
-  reads.length = 0;
   t.mock.timers.setTime(dateAt(days.d2, '14:54:59'));
   assert.equal(await scheduledNaverCheck(), null);
   assert.deepEqual(reads, []);
@@ -123,6 +124,12 @@ test('테스트16 · 브라우저 송장 처리와 봇 보관본, 누락 상자�
   const view = await response.json();
   assert.deepEqual(view.items.map(item => item.productOrderId), [included.productOrderId]);
   assert.equal(view.issues.length, 0);
+  assert.equal(view.items[0].registrationState, 'unchecked');
+  await page.locator('#check-button').waitFor();
+  assert.equal(await page.locator('#export-button').isDisabled(), true);
+  const checkedBeforeExport = page.waitForResponse(response => response.url().endsWith(invoicePath + '/check-date'));
+  await page.locator('#check-button').click();
+  assert.equal((await checkedBeforeExport).status(), 200);
   const downloading = page.waitForEvent('download');
   await page.locator('#export-button').click();
   const download = await downloading;
@@ -208,11 +215,11 @@ test('테스트16 · 브라우저 송장 처리와 봇 보관본, 누락 상자�
   }]);
 });
 
-test('과거 출고보드에서 쿠팡 상자의 송장을 확인하고 등록 확인을 완료한다', {
+test('쿠팡 이월 상자는 가려진 주소를 확인하고 송장과 등록 완료를 함께 저장한다', {
   skip: browserModule ? false : 'SYSTEM0_TEST_BROWSER_MODULE에 Playwright 모듈 경로를 지정하면 실행합니다.',
 }, async t => {
-  const { baseUrl, boxes: [naver], read, reads } = await prepare(t, 1);
-  const fullAddress = `${destination.baseAddress} ${destination.detailedAddress}`;
+  const { baseUrl, boxes: [naver], bot, read, reads } = await prepare(t, 1);
+  const fullAddress = '서울 가상구 가상동 31 101호';
   const coupangFile = workbook('가상 쿠팡 주문.xlsx', [
     ['주문번호', '묶음배송번호', '옵션ID', '등록상품명', '구매수(수량)', '수취인이름', '수취인주소', '우편번호',
       '수취인전화번호', '운송장번호', '출고일(발송일)'],
@@ -224,45 +231,59 @@ test('과거 출고보드에서 쿠팡 상자의 송장을 확인하고 등록 �
   const { dispatchBoxes: [box] } = await read('/api/order-intake/dispatch', json('POST', {
     expectedVersion: packing.version, boxIds: [], orderItemIds: [order.id],
   }));
-  const coupang = { ...box, trackingNumber: '45689500901' };
+  const coupang = { ...box, trackingNumber: '45689500901', courierAddress: '서울 가상구 가상로 **** (가상아파트)' };
   await read(invoicePath + '/import', multipart({ sourceDate: days.d2, deliveryCompanyCode: 'KGB' },
     [['courierFiles', labelsFor([naver, coupang])]]), 201);
   t.mock.timers.setTime(dateAt(days.d, '00:30:00'));
+  const completionRoute = '/api/dispatch-completion';
+  const pending = (await read(`${completionRoute}?date=${days.d2}`)).boxes.find(entry => entry.id === box.id);
+  assert.equal(pending.canConfirmAddress, true);
+  assert.equal(pending.tracking.number, undefined);
+  assert.equal(pending.tracking.addressReview.number, coupang.trackingNumber);
+  await read(completionRoute, json('PATCH', { boxIds: [box.id], completed: true }), 409);
+  await read(completionRoute, json('PATCH', { boxIds: [box.id], completed: true, addressReviewKey: '0'.repeat(64) }), 409);
+  await bot('12월 3일 쿠팡 상자의 송장 후보를 확인해줘.', [boxesTool(days.d2), result => {
+    const row = result.boxes.find(entry => entry.id === box.id);
+    assert.equal(row.canConfirmAddress, true);
+    assert.equal(row.tracking.addressReview.number, coupang.trackingNumber);
+    assert.equal(row.tracking.addressReview.dispatchAddress, undefined);
+    return '쿠팡 상자의 배송지 확인이 필요합니다.';
+  }]);
 
   const { chromium } = await import(browserModule);
   const browser = await chromium.launch({ executablePath: process.env.SYSTEM0_TEST_CHROME_PATH || undefined });
   t.after(() => browser.close());
   const page = await browser.newPage({ viewport: { width: 1080, height: 960 } });
   await page.clock.setFixedTime(new Date());
-  await page.goto(baseUrl + `/shipping-board.html?date=${days.d2}`);
+  await page.goto(baseUrl + `/shipping-board.html?date=${days.d}`);
   const dispatchNumber = page.getByText(`출고 상자 ${coupang.dispatchNumber}`, { exact: true });
   const card = page.locator('#registered-groups .shipment-card').filter({ has: dispatchNumber });
   await card.locator('summary').click();
   const row = card.getByRole('row').filter({ has: dispatchNumber });
   const detail = row.locator('.dispatch-detail').filter({ hasText: coupang.trackingNumber });
-  await detail.getByText('판매채널 등록 확인 대기', { exact: true }).waitFor();
-  assert.match(await card.getAttribute('class'), /\bis-awaiting-confirmation\b/);
-  assert.match(await row.getAttribute('class'), /\bis-awaiting-confirmation\b/);
-  const cardKey = await card.getAttribute('data-key');
-  assert.equal(await page.locator('#bundle-count').textContent(), '0');
+  await detail.getByText('배송지 확인 필요', { exact: true }).waitFor();
+  assert.equal(await page.locator('#bundle-count').textContent(), '1');
   await page.setViewportSize({ width: 390, height: 960 });
   assert.ok(await card.locator('.shipment-details').evaluate(details => details.scrollWidth <= details.clientWidth));
   const lookupCount = reads.length;
-  page.once('dialog', dialog => dialog.accept());
+  let prompt;
+  page.once('dialog', dialog => { prompt = dialog.message(); return dialog.accept(); });
   const saved = page.waitForResponse(response => response.url().endsWith('/api/dispatch-completion')
     && response.request().method() === 'PATCH');
-  await detail.getByRole('button', { name: '판매채널 등록 확인', exact: true }).click();
+  await detail.getByRole('button', { name: '배송지·등록 확인', exact: true }).click();
   const response = await saved;
   assert.equal(response.status(), 200);
-  assert.deepEqual(response.request().postDataJSON().boxIds, [coupang.id]);
+  assert.deepEqual(response.request().postDataJSON(), { boxIds: [coupang.id], completed: true, addressReviewKey: pending.tracking.addressReview.key });
+  assert.ok(prompt.includes(coupang.courierAddress) && prompt.includes(fullAddress));
   assert.equal(reads.length, lookupCount);
-  await detail.getByText('판매채널 송장 등록 완료', { exact: true }).waitFor();
-  assert.equal(await card.getAttribute('data-key'), cardKey);
-  assert.doesNotMatch(await card.getAttribute('class'), /\bis-awaiting-confirmation\b/);
-  assert.match(await card.getAttribute('class'), /\bis-complete\b/);
-  assert.equal(await detail.getByRole('button', { name: '판매채널 등록 확인', exact: true }).count(), 0);
+  await card.waitFor({ state: 'hidden' });
   assert.equal(await page.locator('#bundle-count').textContent(), '0');
-  const confirmed = (await read(`/api/dispatch-completion?date=${days.d2}`)).boxes.find(entry => entry.id === coupang.id);
+  await page.goto(baseUrl + `/shipping-board.html?date=${days.d2}`);
+  await card.locator('summary').click();
+  await detail.getByText('판매채널 송장 등록 완료', { exact: true }).waitFor();
+  assert.match(await card.getAttribute('class'), /\bis-complete\b/);
+  assert.equal(await detail.getByRole('button', { name: '배송지·등록 확인', exact: true }).count(), 0);
+  const confirmed = (await read(`${completionRoute}?date=${days.d2}`)).boxes.find(entry => entry.id === coupang.id);
   assert.equal(confirmed.completionSource, 'manual');
   assert.equal(confirmed.tracking.number, coupang.trackingNumber);
 });

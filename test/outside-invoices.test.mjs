@@ -12,6 +12,7 @@ process.env.OPENAI_API_KEY = '';
 const { createApp } = await import('../server.mjs');
 const { refreshOutsideInvoiceStatus, importInvoiceFiles } = await import('../lib/invoices.mjs');
 const json = (method, value) => ({ method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(value) });
+const pendingRegistration = { status: 'PAYED', deliveryStatus: '', trackingNumber: '', deliveryCompanyCode: '' };
 const filesBody = (files, field = 'files') => {
   const body = new FormData();
   for (const file of files) body.append(field, new Blob([file.buffer]), file.name);
@@ -38,11 +39,16 @@ async function boot(t, scenario, { persistent = false, outside = true } = {}) {
   const directory = persistent ? mkdtempSync(path.join(os.tmpdir(), 'system0-outside-')) : null;
   const databasePath = directory ? path.join(directory, 'fixture.sqlite') : ':memory:';
   const all = new Map(scenario.allOrders.map(order => [order.productOrderId, order]));
+  const pending = new Set(scenario.pendingOrders.map(order => order.productOrderId));
+  const apiOrder = (id, changes) => {
+    assert.ok(all.has(id), '가상 주문 외에는 조회하지 않습니다.');
+    return registeredOrder(all.get(id), changes ?? (pending.has(id) ? pendingRegistration : {}));
+  };
   const state = { lookupCalls: [], detailCalls: [], lookup: null, detail: null };
   const naver = { queryProductOrders: async ids => {
     state.detailCalls.push([...ids]);
     if (state.detail) return state.detail(ids);
-    return ids.map(id => { assert.ok(all.has(id), '가상 주문 외에는 조회하지 않습니다.'); return registeredOrder(all.get(id)); });
+    return ids.map(id => apiOrder(id));
   } };
   if (outside) naver.getProductOrderIds = async orderId => {
     state.lookupCalls.push(orderId);
@@ -85,13 +91,20 @@ async function boot(t, scenario, { persistent = false, outside = true } = {}) {
   const batches = [];
   for (const day of scenario.days) batches.push(await addSource(day.file, day.date));
   const importInvoices = async overrides => {
+    const before = [state.lookupCalls.length, state.detailCalls.length];
     const response = await request('/api/invoices/import', { method: 'POST', body: invoiceBody(scenario, overrides) });
-    const detail = await response.json(); assert.equal(response.status, 201, detail.error); return detail;
+    const detail = await response.json(); assert.equal(response.status, 201, detail.error);
+    assert.deepEqual([state.lookupCalls.length, state.detailCalls.length], before, '파일 매칭은 네이버에 조회하지 않습니다.');
+    return detail;
+  };
+  const check = async id => {
+    const response = await request(`/api/invoices/${id}/check`, { method: 'POST' });
+    const detail = await response.json(); assert.equal(response.status, 200, detail.error); return detail;
   };
   const dayOrders = async index => (await read(`/api/invoices/orders?batchIds=${encodeURIComponent(JSON.stringify([batches[index].batch.id]))}`)).orders;
   const sources = () => Object.fromEntries(['batches', 'sheets', 'source_files', 'rows', 'row_revisions'].map(table =>
     [table, running.app.locals.db.prepare(`SELECT * FROM ${table} ORDER BY id`).all()]));
-  return { state, running, request, read, naver, all, addSource, batches, importInvoices, dayOrders, sources,
+  return { state, running, request, read, naver, all, apiOrder, addSource, batches, importInvoices, check, dayOrders, sources,
     restart: async () => { await stop(); await start(); } };
 }
 
@@ -100,6 +113,8 @@ test('최종 파일 밖 수동등록 15건은 API 증거로 확인하고 대상 
   const before = h.sources();
   let detail = await h.importInvoices();
   assert.equal(detail.items.length, 85); assert.equal(detail.outsideOrders.length, 15);
+  assert.ok(detail.outsideOrders.every(row => row.state === 'unknown' && !row.externalRegistration && !row.checkedAt));
+  detail = await h.check(detail.run.id);
   assert.equal(detail.outsideSummary.registered, 15);
   assert.ok(detail.outsideOrders.every(row => row.state === 'external_registered' && row.externalRegistration && row.checkedAt));
   assert.deepEqual(new Set(detail.outsideOrders.map(row => row.orderId)), new Set(scenario.manualOrders.map(order => order.orderId)));
@@ -136,7 +151,8 @@ test('최종 파일 밖 수동등록 15건은 API 증거로 확인하고 대상 
 });
 
 test('과거 조회 완료라도 최신 조회 실패 시 현재 완료를 표시하지 않고 마지막 증거를 보관한다', async t => {
-  const scenario = smallScenario(), h = await boot(t, scenario), detail = await h.importInvoices();
+  const scenario = smallScenario(), h = await boot(t, scenario), initial = await h.importInvoices();
+  const detail = await h.check(initial.run.id);
   assert.equal(detail.outsideOrders[0].state, 'external_registered');
   const boardState = async () => (await h.read('/api/shipping/board?date=2026-10-31')).groups
     .find(group => group.shipments.some(row => row.id === 'order:' + scenario.manualOrders[0].internalId)).invoiceState;
@@ -172,8 +188,8 @@ test('최종 네이버 파일 밖 주문의 상태별 등록 근거를 보수적
   ];
   for (const [name, expected, details] of cases) await t.test(name, async t => {
     const scenario = smallScenario(), h = await boot(t, scenario), order = scenario.manualOrders[0];
-    h.state.detail = async ids => ids.includes(order.productOrderId) ? details(order) : ids.map(id => registeredOrder(h.all.get(id)));
-    const detail = await h.importInvoices();
+    h.state.detail = async ids => ids.includes(order.productOrderId) ? details(order) : ids.map(id => h.apiOrder(id));
+    const initial = await h.importInvoices(), detail = await h.check(initial.run.id);
     assert.equal(detail.outsideOrders[0].state, expected);
     assert.equal(detail.outsideOrders[0].externalRegistration, expected === 'external_registered');
     assert.equal(detail.items.length, 1); assert.equal(detail.items[0].productOrderId, scenario.pendingOrders[0].productOrderId);
@@ -188,10 +204,9 @@ test('상품주문 일부만 등록된 주문과 빈 조회는 전체 등록 완
     const extra = { ...order, productOrderId: '2026103199999999' };
     h.all.set(extra.productOrderId, extra);
     h.state.lookup = async () => mode === 'empty' ? [] : [order.productOrderId, extra.productOrderId];
-    h.state.detail = async ids => ids.map(id => registeredOrder(h.all.get(id), id === extra.productOrderId
-      ? mode === 'mixed' ? { status: 'PAYED', deliveryStatus: '', trackingNumber: '', deliveryCompanyCode: '' }
-        : { trackingNumber: '990000000001' } : {}));
-    const detail = await h.importInvoices();
+    h.state.detail = async ids => ids.map(id => h.apiOrder(id, id === extra.productOrderId
+      ? mode === 'mixed' ? pendingRegistration : { trackingNumber: '990000000001' } : undefined));
+    const initial = await h.importInvoices(), detail = await h.check(initial.run.id);
     assert.equal(detail.outsideOrders[0].state, mode === 'empty' ? 'unknown' : 'attention');
     assert.equal(detail.outsideOrders[0].externalRegistration, false);
   });
@@ -202,8 +217,9 @@ test('같은 내부 출고번호에 다른 주문번호가 있으면 외부 조�
   const other = { ...order, orderId: '2026103199999998', productOrderId: '2026103199999999' };
   h.all.set(other.productOrderId, other);
   await h.addSource(sourceFile([other], '가상_내부출고충돌.xlsx'), order.date);
-  const detail = await h.importInvoices();
+  const initial = await h.importInvoices(), detail = await h.check(initial.run.id);
   assert.equal(detail.outsideOrders.length, 2);
+  assert.equal(h.state.lookupCalls.length, 2);
   assert.ok(detail.outsideOrders.every(row => row.state !== 'external_registered' && !row.externalRegistration));
   const board = await h.read('/api/shipping/board?date=2026-10-31');
   assert.notEqual(board.groups.find(group => group.shipments.some(row => row.id === 'order:' + order.internalId)).invoiceState, 'complete');
@@ -223,15 +239,35 @@ test('같은 주문번호는 한 번 조회하고 다른 날짜·타몰·삭제 
   const deletedRow = await h.addSource(sourceFile([{ ...deleted, orderId: '2026103100999997', internalId: 'DELETED-ROW-001' }]), outside.date);
   const rowRemoval = await h.request(`/api/batches/${deletedRow.batch.id}/rows`, json('DELETE', { rowIds: [deletedRow.rows[0].id] }));
   assert.equal(rowRemoval.status, 200);
-  const detail = await h.importInvoices();
+  const initial = await h.importInvoices(), detail = await h.check(initial.run.id);
   assert.deepEqual(h.state.lookupCalls, [outside.orderId]); assert.equal(detail.outsideOrders.length, 2);
   assert.ok(detail.outsideOrders.every(row => row.state === 'external_registered'));
 });
 
-test('조회 기능이 없는 기존 클라이언트는 실제 호출 없이 미확인으로 남긴다', async t => {
-  const h = await boot(t, smallScenario(), { outside: false }), detail = await h.importInvoices();
+test('주문번호 조회 기능이 없는 클라이언트는 파일 밖 주문을 미확인으로 남긴다', async t => {
+  const scenario = smallScenario(), h = await boot(t, scenario, { outside: false });
+  const initial = await h.importInvoices(), detail = await h.check(initial.run.id);
   assert.equal(detail.outsideOrders[0].state, 'unknown'); assert.equal(detail.outsideOrders[0].externalRegistration, false);
-  assert.equal(h.state.detailCalls.length, 0);
+  assert.deepEqual(h.state.detailCalls, [[scenario.pendingOrders[0].productOrderId]]);
+});
+
+test('저장 파일을 재매칭할 때 주문 근거가 바뀌어도 네이버 조회는 작업자가 실행한다', async t => {
+  const scenario = smallScenario(), h = await boot(t, scenario), initial = await h.importInvoices();
+  const rematch = () => h.request(`/api/invoices/${initial.run.id}/rematch`, json('POST', {}));
+  const unchanged = await rematch();
+  assert.equal(unchanged.status, 200);
+  assert.equal((await unchanged.json()).run.id, initial.run.id);
+  await h.addSource(sourceFile(scenario.pendingOrders, '가상_추가저장.xlsx'), scenario.pendingOrders[0].date);
+  const response = await rematch(), rematched = await response.json();
+  assert.equal(response.status, 201, rematched.error);
+  assert.notEqual(rematched.run.id, initial.run.id);
+  assert.equal(rematched.items.length, 1);
+  assert.deepEqual(h.state.lookupCalls, []);
+  assert.deepEqual(h.state.detailCalls, []);
+  assert.equal(rematched.outsideOrders[0].state, 'unknown');
+  const checked = await h.check(rematched.run.id);
+  assert.equal(checked.outsideOrders[0].state, 'external_registered');
+  assert.deepEqual(h.state.lookupCalls, [scenario.manualOrders[0].orderId]);
 });
 
 test('조회 중 원본 삭제 또는 새 매칭이 생기면 늦게 도착한 응답으로 완료시키지 않는다', async t => {
@@ -241,21 +277,24 @@ test('조회 중 원본 삭제 또는 새 매칭이 생기면 늦게 도착한 �
     const began = new Promise(resolve => { begin = resolve; });
     const blocked = new Promise(resolve => { release = resolve; });
     h.state.lookup = async () => { begin(); await blocked; return [scenario.manualOrders[0].productOrderId]; };
-    const checking = refreshOutsideInvoiceStatus(h.running.app.locals.db, initial.run.id, h.naver);
+    const checking = h.check(initial.run.id);
     await began;
-    if (change === 'source_deleted') {
-      const deleted = await h.request(`/api/batches/${h.batches[0].batch.id}/rows`, json('DELETE', { rowIds: [h.batches[0].rows[0].id] }));
-      assert.equal(deleted.status, 200);
-    } else {
-      const workbook = XLSX.read(scenario.naverFile.buffer, { type: 'buffer' });
-      XLSX.utils.sheet_add_aoa(workbook.Sheets[workbook.SheetNames[0]], [['다운로드 구분'], ['조회중 다시 받은 파일']], { origin: 'M1' });
-      const replacement = { ...scenario.naverFile, buffer: XLSX.write(workbook, { type: 'buffer', bookType: 'xlsx' }) };
-      const newer = importInvoiceFiles(h.running.app.locals.db, { naverFiles: [replacement], courierFiles: [scenario.courierFile],
-        carrier: { code: 'KGB', name: '로젠택배' }, sourceDate: scenario.sourceDate });
-      assert.notEqual(newer.run.id, initial.run.id);
+    try {
+      if (change === 'source_deleted') {
+        const deleted = await h.request(`/api/batches/${h.batches[0].batch.id}/rows`, json('DELETE', { rowIds: [h.batches[0].rows[0].id] }));
+        assert.equal(deleted.status, 200);
+      } else {
+        // Model a newer run committed outside this HTTP server's in-memory lock.
+        const workbook = XLSX.read(scenario.naverFile.buffer, { type: 'buffer' });
+        XLSX.utils.sheet_add_aoa(workbook.Sheets[workbook.SheetNames[0]], [['다운로드 구분'], ['조회중 다시 받은 파일']], { origin: 'M1' });
+        const replacement = { ...scenario.naverFile, buffer: XLSX.write(workbook, { type: 'buffer', bookType: 'xlsx' }) };
+        const newer = importInvoiceFiles(h.running.app.locals.db, { naverFiles: [replacement], courierFiles: [scenario.courierFile],
+          carrier: { code: 'KGB', name: '로젠택배' }, sourceDate: scenario.sourceDate });
+        assert.notEqual(newer.run.id, initial.run.id);
+      }
+    } finally {
+      release(); await checking;
     }
-    release();
-    await checking.catch(() => {});
     const current = await h.read(`/api/invoices/${initial.run.id}`);
     assert.ok(current.outsideOrders.every(row => row.state !== 'external_registered' && !row.externalRegistration));
     const sourceRows = await h.dayOrders(0);
@@ -291,12 +330,12 @@ test('같은 작업의 늦은 이전 조회는 더 최근 조회 결과를 성�
     const older = refreshOutsideInvoiceStatus(h.running.app.locals.db, initial.run.id, oldClient);
     await began;
     const expected = outcome === 'older_failure' ? 'external_registered' : 'pending';
-    h.state.detail = async ids => ids.map(id => registeredOrder(h.all.get(id), expected === 'pending'
-      ? { status: 'PAYED', deliveryStatus: '', trackingNumber: '', deliveryCompanyCode: '' } : {}));
-    const newer = await refreshOutsideInvoiceStatus(h.running.app.locals.db, initial.run.id, h.naver);
+    h.state.detail = async ids => ids.map(id => h.apiOrder(id, expected === 'pending' ? pendingRegistration : undefined));
+    let newer;
+    try { newer = await h.check(initial.run.id); }
+    finally { release(); await older; }
     assert.equal(newer.outsideOrders[0].state, expected);
     const current = newer.outsideOrders[0];
-    release(); await older.catch(() => {});
     const after = await h.read(`/api/invoices/${initial.run.id}`);
     assert.equal(after.outsideOrders[0].state, expected);
     assert.equal(after.outsideOrders[0].checkedAt, current.checkedAt);
@@ -307,7 +346,7 @@ test('같은 작업의 늦은 이전 조회는 더 최근 조회 결과를 성�
 test('다른 날짜에 같은 주문을 다시 조회하면 예전 원본의 등록 완료도 무효화한다', async t => {
   for (const outcome of ['pending', 'canceled', 'failure']) await t.test(outcome, async t => {
     const scenario = smallScenario(), h = await boot(t, scenario), outside = scenario.manualOrders[0];
-    const first = await h.importInvoices();
+    const firstImport = await h.importInvoices(), first = await h.check(firstImport.run.id);
     assert.equal(first.outsideOrders[0].state, 'external_registered');
     const current = { ...createWeekendScenario().days[2].orders[0], productOrderId: '2026110900000001', orderId: '2026110900010001', internalId: 'COPY-MONDAY-1' };
     h.all.set(current.productOrderId, current);
@@ -319,7 +358,8 @@ test('다른 날짜에 같은 주문을 다시 조회하면 예전 원본의 등
       if (orderId === outside.orderId) throw new Error('가상 최신 조회 장애');
       return [...h.all.values()].filter(order => order.orderId === orderId).map(order => order.productOrderId);
     };
-    const second = await h.importInvoices({ date: '2026-11-09', naver: naverFile([current]), courier: courierFile([current]) });
+    const secondImport = await h.importInvoices({ date: '2026-11-09', naver: naverFile([current]), courier: courierFile([current]) });
+    const second = await h.check(secondImport.run.id);
     assert.notEqual(second.run.id, first.run.id);
     const newest = second.outsideOrders.find(row => row.rowId === copied.rows[0].id);
     assert.equal(newest.state, outcome === 'failure' ? 'unknown' : outcome);

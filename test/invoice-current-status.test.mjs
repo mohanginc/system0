@@ -149,7 +149,9 @@ test('합배송의 최신 A·B가 다른 차수에 있어도 전부 완료일 �
 
 test('밖 조회의 한 주문 복사본 완료가 같은 주문의 출고번호 충돌 행을 완료로 바꾸지 않는다', async t => {
   const a = order(1), copy = { ...a, internalId: 'COPY-A' }, b = { ...order(2), internalId: a.internalId }, c = order(3), h = await boot(t, [a, b, c]);
-  await h.add([a, copy, b, c], '2026-11-09'); const detail = await h.match([c], [c]);
+  await h.add([a, copy, b, c], '2026-11-09'); const matched = await h.match([c], [c]);
+  await h.check(matched.run.id);
+  const detail = invoiceView(h.db, matched.run.id);
   const conflict = detail.currentOutsideOrders.find(row => row.orderId === a.orderId && row.internalId === a.internalId);
   const normal = detail.currentOutsideOrders.find(row => row.orderId === a.orderId && row.internalId === copy.internalId);
   assert.equal(conflict.state, 'attention'); assert.equal(normal.state, 'complete');
@@ -176,6 +178,7 @@ test('새 실제 조회 실패는 과거 완료로 돌아가지 않고 일괄 ma
   const am = await h.match([a], [a]); await h.check(am.run.id);
   h.state.lookup = async id => { if (id === a.orderId) throw new Error('가상 주문번호 조회 실패'); return [b.productOrderId]; };
   const pm = await h.match([b], [b]);
+  await h.check(pm.run.id);
   assert.equal(invoiceView(h.db, am.run.id).currentOrders[0].state, 'unknown', '실제로 더 최근에 실패한 밖 조회를 과거 완료로 덮지 않습니다.');
   h.state.lookups.length = 0; h.state.details.length = 0;
   let result = await h.checkDate('2026-11-09'); assert.equal(result.summary.failed, 0);

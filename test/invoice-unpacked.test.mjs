@@ -47,6 +47,8 @@ test('네이버 엑셀 30건을 유지하며 미포장 5상자를 표시하고 2
   const matched = await read('/api/invoices/import', multipart({ sourceDate: workDay, deliveryCompanyCode: 'KGB' },
     [['courierFiles', courier]]), 201);
   const runId = matched.run.id, invoiceUrl = '/api/invoices/' + runId;
+  assert.equal(matched.fileActions.pendingCount, 0);
+  assert.equal((await read(invoiceUrl + '/check', json('POST', {}))).fileActions.pendingCount, 30);
   const unpackedUrl = invoiceUrl + '/unpacked-boxes';
   const list = () => read(unpackedUrl).then(result => result.boxes);
   const change = ({ boxId, trackingNumber }, unpacked, status = 200) =>
@@ -54,7 +56,6 @@ test('네이버 엑셀 30건을 유지하며 미포장 5상자를 표시하고 2
   const board = (date = workDay) => read(`${boardUrl}?date=${date}`);
   const selected = targets.slice(25);
   assert.equal((await list()).length, 30);
-  assert.equal(matched.fileActions.pendingCount, 30);
   await change({ ...selected[0], trackingNumber: targets[0].trackingNumber }, true, 409);
   assert.ok((await list()).every(box => !box.unpacked));
 

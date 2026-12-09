@@ -156,25 +156,26 @@ function renderPackingEditor(group, editor) {
   return form;
 }
 function renderDispatchTracking(detail, shipment, ready) {
-  const trackingNumber = shipment.tracking?.number;
+  const addressReview = shipment.canConfirmAddress ? shipment.tracking?.addressReview : null;
+  const tracking = addressReview || shipment.tracking;
   const hasSalesChannel = shipment.channels?.some(channel => channel !== '수동 주문' && channel !== '직접 교환');
-  if (trackingNumber) {
-    const tracking = element('div', undefined, 'dispatch-tracking');
-    tracking.append(element('strong', trackingNumber));
-    if (shipment.tracking.carrierName) tracking.append(element('small', shipment.tracking.carrierName));
-    detail.append(tracking);
+  if (tracking?.number) {
+    const label = element('div', undefined, 'dispatch-tracking');
+    label.append(element('strong', tracking.number));
+    if (tracking.carrierName) label.append(element('small', tracking.carrierName));
+    detail.append(label);
   }
   if (shipment.completedAt) {
     detail.append(element('small', hasSalesChannel ? '판매채널 송장 등록 완료' : '출고 완료', 'dispatch-meta'));
   } else if (ready) {
-    const status = trackingNumber ? (hasSalesChannel ? '판매채널 등록 확인 대기' : '출고 확인 대기')
+    const status = addressReview ? '배송지 확인 필요' : tracking?.number ? (hasSalesChannel ? '판매채널 등록 확인 대기' : '출고 확인 대기')
       : shipment.tracking?.needsReview || shipment.invoiceUnpacked ? '송장 확인 필요' : '송장 연결 전';
     detail.append(element('small', status, 'dispatch-meta'));
   }
-  if (shipment.canCheckNaver || shipment.canComplete) {
-    const button = element('button', hasSalesChannel ? '등록 확인' : '출고 확인', 'dispatch-confirm');
+  if (shipment.canCheckNaver || shipment.canComplete || addressReview) {
+    const button = element('button', addressReview ? '배송지·등록 확인' : hasSalesChannel ? '등록 확인' : '출고 확인', 'dispatch-confirm');
     button.type = 'button'; button.disabled = busy;
-    if (hasSalesChannel) button.setAttribute('aria-label', '판매채널 등록 확인');
+    if (hasSalesChannel && !addressReview) button.setAttribute('aria-label', '판매채널 등록 확인');
     const feedback = element('small', undefined, 'dispatch-feedback'); feedback.setAttribute('role', 'status');
     button.addEventListener('click', () => confirmDispatchRegistration(shipment, hasSalesChannel, feedback));
     detail.append(button, feedback);
@@ -516,9 +517,12 @@ async function revertDispatch(shipment) {
 async function confirmDispatchRegistration(shipment, hasSalesChannel, feedback) {
   if (busy || mode !== 'confirmed') return;
   const boxLabel = `출고 상자 ${shipment.dispatchNumber || shipment.boxId}`;
-  const trackingNumber = shipment.tracking.number;
-  if (shipment.canComplete) {
-    const prompt = hasSalesChannel
+  const addressReview = shipment.canConfirmAddress ? shipment.tracking.addressReview : null;
+  const trackingNumber = addressReview?.number || shipment.tracking.number;
+  if (shipment.canComplete || addressReview) {
+    const prompt = addressReview
+      ? `${boxLabel} · ${trackingNumber}\n주문 배송지: ${addressReview.dispatchAddress}\n로젠 배송지: ${addressReview.courierAddress}\n\n같은 배송지이고 이 송장을 쿠팡에 등록해 실제로 출고했나요?`
+      : hasSalesChannel
       ? `${boxLabel}의 송장 ${trackingNumber}가 판매채널에 등록됐고 실제로 출고됐나요?`
       : `${boxLabel}의 송장 ${trackingNumber}와 실제 출고를 확인했나요?`;
     if (!window.confirm(prompt)) return;
@@ -535,7 +539,7 @@ async function confirmDispatchRegistration(shipment, hasSalesChannel, feedback) 
     } else {
       await api('/api/dispatch-completion', {
         method: 'PATCH', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ boxIds: [shipment.boxId], completed: true }),
+        body: JSON.stringify({ boxIds: [shipment.boxId], completed: true, addressReviewKey: addressReview?.key }),
       });
     }
   } catch (error) {

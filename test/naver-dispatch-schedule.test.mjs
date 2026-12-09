@@ -24,6 +24,8 @@ test('한국 시간 23시 55분부터 날짜별로 한 번 실행하며 DB를 �
   const tick = createNaverDispatchSchedule(db, options);
 
   assert.equal(await tick(), null);
+  clock = '2026-12-05T06:00:00.000Z';
+  assert.equal(await tick(), null);
   clock = '2026-12-05T14:54:59.999Z';
   assert.equal(await tick(), null);
   assert.deepEqual(dates, []);

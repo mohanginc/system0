@@ -144,6 +144,12 @@ function useLegacyContract(db, runId) {
 
 test('오전20건 생성 후 주문 추가·오후58건을 처리해도 기존 주말 결과와 두 엑셀을 보존한다', async t => {
   const fixture = scenario(), h = await boot(t, fixture.all, { persistent: true });
+  const awaiting = new Set([...fixture.morningTargets, ...fixture.afternoonTargets].map(order => order.productOrderId));
+  h.state.detail = ids => ids.map(id => {
+    const order = h.all.get(id);
+    if (order.canceled) return registeredOrder(order, { status: 'CANCELED', remainQuantity: 0, trackingNumber: '', deliveryCompanyCode: '' });
+    return registeredOrder(order, awaiting.has(id) ? { status: 'PAYED', trackingNumber: '', deliveryCompanyCode: '' } : {});
+  });
   const saturday = await h.addSource(fixture.saturday, '가상_토요일.xlsx', '2026-11-07T05:12:38.000Z');
   const sunday = await h.addSource(fixture.sunday, '가상_일요일.xlsx', '2026-11-08T11:32:45.000Z');
   let morning = await h.importInvoice(fixture.morningTargets, fixture.saturday, '오전', '2026-11-09T01:13:15.000Z');
@@ -152,6 +158,7 @@ test('오전20건 생성 후 주문 추가·오후58건을 처리해도 기존 �
   const note = await h.request(`/api/invoices/${morning.run.id}/items`, json('PATCH', { changes: [{ id: morning.items[0].id, decision: 'include', note: '가상 오전 담당자 메모' }] }));
   assert.equal(note.status, 200);
   const morningBytes = await h.exportFile(morning.run.id); assert.equal(outputRows(morningBytes).length, 20);
+  assert.equal((await h.request(`/api/invoices/${morning.run.id}/check`, { method: 'POST' })).status, 200);
   useLegacyContract(h.running.app.locals.db, morning.run.id);
   const mondayMorning = await h.addSource(fixture.mondayMorning, '가상_월요일_오전.xlsx', '2026-11-09T01:20:15.000Z');
   const mondayAfternoon = await h.addSource(fixture.mondayAfternoon, '가상_월요일_오후.xlsx', '2026-11-09T06:06:54.000Z');
@@ -160,6 +167,7 @@ test('오전20건 생성 후 주문 추가·오후58건을 처리해도 기존 �
   assert.equal(afternoon.items.length, 58); assert.equal(afternoon.summary.included, 58); assert.equal(afternoon.summary.held, 0);
   afternoon = await h.acknowledge(afternoon);
   const afternoonBytes = await h.exportFile(afternoon.run.id), afternoonRows = outputRows(afternoonBytes), morningRows = outputRows(morningBytes);
+  assert.equal((await h.request(`/api/invoices/${afternoon.run.id}/check`, { method: 'POST' })).status, 200);
   assert.equal(afternoonRows.length, 58);
   assert.equal(morningRows.filter(row => afternoonRows.some(other => other[0] === row[0])).length, 0, '서로 다른 차수는 같은 상품주문을 다시 출력하지 않습니다.');
   const sat = await h.day(saturday.batch.id), sun = await h.day(sunday.batch.id);
