@@ -169,7 +169,7 @@ function renderDispatchTracking(detail, shipment, ready) {
     detail.append(element('small', hasSalesChannel ? '판매채널 송장 등록 완료' : '출고 완료', 'dispatch-meta'));
   } else if (ready) {
     const status = addressReview ? '배송지 확인 필요' : shipment.tracking?.registrationRecheck ? '판매채널 송장 재확인 필요'
-      : tracking?.number ? (hasSalesChannel ? '판매채널 등록 확인 대기' : '출고 확인 대기')
+      : tracking?.number ? '송장 연결'
       : shipment.tracking?.needsReview || shipment.invoiceUnpacked ? '송장 확인 필요' : '송장 연결 전';
     detail.append(element('small', status, 'dispatch-meta'));
   }
@@ -365,6 +365,9 @@ function renderBoard(data) {
     $('invoice-description').textContent = '';
   } else if (!data.groups.length && waitingForConfirmation) {
     $('invoice-status').textContent = '판매채널 등록 확인 대기';
+    $('invoice-description').textContent = '';
+  } else if (!data.groups.length && registered?.boxes?.some(box => box.dispatchState === 'ready' && !box.completedAt && box.tracking?.number)) {
+    $('invoice-status').textContent = '송장 연결';
     $('invoice-description').textContent = '';
   } else {
     const state = invoiceState(data.invoiceState);

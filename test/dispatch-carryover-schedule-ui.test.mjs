@@ -180,19 +180,15 @@ test('테스트16 · 브라우저 송장 처리와 봇 보관본, 누락 상자�
   await pendingRow.getByText(`출고 상자 ${included.dispatchNumber}`, { exact: true }).waitFor();
   const pendingDetail = pendingRow.locator('.dispatch-detail');
   await pendingDetail.getByText(included.trackingNumber, { exact: false }).waitFor();
-  await pendingDetail.getByText('판매채널 등록 확인 대기', { exact: true }).waitFor();
+  await pendingDetail.getByText('송장 연결', { exact: true }).waitFor();
   assert.equal(await card.count(), 1);
   assert.equal(await page.locator('#awaiting-confirmation-groups').count(), 0);
   assert.doesNotMatch(await card.getAttribute('class'), /\bis-awaiting-confirmation\b/);
   assert.doesNotMatch(await packingRow.getAttribute('class') ?? '', /\bis-awaiting-confirmation\b/);
-  assert.match(await pendingRow.getAttribute('class'), /\bis-awaiting-confirmation\b/);
-  const rowColor = row => row.locator('td').first().evaluate(cell => getComputedStyle(cell).backgroundColor);
-  assert.equal(await rowColor(pendingRow), 'rgb(255, 255, 255)');
-  assert.notEqual(await rowColor(packingRow), await rowColor(pendingRow));
+  assert.doesNotMatch(await pendingRow.getAttribute('class') ?? '', /\bis-awaiting-confirmation\b/);
   assert.equal(await packingRow.getByRole('button', { name: '판매채널 등록 확인', exact: true }).count(), 0);
-  assert.equal(await card.locator('.item-status').textContent(), '판매채널 등록 확인 대기 1상자');
-  assert.equal(await card.locator('.bundle-number strong').textContent(), '1');
-  assert.equal(await page.locator('#bundle-count').textContent(), '1');
+  assert.equal(await card.locator('.bundle-number strong').textContent(), '2');
+  assert.equal(await page.locator('#bundle-count').textContent(), '2');
   const cardKey = await card.getAttribute('data-key');
 
   registered.set(included.productOrderId, included.trackingNumber);
@@ -222,6 +218,54 @@ test('테스트16 · 브라우저 송장 처리와 봇 보관본, 누락 상자�
     assert.equal(result.boxes.find(box => box.id === omitted.id)?.tracking, undefined);
     return '판매채널에 등록된 상자와 송장이 없는 상자를 확인했습니다.';
   }]);
+});
+
+test('당일 송장이 연결되어도 재고를 편집하고 출고 완료 때만 카드가 회색으로 바뀐다', {
+  skip: browserModule ? false : 'SYSTEM0_TEST_BROWSER_MODULE에 Playwright 모듈 경로를 지정하면 실행합니다.',
+}, async t => {
+  const { baseUrl, boxes: [box], read, registered } = await prepare(t, 1);
+  const boardPath = `/api/shipping/board?date=${days.d2}`;
+  const { chromium } = await import(browserModule);
+  const browser = await chromium.launch({ executablePath: process.env.SYSTEM0_TEST_CHROME_PATH || undefined });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1080, height: 960 } });
+  await page.clock.setFixedTime(new Date());
+  await page.goto(baseUrl + `/shipping-board.html?date=${days.d2}`);
+  const card = page.locator('#registered-groups .shipment-card');
+  await card.locator('summary').click();
+  const color = () => card.evaluate(node => getComputedStyle(node).backgroundColor);
+  const rose = await color();
+  assert.equal(rose, 'rgb(250, 234, 240)');
+  const stock = card.locator('form').filter({ hasText: '기존 재고' });
+  await stock.getByRole('button', { name: '재고 저장' }).waitFor();
+
+  await read(invoicePath + '/import', multipart({ sourceDate: days.d2, deliveryCompanyCode: 'KGB' },
+    [['courierFiles', labelsFor([box])]]), 201);
+  await page.locator('#refresh-button').click();
+  const detail = card.locator('.dispatch-detail');
+  await detail.getByText('송장 연결', { exact: true }).waitFor();
+  assert.equal(await color(), rose);
+  assert.equal(await card.locator('.bundle-number strong').textContent(), '1');
+  assert.equal(await page.locator('#bundle-count').textContent(), '1');
+  assert.ok(await detail.getByText(box.trackingNumber, { exact: true }).isVisible());
+  assert.ok(await card.getByRole('button', { name: '추가 생산 저장' }).isVisible());
+  await stock.getByRole('spinbutton', { name: '기존 재고' }).fill('1');
+  const stored = page.waitForResponse(response => response.url().endsWith('/api/shipping/ready-stock') && response.request().method() === 'PUT');
+  await stock.getByRole('button', { name: '재고 저장', exact: true }).click();
+  assert.equal((await stored).status(), 200);
+  await card.getByText('포장할 개수', { exact: true }).waitFor();
+  assert.equal(await card.locator('.bundle-number strong').textContent(), '0');
+  assert.equal(await color(), rose);
+  const active = (await read(boardPath)).fulfillment.groups[0];
+  assert.deepEqual([active.boxCount, active.readyStock, active.packingBoxCount], [1, 1, 0]);
+
+  registered.set(box.productOrderId, box.trackingNumber);
+  await detail.getByRole('button', { name: '판매채널 등록 확인', exact: true }).click();
+  await card.getByText('판매채널 송장 등록 완료', { exact: true }).waitFor();
+  assert.equal(await color(), 'rgb(240, 240, 239)');
+  assert.equal(await page.locator('#bundle-count').textContent(), '0');
+  assert.equal(await stock.count(), 0);
+  assert.deepEqual((await read(boardPath)).fulfillment.boxes.map(box => Boolean(box.completedAt)), [true]);
 });
 
 test('쿠팡 이월 상자는 가려진 주소를 확인하고 송장과 등록 완료를 함께 저장한다', {

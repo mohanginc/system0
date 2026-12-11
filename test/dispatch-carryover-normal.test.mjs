@@ -276,7 +276,7 @@ test('3일 출고 시나리오와 웹·디스코드 결과 비교', async t => {
     return { printed, sheets: state.d2Export, status };
   });
 
-  await step('테스트3 · D-2 네이버 13건을 완료하고 송장이 연결된 쿠팡 상자는 포장 대상에서 뺀다', async (entry, state) => {
+  await step('테스트3 · D-2 네이버 13건을 완료하고 송장이 연결된 쿠팡 상자를 당일 출고보드에 유지한다', async (entry, state) => {
     assert.deepEqual(await entry.confirmNaver(d2.date, state.d2Export), expectedCompletion(13));
     const status = await entry.status(d2.date), awaiting = await entry.status();
     assert.deepEqual(sorted(status.filter(box => box.completed).map(box => box.pid)), sorted(pids(preparedD2.slice(0, 13))));
@@ -284,20 +284,22 @@ test('3일 출고 시나리오와 웹·디스코드 결과 비교', async t => {
     assert.deepEqual(awaiting.map(box => [box.pid, box.canComplete, box.canCheckNaver]), [[d2.coupang[0].productOrderId, true, false]]);
     const board = await entry.board(d2.date);
     assert.equal(board.completed, 13);
-    assert.equal(board.boxCount, 6);
-    assert.equal(board.awaiting, 1);
-    assert.deepEqual(board.packingNumbers, state.oldNumbers.slice().sort());
+    const coupangNumber = status.find(box => box.pid === d2.coupang[0].productOrderId).number;
+    state.originalBoardNumbers = [...state.oldNumbers, coupangNumber].sort();
+    assert.equal(board.boxCount, 7);
+    assert.equal(board.awaiting, 0);
+    assert.deepEqual(board.packingNumbers, state.originalBoardNumbers);
     const registeredExport = await entry.logen(d2.date, '09:20:00', 1);
     assert.deepEqual(sellerRows(registeredExport), sellerIds([d2.coupang[0]]));
     return { status, awaiting, board, registeredExport };
   });
 
-  await step('테스트4 · 송장 연결 상자는 원래 날짜의 확인 대기에 남고 기존 6상자만 이월한다', async (entry, state) => {
+  await step('테스트4 · 송장 연결 상자는 원래 날짜에 남고 송장이 없는 기존 6상자만 이월한다', async (entry, state) => {
     assert.deepEqual(await entry.collect(d1), [8, 2]);
     const previousBoard = await entry.board(d2.date);
     assert.equal(previousBoard.completed, 13);
-    assert.equal(previousBoard.awaiting, 1);
-    assert.deepEqual(previousBoard.packingNumbers, state.oldNumbers.slice().sort());
+    assert.equal(previousBoard.awaiting, 0);
+    assert.deepEqual(previousBoard.packingNumbers, state.originalBoardNumbers);
     await entry.register(d1, pids(preparedD1), '14:20:00');
     await entry.register(d1, pids(waitingD1), '14:21:00');
     const board = await entry.board(d1.date), status = await entry.status(d1.date);
