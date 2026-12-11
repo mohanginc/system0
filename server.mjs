@@ -18,7 +18,6 @@ import { logenExport } from './lib/logen-export.mjs';
 import { createNaverClient } from './lib/naver.mjs';
 import { refreshOrderChannelStatus } from './lib/order-channel-status.mjs';
 import { orderStatusHistory } from './lib/order-status-history.mjs';
-import { setManualDispatchTracking } from './lib/manual-dispatch-tracking.mjs';
 import { createNaverDispatchSchedule } from './lib/naver-dispatch-schedule.mjs';
 import { previewShippingBoard } from './lib/shipping-preview.mjs';
 import { productCatalog, addProduct, linkProductName, productCostHistory, addProductCost, setProductShippingFee } from './lib/products.mjs';
@@ -32,7 +31,7 @@ import { CARRIERS, unlockNaverFiles, classifyInvoiceFiles, prepareInvoiceFile, i
   exportInvoices, downloadInvoices, invoiceFileOrderIds, latestInvoice, refreshInvoiceStatus, refreshOutsideInvoiceStatus,
   invoiceView, invoiceSourceView, invoiceDateRunIds, checkInvoiceDate, applyInvoiceTrackingReview, confirmInvoiceTracking, lookupInvoiceOrder,
   checkNaverDispatchBox, confirmCoupangDispatchAddress, dispatchBoxTracking, findNaverDispatchRun,
-  naverDispatchRecheckCandidateIds, pendingNaverAddressReviewBoxIds, manualDispatchLabelClaims, manualDispatchBoxLabel } from './lib/invoices.mjs';
+  naverDispatchRecheckCandidateIds, pendingNaverAddressReviewBoxIds, linkManualDispatchTracking, resolveInvoiceAddressReview } from './lib/invoices.mjs';
 import { createInvoiceExportFile, listInvoiceExportFiles, downloadInvoiceExportFile } from './lib/invoice-export-files.mjs';
 import { expireInvoiceUnpacked, listInvoiceUnpackedBoxes, setInvoiceUnpacked } from './lib/invoice-unpacked.mjs';
 import { readDiscordConfig, discordScopeAllowed, discordEnvPath } from './lib/discord-config.mjs';
@@ -272,6 +271,19 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
     const id = ensureInvoice(request, response);
     if (id) response.json(invoiceView(db, id));
   });
+  work('post', '/api/invoices/:id/address-reviews', 'invoice.address.review', orderStatusRequest((request, response) => {
+    const id = ensureInvoice(request, response, true);
+    if (!id) return;
+    const decision = ['confirm', 'hold'].includes(request.body?.decision) ? request.body.decision : null;
+    audit.scope(request, { productOrderIds: [], details: { decision } });
+    const result = audit.write(request, () => {
+      const result = resolveInvoiceAddressReview(db, id, request.body,
+        ({ boxId, provider }) => audit.scope(request, { dispatchBoxIds: [boxId], details: { decision, provider } }));
+      audit.scope(request, { unchanged: !result.changed });
+      return result.view;
+    });
+    response.set('Cache-Control', 'no-store').json(result);
+  }));
   app.get('/api/invoices/:id/unpacked-boxes', (request, response) => {
     const id = ensureInvoice(request, response);
     if (id) response.json({ boxes: listInvoiceUnpackedBoxes(db, id) });
@@ -563,12 +575,7 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
     const boxId = Number(request.params.boxId);
     if (Number.isSafeInteger(boxId) && boxId > 0) audit.scope(request, { dispatchBoxIds: [boxId] });
     const result = audit.write(request, () => {
-      const saved = setManualDispatchTracking(db, boxId, request.body, {
-        readTracking: ids => dispatchBoxTracking(db, ids),
-        findLabelClaims: (carrier, number) => manualDispatchLabelClaims(db, carrier, number),
-        readBoxLabels: id => manualDispatchBoxLabel(db, id),
-        findCarrier: code => CARRIERS.find(carrier => carrier.code === code),
-      });
+      const saved = linkManualDispatchTracking(db, boxId, request.body);
       audit.scope(request, { unchanged: !saved.changed, details: { boxId, carrierCode: saved.tracking.carrierCode } });
       return saved;
     });

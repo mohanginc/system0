@@ -40,7 +40,7 @@ function harness(initial = detail()) {
     mockApi: async (url, options) => { calls.push({ url, body: JSON.parse(options.body) }); return initial; },
   });
   vm.runInContext(source, context);
-  vm.runInContext(`const renderItemsForTest = renderItems, renderOutsideTargetForTest = renderOutsideTarget;
+  vm.runInContext(`const renderItemsForTest = renderItems, renderOutsideTargetForTest = renderOutsideTarget, showRunForTest = showRun;
     current = fixture; busy = false;
     api = (...args) => mockApi(...args);
     renderItems = () => {}; renderIssues = () => {}; loadHistory = async () => {};
@@ -290,6 +290,116 @@ test('이전 경고 확인과 실제 배송지 확인을 구분하고 체크한 
   assert.deepEqual(h.calls, [{ url: '/api/invoices/8/items', body: {
     expectedVersion: 'version-1', changes: [], issueResolutions: [{ key: 'address-1', note: '', addressConfirmed: true }],
   } }]);
+});
+
+test('같은 주문 목록에서 주소 검토를 하고 연결 후 같은 자리에 일반 행을 표시한다', async () => {
+  const review = { key: 'exact-label-key', recipient: '가상 수취인', productName: '가상 쿠션', dispatchNumber: '20261211-003',
+    trackingNumber: '012345678901', dispatchAddress: '서울 가상구 테스트로 10 201호', courierAddress: '서울 가상구 테스트동 10-1 201호',
+    boxId: 3, internalId: '202612110000000003', source: { fileHash: 'file-a', sourceSheet: '출력완료', sourceRow: 2 }, issueKeys: ['address-1'] };
+  const issue = { key: 'address-1', kind: 'box_recipient_mismatch', message: '로젠 파일의 주소를 확인하세요.',
+    blocking: true, addressConfirmable: true };
+  const courier = { ...review, state: 'unsupported_mall', reason: '원본 검토 안내' };
+  const otherRow = { ...courier, reason: '다른 원본 행', source: { ...courier.source, sourceRow: 3 } };
+  const dispatch = (id, recipient, provider, itemIds, state, courierRowKeys = []) => ({ key: `dispatch-${id}`, sourceType: 'registered_dispatch',
+    source: { dispatchBoxId: id, batchCreatedAt: '2026-12-11T04:00:00.000Z' }, dispatchBoxes: [{ id, dispatchNumber: `20261211-00${id}` }],
+    channels: [provider], recipient, cleanedName: '가상 쿠션', state, itemIds, issues: id === 3 ? ['address-1'] : [],
+    trackingNumbers: [id === 3 ? review.trackingNumber : `01234567890${id}`], courierRowKeys });
+  const naverPending = dispatch(3, '가상 수취인', 'naver', [1], 'hold'), naverReady = dispatch(5, '네이버 수취인', 'naver', [2], 'ready');
+  const manual = dispatch(4, '전화 수취인', 'manual', [], 'ready', ['manual-courier']);
+  const coupang = dispatch(6, '쿠팡 수취인', 'coupang', [], 'ready', ['coupang-courier']);
+  const initial = detail({ summary: {}, addressReviews: [review], orders: [naverPending, naverReady], knownDispatchOrders: [coupang, manual],
+    trackingReview: { groups: [], pendingCount: 0 },
+    unmatchedCouriers: [courier, otherRow, { ...courier, key: 'manual-courier' }, { ...courier, key: 'coupang-courier' }], issues: [issue], items: [
+    { id: 1, productOrderId: 'naver-1', decision: 'hold', note: '', registrationState: 'unchecked', issues: ['address-1'], blockingIssueKeys: ['address-1'] },
+    { id: 2, productOrderId: 'naver-2', decision: 'include', note: '', registrationState: 'unchecked', issues: [], blockingIssueKeys: [] },
+  ] });
+  const h = harness(initial);
+  h.context.mockApi = async (url, options) => {
+    const body = JSON.parse(options.body);
+    h.calls.push({ url, body });
+    return body.decision === 'hold' ? initial : { ...initial, viewVersion: 'version-2', addressReviews: [], resolvedAddressReviews: [review],
+      orders: [{ ...naverPending, state: 'ready' }, naverReady],
+      items: [{ ...initial.items[0], decision: 'include', blockingIssueKeys: [] }, initial.items[1]],
+      issues: [{ ...issue, resolved: true, blocking: false, addressConfirmed: true }] };
+  };
+  h.run(`showRun = showRunForTest; renderPreview = () => {}; renderRegistrationResult = () => {};
+    renderHistory = () => {}; loadArchivedFiles = () => {}; renderItems = renderItemsForTest; renderOutsideTarget = () => {};
+    saveItemDraft(current.items[0], { note: '이 주문의 메모' });
+    saveItemDraft(current.items[1], { decision: 'exclude', note: '다른 주문의 검토' });
+    $('item-filter').value = 'all'; renderItems();`);
+  const list = h.nodes.get('item-rows');
+  const orderRows = () => list.children[0].children.filter(row => row.children[0]?.tagName === 'td');
+  const caseCard = () => childrenWith(orderRows()[0], 'article')[0];
+  const expectRowOrder = () => {
+    assert.equal(orderRows().length, 4);
+    assert.deepEqual(orderRows().slice(1).map(row => row.children[0].children[0].textContent), ['전화 수취인', '네이버 수취인', '쿠팡 수취인']);
+  };
+  expectRowOrder();
+  assert.equal(orderRows()[0].children.length, 1);
+  assert.equal(orderRows()[0].children[0].colSpan, 5);
+  assert.deepEqual(childrenWith(caseCard(), 'dd').map(node => node.textContent), [review.dispatchAddress, review.courierAddress]);
+  assert.ok(childrenWith(caseCard(), 'strong').some(node => node.textContent === `로젠 송장번호 ${review.trackingNumber}`));
+  assert.equal(childrenWith(caseCard(), 'input').length, 0);
+  const pendingWarning = h.run('warningReview([current.issues[0]])');
+  assert.equal(childrenWith(pendingWarning, 'input').length, 0);
+  assert.deepEqual(childrenWith(h.nodes.get('unmatched-rows'), 'tr').map(row => row.children[4].children.at(-1).textContent), ['다른 원본 행']);
+  h.run("$('search').value = '012345678901'; renderItems();");
+  assert.equal(orderRows().length, 1);
+  assert.ok(caseCard());
+  h.run("$('search').value = ''; renderItems();");
+
+  const button = label => childrenWith(caseCard(), 'button').find(node => node.textContent === label);
+  const holding = button('보류').listeners.get('click')();
+  await button('이 송장 연결').listeners.get('click')();
+  assert.equal(h.calls.length, 1);
+  await holding;
+  assert.equal(button('보류').disabled, true);
+  assert.equal(childrenWith(caseCard(), 'span')[0].textContent, '보류');
+  assert.equal(h.run('current.addressReviews.length'), 1);
+  assert.match(h.nodes.get('address-review-feedback').textContent, /보류했습니다/);
+  await button('이 송장 연결').listeners.get('click')();
+  assert.deepEqual(h.calls, ['hold', 'confirm'].map(decision => ({ url: '/api/invoices/8/address-reviews',
+    body: { key: review.key, expectedVersion: 'version-1', decision } })));
+  assert.deepEqual(h.plain('[...itemChanges.values()]'), [
+    { id: 1, decision: 'include', note: '이 주문의 메모' },
+    { id: 2, decision: 'exclude', note: '다른 주문의 검토' },
+  ]);
+  const expectLinkedInPlace = () => {
+    expectRowOrder();
+    assert.equal(caseCard(), undefined);
+    assert.equal(orderRows()[0].children.length, 5);
+    assert.equal(orderRows()[0].children[0].children[0].textContent, '가상 수취인');
+    assert.equal(childrenWith(orderRows()[0].children[3], 'span')[0].textContent, '송장 연결');
+    assert.ok(childrenWith(orderRows()[0].children[2], 'strong').some(node => node.textContent === review.trackingNumber));
+    assert.deepEqual(childrenWith(orderRows()[0].children[1], 'dd').map(node => node.textContent), [review.dispatchAddress, review.courierAddress]);
+    assert.deepEqual(childrenWith(h.nodes.get('unmatched-rows'), 'tr').map(row => row.children[4].children.at(-1).textContent), ['다른 원본 행']);
+  };
+  expectLinkedInPlace();
+  assert.match(h.nodes.get('address-review-feedback').textContent, /연결했습니다/);
+  h.run('showRun(JSON.parse(JSON.stringify(current)));');
+  expectLinkedInPlace();
+});
+
+test('저장된 전화·쿠팡 상자만 있으면 네이버 등록 영역을 접고 미확인 또는 혼합 파일에서는 표시한다', () => {
+  const manual = { state: 'unsupported_mall', providers: ['manual'], dispatchBoxes: [{ id: 4 }] };
+  const coupang = { state: 'unsupported_mall', providers: ['coupang'], dispatchBoxes: [{ id: 5 }] };
+  const run = { id: 8, targetSource: 'collected_orders', matchingVersion: 'version-1' };
+  const known = detail({ items: [], orders: [], summary: { total: 0 }, run, unmatchedCouriers: [manual, coupang] });
+  const mixed = { ...known, items: [detail().items[0]], summary: { total: 1 }, fileActions: { create: true, pendingCount: 1 } };
+  for (const [name, input, hidden] of [
+    ['저장된 전화·쿠팡 상자', known, true],
+    ['연결된 저장 상자가 없는 행', { ...known, unmatchedCouriers: [{ ...manual, dispatchBoxes: [] }] }, false],
+    ['번호를 확인하지 못한 행', { ...known, unmatchedCouriers: [manual, { ...coupang, state: 'invalid_id' }] }, false],
+    ['선택 범위의 네이버 주문', { ...known, orders: [{ sourceType: 'naver_only' }] }, false],
+    ['네이버가 함께 있는 파일', mixed, false],
+  ]) {
+    const h = harness(input);
+    h.run(`renderPreview = () => {}; renderRegistrationResult = () => {}; renderHistory = () => {};
+      loadArchivedFiles = () => {}; showRunForTest(current);`);
+    assert.equal(h.nodes.get('naver-result-section').hidden, hidden, name);
+    assert.equal(h.nodes.get('naver-result-note').hidden, !hidden, name);
+    if (input === mixed) assert.equal(h.nodes.get('export-button').disabled, false);
+  }
 });
 
 test('송장 선택이 남으면 새 파일 생성을 막고 정확한 남은 건수를 표시한다', () => {

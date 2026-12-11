@@ -81,6 +81,20 @@ main.invoice-layout.history-collapsed { display: grid; grid-template-columns: 18
 .issue-review input[type=text] { width: 100%; font-size: 13px; }
 .record-warning.is-resolved strong { color: #646b7c; }
 .issues-list > .record-warning { margin: 0; padding: 14px 20px; }
+.result-section .invoice-table-wrap { container-type: inline-size; }
+.invoice-table tr.invoice-address-order > td[colspan] { padding: 0; }
+.invoice-address-order-content { max-inline-size: 100cqw; }
+.invoice-address-review { display: grid; gap: 10px; padding: 12px clamp(14px, 3vw, 20px); border-top: 1px solid #e5e5e2; }
+.invoice-address-review-header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; font-size: 13px; }
+.invoice-address-review-header small { color: #646b7c; font-size: 12px; overflow-wrap: anywhere; }
+.match-state.address-linked { background: var(--mint); color: var(--navy); }
+.invoice-address-review-addresses { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr)); gap: 6px 16px; margin: 0; }
+.invoice-address-review-addresses dt { margin-bottom: 2px; color: #646b7c; font-size: 11px; }
+.invoice-address-review-addresses dd { margin: 0; font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
+.invoice-address-review-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
+.invoice-address-review-tracking { margin-right: auto; font-size: 12px; font-variant-numeric: tabular-nums; }
+.invoice-address-review-details { padding: 0 clamp(14px, 3vw, 20px) 12px; }
+.invoice-address-review-details[open] > .invoice-address-order-context { display: grid; gap: 8px 16px; margin-top: 8px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); }
 .result-toolbar { border-block: 1px solid #e5e5e2; background: #f5f5f3; display: flex; align-items: center; gap: 9px; padding: 11px 20px; }
 #search { width: 330px; min-width: 0; }
 #item-filter { font-size: 12px; }

@@ -10,6 +10,7 @@ let showRecentHistory = false;
 let dateCheckAvailable = false;
 const selectedBatches = new Map();
 const itemChanges = new Map(), issueChanges = new Map(), trackingChanges = new Map();
+const heldAddressReviews = new Set();
 const registrationLabels = { unchecked: '등록 미조회', pending: '등록 미확인', complete: '등록 확인 완료', conflict: '송장 불일치' };
 const outsideLabels = { external_registered: '네이버 등록 확인 완료', pending: '발송대기 · 파일 누락 가능성', canceled: '취소 확인', returned: '반품 확인', attention: '일부 등록·상태 확인 필요', unknown: '등록 여부 미확인', naver_not_applicable: '네이버 조회 대상 아님', exchange: '맞교환 · 별도 출고' };
 const salesChannelLabels = new Map([['naver', '네이버'], ['coupang', '쿠팡'], ['manual', '수동 주문'], ['kakao', '카카오']]);
@@ -99,7 +100,7 @@ function invoiceApiError(data, fallback) {
 async function api(url, options = {}) {
   const response = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(options.method ? 300000 : 30000), ...options });
   const data = await response.json();
-  if (!response.ok) throw invoiceApiError(data, '송장 업무를 처리하지 못했습니다. 다시 시도해 주세요.');
+  if (!response.ok) throw Object.assign(invoiceApiError(data, '송장 업무를 처리하지 못했습니다. 다시 시도해 주세요.'), { status: response.status });
   return data;
 }
 
@@ -316,6 +317,81 @@ function saveItemDraft(item, fields) {
   for (const control of document.querySelectorAll('[data-item-id]')) if (control.dataset.itemId === key && control !== document.activeElement) control.value = control.classList.contains('item-decision') ? next.decision : next.note || '';
   refreshControls();
 }
+
+function addressReviewFeedback(text = '', error = false) {
+  const feedback = $('address-review-feedback');
+  feedback.textContent = text;
+  feedback.hidden = !text;
+  feedback.setAttribute('role', error ? 'alert' : 'status');
+  feedback.classList.toggle('error', error);
+}
+
+function displayedAddressReviews() {
+  if (!current || scopeUnavailable() || current.rematchRequired) return [];
+  return [...(current.addressReviews || []), ...(current.resolvedAddressReviews || [])];
+}
+
+function addressComparison(review) {
+  const addresses = element('dl', undefined, 'invoice-address-review-addresses');
+  for (const [label, value] of [['주문 배송지', review.dispatchAddress], ['로젠 배송지', review.courierAddress]]) {
+    const line = element('div'); line.append(element('dt', label), element('dd', value)); addresses.append(line);
+  }
+  return addresses;
+}
+
+function renderAddressReview(review) {
+  const card = element('article', undefined, 'invoice-address-review');
+  const header = element('div', undefined, 'invoice-address-review-header'), held = heldAddressReviews.has(review.key);
+  header.append(element('strong', review.recipient || '수취인 정보 없음'));
+  for (const text of [review.productName, review.dispatchNumber ? `출고 상자 ${review.dispatchNumber}` : review.internalId]) {
+    if (text) header.append(element('small', text));
+  }
+  header.append(element('span', held ? '보류' : '배송지 확인 필요', 'match-state needs-review'));
+  const actions = element('div', undefined, 'invoice-address-review-actions');
+  actions.append(element('strong', `로젠 송장번호 ${review.trackingNumber}`, 'invoice-address-review-tracking'));
+  for (const [decision, label] of [['hold', '보류'], ['confirm', '이 송장 연결']]) {
+    const button = element('button', label, decision === 'confirm' ? 'primary' : undefined);
+    button.type = 'button'; button.dataset.locked = String(decision === 'hold' && held);
+    button.disabled = busy || button.dataset.locked === 'true';
+    button.addEventListener('click', () => resolveAddressReview(review, decision)); actions.append(button);
+  }
+  card.append(header, addressComparison(review), actions);
+  return card;
+}
+
+function rebaseAddressReviewDrafts(next) {
+  const items = new Map(next.items.map(item => [item.id, item]));
+  const previousItems = new Map(current.items.map(item => [item.id, item]));
+  for (const [key, draft] of itemChanges) {
+    const item = items.get(draft.id), before = previousItems.get(draft.id);
+    if (!item) { itemChanges.delete(key); continue; }
+    if (draft.decision === before?.decision) draft.decision = item.decision;
+  }
+  const issueKeys = new Set(next.issues.map(issue => issue.key));
+  for (const key of issueChanges.keys()) if (!issueKeys.has(key)) issueChanges.delete(key);
+  const groups = new Set((next.trackingReview?.groups || []).map(group => group.key));
+  for (const key of trackingChanges.keys()) if (!groups.has(key)) trackingChanges.delete(key);
+}
+
+async function resolveAddressReview(review, decision) {
+  if (busy || !current?.addressReviews?.some(candidate => candidate.key === review.key)
+    || decision === 'hold' && heldAddressReviews.has(review.key)) return;
+  const { id } = current.run, expectedVersion = current.viewVersion;
+  setBusy(true); addressReviewFeedback('');
+  try {
+    const next = await api(`/api/invoices/${id}/address-reviews`, invoiceActionOptions({ key: review.key, expectedVersion, decision }));
+    if (decision === 'hold') heldAddressReviews.add(review.key);
+    showRun(next, { keepAddressReviewDrafts: true });
+    addressReviewFeedback(`${review.trackingNumber} 송장을 ${decision === 'hold' ? '보류했습니다.' : '연결했습니다.'}`);
+  } catch (error) {
+    if (error.status === 409) {
+      try { showRun(await api(`/api/invoices/${id}`), { keepAddressReviewDrafts: true }); }
+      catch (refreshError) { addressReviewFeedback(`${error.message} 결과를 갱신하지 못했습니다. ${refreshError.message}`, true); return; }
+    }
+    addressReviewFeedback(error.message, true);
+  } finally { setBusy(false); }
+}
+
 function warningReview(issues, showLocation = false, manualAvailable = false) {
     const issue = issues[0], keys = issues.map(value => value.key);
     const missingOrder = issue.kind === 'missing_saved_order', issueMessage = missingOrder ? '주문 누락 가능성있음' : issue.message;
@@ -329,6 +405,9 @@ function warningReview(issues, showLocation = false, manualAvailable = false) {
     if (issue.source) location.push([issue.source.sourceFile, issue.source.sourceSheet,
       issue.source.sourceRow !== undefined ? `${issue.source.sourceRow}행` : ''].filter(Boolean).join(' · '));
     if (showLocation && location.length) description.append(element('small', location.filter(Boolean).join('\n')));
+    if (issue.kind === 'box_recipient_mismatch' && displayedAddressReviews().some(review => review.issueKeys?.includes(issue.key))) {
+      row.append(description); return row;
+    }
     if (['registration_recheck', 'tracking_review_required'].includes(issue.kind)) {
       description.append(element('small', issue.kind === 'tracking_review_required' ? '적용 송장과 교체·분할 상자를 선택하세요.'
         : '하단의 등록 상태 확인을 눌러 현재 상태를 다시 조회하세요.'));
@@ -579,29 +658,54 @@ function trackingChoices(order, linked) {
 }
 function displayedOrders() {
   const orders = scopeUnavailable() ? previewOrders : current?.currentOrders || current?.orders || previewOrders;
-  return [...orders.filter(order => order.sourceType === 'naver_only'), ...orders.filter(order => order.sourceType !== 'naver_only')];
+  const rows = [...orders.filter(order => order.sourceType === 'naver_only'), ...orders.filter(order => order.sourceType !== 'naver_only')];
+  if (scopeUnavailable() || current?.rematchRequired) return rows;
+  const boxNumber = order => order.dispatchBoxes?.[0]?.dispatchNumber || order.internalId || '';
+  const byBox = (a, b) => boxNumber(a).localeCompare(boxNumber(b), 'ko', { numeric: true });
+  for (const order of [...(current?.knownDispatchOrders || [])].sort(byBox)) {
+    let position = rows.length;
+    for (const [index, row] of rows.entries()) {
+      if (row.sourceType !== 'registered_dispatch' || row.source?.batchCreatedAt !== order.source?.batchCreatedAt) continue;
+      position = index + 1;
+      if (byBox(row, order) > 0) { position = index; break; }
+    }
+    rows.splice(position, 0, { ...order, nonNaverDispatch: true });
+  }
+  return rows;
 }
 function renderItems() {
   const query = $('search').value.trim().toLocaleLowerCase(), filter = $('item-filter').value;
   const allOrders = displayedOrders();
+  const reviews = displayedAddressReviews(), resolvedReviews = new Set((current.resolvedAddressReviews || []).map(review => review.key));
+  const orderReviews = new Map(allOrders.map(order => {
+    const ids = new Set([order.source?.dispatchBoxId, ...(order.dispatchBoxes || []).map(box => box.id)]);
+    return [order, reviews.filter(review => review.boxId && ids.has(review.boxId) || review.internalId && review.internalId === order.internalId)];
+  }));
   const orders = allOrders.filter(order => {
     const linked = current.items.filter(item => order.itemIds.includes(item.id)).map(draftItem);
     const readonly = readOnlyOrder(order);
-    const matches = filter === 'all' || (filter === 'attention' ? Boolean(matchClass(order.state)) || (!readonly && linked.some(item => item.decision === 'hold'))
+    const orderCases = orderReviews.get(order);
+    const matches = filter === 'all' || (filter === 'attention' ? Boolean(matchClass(order.state)) || (!readonly && (orderCases.some(review => !resolvedReviews.has(review.key)) || linked.some(item => item.decision === 'hold')))
       : filter === 'registered' ? ['complete', 'external_registered'].includes(order.state) : filter === 'include' ? order.trackingNumbers.length > 0
       : readonly ? order.state === ({hold:'hold',exclude:'excluded'}[filter] || filter) : linked.some(item => item.decision === filter));
-    return matches && (!query || [order.recipient, order.phone, order.cleanedName, order.originalName, order.optionName, order.orderId, order.internalId, ...order.trackingNumbers, ...linked.map(item => item.productOrderId)].join(' ').toLocaleLowerCase().includes(query));
+    return matches && (!query || [order.recipient, order.phone, order.cleanedName, order.originalName, order.optionName, order.orderId, order.internalId,
+      ...order.trackingNumbers, ...(order.productOrderIds || []), ...orderCases.map(review => review.trackingNumber), ...linked.map(item => item.productOrderId)]
+      .join(' ').toLocaleLowerCase().includes(query));
   });
-  const fragment = document.createDocumentFragment();
+  const fragment = document.createDocumentFragment(), placedReviews = new Set();
   for (const group of orderGroups(orders)) {
     fragment.append(groupHeading(group, 5));
     for (const order of group.orders) {
     const linked = current.items.filter(item => order.itemIds.includes(item.id)), readonly = readOnlyOrder(order), row = element('tr', undefined, matchClass(order.state));
+    const orderCases = orderReviews.get(order);
+    const linkedCases = orderCases.filter(review => resolvedReviews.has(review.key));
+    const addressCases = readonly ? [] : orderCases.filter(review => !resolvedReviews.has(review.key) && !placedReviews.has(review.key));
+    const addressRow = addressCases.length > 0, cell = () => element(addressRow ? 'div' : 'td');
     row.classList.toggle('is-excluded', order.state === 'excluded');
     row.classList.toggle('combined-order', linked.length > 1);
-    const recipient = element('td'); recipient.append(element('strong', order.recipient || '수취인 정보 없음')); if (order.phone) recipient.append(element('small', order.phone));
-    for (const item of linked) recipient.append(element('small', item.productOrderId));
-    const product = element('td'); product.append(element('strong', order.cleanedName || order.originalName || '상품명 미정리'));
+    const recipient = cell(); recipient.append(element('strong', order.recipient || '수취인 정보 없음')); if (order.phone) recipient.append(element('small', order.phone));
+    for (const number of order.nonNaverDispatch ? order.productOrderIds || [] : linked.map(item => item.productOrderId)) recipient.append(element('small', number));
+    const product = cell(); product.append(element('strong', order.cleanedName || order.originalName || '상품명 미정리'));
     product.append(element('small', orderChannels(order)));
     if (['naver_only', 'saved_product'].includes(order.sourceType) && order.optionName && order.optionName !== order.cleanedName) product.append(element('small', `선택 옵션: ${order.optionName}`));
     const location = sourceLocation(order.source);
@@ -609,6 +713,7 @@ function renderItems() {
     if (location && !sources.some(source => source.includes(location))) sources.push(location);
     const details = element('details');
     details.append(element('summary', '주문 원본'), element('p', sources.join('\n') || (order.internalId ? `내부 출고번호: ${order.internalId}` : order.reason || '연결된 자료가 없습니다.')));
+    for (const candidate of linkedCases) details.append(addressComparison(candidate));
     product.append(details);
     if (readonly && order.originalOrder) {
       const original = order.originalOrder, history = element('details'); history.append(element('summary', '당시 매칭 이력'));
@@ -616,7 +721,7 @@ function renderItems() {
       history.append(element('p', [matchLabel(original.state), original.reason, ...(original.trackingNumbers || []), ...warnings.map(issue => issue.message)].filter(Boolean).join('\n')));
       product.append(history);
     }
-    const tracking = element('td');
+    const tracking = cell();
     const manual = (current.manualTracking?.groups || []).find(group => linked.some(item => item.productOrderId === group.productOrderId));
     if (readonly) for (const number of order.trackingNumbers) tracking.append(element('strong', number));
     else tracking.append(trackingChoices(order, linked));
@@ -627,7 +732,10 @@ function renderItems() {
       button.addEventListener('click', () => openManualTracking(manual)); tracking.append(button);
     }
     const history = shipmentHistory(linked, order.courierRows); if (history) tracking.append(history);
-    const review = element('td');
+    const review = cell();
+    if (linkedCases.length || order.nonNaverDispatch && order.state === 'ready') {
+      review.append(element('span', '송장 연결', 'match-state address-linked'));
+    }
     if (readonly) {
       const latest = order.latestStatus || {};
       if (latest.runId) {
@@ -656,8 +764,9 @@ function renderItems() {
       }
       appendWarnings(review, active, Boolean(manual));
     }
-    const registration = element('td');
-    if (readonly) {
+    const registration = cell();
+    if (order.nonNaverDispatch) registration.append(element('small', '—'));
+    else if (readonly) {
       const state = order.latestStatus?.registrationState || 'unchecked', complete = ['complete','external_registered'].includes(order.state);
       const label = ['canceled','returned'].includes(order.state) ? matchLabel(order.state) : complete ? '등록 확인 완료' : registrationLabels[state] || matchLabel(order.state);
       registration.append(element('span', label, `registration-badge ${complete ? 'registered' : state}`));
@@ -685,7 +794,21 @@ function renderItems() {
       }
       if (!linked.length) registration.append(element('small', order.state === 'not_matched' ? '매칭 전' : '등록 대상 미연결'));
     }
-    row.append(recipient, product, tracking, review, registration); fragment.append(row);
+    if (addressRow) {
+      row.classList.add('invoice-address-order', 'needs-review');
+      const wideCell = element('td'), content = element('div', undefined, 'invoice-address-order-content'); wideCell.colSpan = 5;
+      for (const candidate of addressCases) {
+        placedReviews.add(candidate.key);
+        content.append(renderAddressReview(candidate));
+      }
+      const details = element('details', undefined, 'invoice-address-review-details'), context = element('div', undefined, 'invoice-address-order-context');
+      details.open = linked.some(item => itemChanges.has(String(item.id))) || (order.issues || []).some(key => issueChanges.has(key))
+        || (current.trackingReview?.groups || []).some(group => trackingChanges.has(group.key) && group.itemIds.some(id => order.itemIds.includes(id)));
+      context.append(recipient, product, tracking, review, registration);
+      details.append(element('summary', '주문·검토 상세'), context);
+      content.append(details); wideCell.append(content); row.append(wideCell);
+    } else row.append(recipient, product, tracking, review, registration);
+    fragment.append(row);
     }
   }
   $('item-rows').replaceChildren(fragment); $('items-empty').hidden = Boolean(orders.length);
@@ -730,31 +853,58 @@ function renderOutsideTarget() {
   $('outside-target-rows').replaceChildren(fragment);
 }
 function renderUnmatched() {
-  const unmatched = scopeUnavailable() ? [] : current.unmatchedCouriers || [], fragment = document.createDocumentFragment();
+  const reviews = displayedAddressReviews();
+  const represented = new Set((current.knownDispatchOrders || []).flatMap(order => order.courierRowKeys || []));
+  const unmatched = scopeUnavailable() ? [] : (current.unmatchedCouriers || []).filter(courier => !represented.has(courier.key) && !reviews.some(review => {
+    if (!review.internalId || review.internalId !== courier.internalId || review.trackingNumber !== courier.trackingNumber) return false;
+    const source = courier.source || courier;
+    return ['fileHash', 'sourceFile', 'sourceSheet', 'sourceRow'].every(key =>
+      review.source?.[key] == null || source[key] == null || review.source[key] === source[key]);
+  }));
+  const fragment = document.createDocumentFragment();
   for (const courier of unmatched) {
-    const row = element('tr', undefined, matchClass(courier.state)), location = element('td'), recipient = element('td');
+    const state = courier.trackingLinked ? 'ready' : courier.state;
+    const row = element('tr', undefined, matchClass(state)), location = element('td'), recipient = element('td');
     location.append(element('small', sourceLocation(courier.source || courier), 'source-location'));
     recipient.append(element('strong', courier.recipient || '수취인 정보 없음')); if (courier.phone) recipient.append(element('small', courier.phone));
     recipient.append(element('small', salesChannels(courier.channels || courier.providers || [])));
     const internal = element('td', courier.internalId || '번호 없음'), tracking = element('td', courier.trackingNumber || '번호 없음'), status = element('td');
-    const warnings = warningsForCourier(courier);
-    status.append(element('span', matchLabel(courier.state), `match-state ${matchClass(courier.state)}`));
-    for (const text of new Set(warnings.length ? warnings.map(issue => issue.message) : [courier.reason])) {
-      if (text) status.append(element('small', text, 'match-reason'));
+    status.append(element('span', courier.trackingLinked ? '송장 연결' : matchLabel(state), `match-state ${matchClass(state)}`));
+    if (!courier.trackingLinked) {
+      const warnings = warningsForCourier(courier);
+      for (const text of new Set(warnings.length ? warnings.map(issue => issue.message) : [courier.reason])) {
+        if (text) status.append(element('small', text, 'match-reason'));
+      }
     }
     row.append(location, recipient, internal, tracking, status); fragment.append(row);
   }
   $('unmatched-rows').replaceChildren(fragment); $('unmatched-section').hidden = !unmatched.length; $('unmatched-count').textContent = `원본 ${count(unmatched.length)}행`;
 }
-function showRun(data) {
+
+function onlyKnownNonNaverBoxes(data) {
+  const couriers = data.unmatchedCouriers || [];
+  return !data.scopeRequired && !data.rematchRequired && data.summary?.total === 0 && !data.items.length && !data.orders?.length
+    && !data.currentOrders?.length && couriers.length > 0 && couriers.every(courier => {
+      const providers = courier.providers || courier.channels || [];
+      return courier.state === 'unsupported_mall' && providers.length > 0
+        && providers.every(provider => provider === 'manual' || provider === 'coupang')
+        && courier.dispatchBoxes?.some(box => Number.isSafeInteger(box.id) && box.id > 0);
+    });
+}
+
+function showRun(data, { keepAddressReviewDrafts = false } = {}) {
   data.rematchRequired ??= !data.run.matchingVersion;
-  current = data; itemChanges.clear(); issueChanges.clear(); trackingChanges.clear(); $('upload-section').hidden = false; $('preview-section').hidden = true; $('run-section').hidden = false;
+  if (current?.run.id !== data.run.id) heldAddressReviews.clear();
+  if (keepAddressReviewDrafts) rebaseAddressReviewDrafts(data);
+  else { itemChanges.clear(); issueChanges.clear(); trackingChanges.clear(); addressReviewFeedback(''); }
+  current = data; $('upload-section').hidden = false; $('preview-section').hidden = true; $('run-section').hidden = false;
+  $('naver-result-section').hidden = onlyKnownNonNaverBoxes(data);
+  $('naver-result-note').hidden = !$('naver-result-section').hidden;
   $('saved-naver-password').value = '';
   renderPreview();
   const collected = data.run.targetSource === 'collected_orders';
   const dates = [...new Set([...(data.batches || []).map(batch => workDate(batch.createdAt)), ...data.items.map(item => item.sourceDate).filter(Boolean)])].sort();
   $('source-message').textContent = `처리 날짜 ${data.run.sourceDate || selectedSourceDate} · ${dates.length ? `원본 날짜 ${dates.join(' · ')}` : '연결된 저장 원본 없음'} · ${collected ? '저장한 출고 상자 기준' : '네이버 파일 기준'}`;
-  $('items-description').textContent = `${collected ? '로젠 파일과 연결된 네이버 주문' : '네이버 파일에 있는 주문'}을 원본 날짜·작업별로 표시합니다. 합배송된 상품주문번호는 같은 행에 함께 표시합니다.`;
   $('outside-target-title').textContent = collected ? '이번 송장 매칭에 포함되지 않은 관련 주문' : '이번 네이버 파일에 없는 관련 주문';
   const unavailable = scopeUnavailable();
   $('saved-files').hidden = unavailable && !data.run.rematchAvailable; $('import-form').hidden = !unavailable && !data.rematchRequired;
