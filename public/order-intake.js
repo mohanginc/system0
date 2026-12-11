@@ -18,6 +18,7 @@ const deliveryFields = {
 };
 let busy = false, editedName = null, barcodeOrder = null, editedDelivery = null, ordersData = null, activeSearch = '', dispatchNavigation = false;
 let pendingNaverFile = null, manualOrder = null, manualSubmission = null;
+let statusInspection = null;
 const editor = createPackingEditor({ api, isBusy: () => busy, setBusy, message, renderOrders, reloadOrders: () => loadOrders(),
   getOrders: () => ordersData ? [...new Set(orderListEntries(ordersData).map(({ order }) => order))] : [],
   onPlanDelivery: (order, box) => openDelivery(order, box),
@@ -56,7 +57,7 @@ function setBusy(value, collectLabel = '네이버 수집·발주확인') {
   busy = value;
   $('intake-results').setAttribute('aria-busy', String(value));
   $('collect-button').textContent = collectLabel;
-  for (const control of document.querySelectorAll('.intake-heading button, .intake-heading input, .intake-heading select, #intake-search button, #intake-search input, #retry-button, #naver-password-dialog button, #naver-password-dialog input, #order-review button, #order-review select, #order-delivery button, #order-delivery input, #order-delivery textarea, .intake-name-edit, .intake-name-editor input, .intake-name-editor button, .intake-order-actions button, .dispatch-completion-action')) {
+  for (const control of document.querySelectorAll('.intake-heading button, .intake-heading input, .intake-heading select, #intake-search button, #intake-search input, #retry-button, #naver-password-dialog button, #naver-password-dialog input, #order-review button, #order-review select, #order-delivery button, #order-delivery input, #order-delivery textarea, .intake-name-edit, .intake-name-editor input, .intake-name-editor button, .intake-order-actions button, .intake-status-button, .dispatch-completion-action')) {
     control.disabled = value;
   }
   editor.syncControls();
@@ -81,6 +82,120 @@ function orderStatus(order) {
   if (!order.skuBarcode) return ['바코드 없음', 'attention'];
   if (order.namingStatus === 'attention') return ['상품명 확인 필요', 'attention'];
   return order.namingStatus === 'confirmed' ? ['검수 완료', 'confirmed'] : ['정리 완료', 'confirmed'];
+}
+
+function addStatusButton(group, label, state, order, box) {
+  const button = element('button', label, `status ${state} intake-status-button`);
+  button.type = 'button';
+  button.id = `order-status-${order.id}-${box?.dispatched ? 'dispatch' : 'packing'}-${box?.id ?? 'order'}-${group.children.length}`;
+  button.disabled = busy;
+  button.title = '주문 처리 이력 보기';
+  button.setAttribute('aria-haspopup', 'dialog');
+  button.setAttribute('aria-label', `${label} · ${box?.title || orderNumber(order)} 처리 이력 보기`);
+  button.addEventListener('click', () => openStatusHistory(order, box?.dispatched ? box : null, button));
+  group.append(button);
+}
+
+function statusFeedback(text = '', error = false) {
+  const feedback = $('order-status-feedback');
+  feedback.textContent = text;
+  feedback.hidden = !text;
+  feedback.setAttribute('role', error ? 'alert' : 'status');
+}
+
+async function readStatusHistory(inspection) {
+  const { order, box } = inspection;
+  const query = box ? `?boxId=${box.id}` : '';
+  const data = await api(`/api/order-intake/orders/${order.id}/status-history${query}`);
+  if (inspection !== statusInspection) return;
+  inspection.data = data;
+  const status = $('order-status-current'), channel = data.channelStatus;
+  status.hidden = !channel?.label;
+  status.textContent = channel?.label ? `${channel.label}${channel.observedAt ? ` · 확인 ${collectedAt(channel.observedAt)}` : ''}` : '';
+  const sourceLabels = { web: '웹', discord: '디스코드', system: '자동 확인', naver: '네이버', coupang: '쿠팡', logen: '로젠', manual: '수동' };
+  $('order-status-entries').replaceChildren(...data.entries.map(entry => {
+    const row = element('li', ''), header = element('div', '', 'intake-history-entry');
+    header.append(element('strong', entry.label));
+    if (entry.at) {
+      const time = element('time', collectedAt(entry.at));
+      time.dateTime = entry.at;
+      header.append(time);
+    }
+    row.append(header);
+    const source = [sourceLabels[entry.source] || entry.source, entry.dispatchNumber,
+      entry.changedAt && entry.changedAt !== entry.at ? `상태 변경 ${collectedAt(entry.changedAt)}` : ''].filter(Boolean).join(' · ');
+    if (source) row.append(element('small', source));
+    if (entry.detail) row.append(element('p', entry.detail));
+    return row;
+  }));
+  $('order-status-naver-check').hidden = !data.canRefreshNaver;
+  $('manual-tracking-form').hidden = !data.manualTracking?.carriers.length;
+  $('manual-tracking-carrier').replaceChildren(...(data.manualTracking?.carriers || []).map(({ code, name }) => new Option(name, code)));
+}
+
+async function openStatusHistory(order, box, trigger) {
+  const dialog = $('order-status-history');
+  if (busy || dialog.open) return;
+  const inspection = { order, box, trigger };
+  statusInspection = inspection;
+  $('order-status-order').textContent = [orderNumber(order), box?.title].filter(Boolean).join(' · ');
+  $('order-status-current').hidden = $('order-status-naver-check').hidden = $('manual-tracking-form').hidden = true;
+  $('manual-tracking-number').value = $('manual-tracking-reason').value = '';
+  $('order-status-entries').replaceChildren();
+  statusFeedback('처리 이력을 불러오고 있습니다.');
+  dialog.showModal();
+  try {
+    await readStatusHistory(inspection);
+    if (inspection === statusInspection) statusFeedback(inspection.data.entries.length ? '' : '표시할 처리 이력이 없습니다.');
+  } catch (error) {
+    if (inspection === statusInspection) statusFeedback(error.message, true);
+  }
+}
+
+async function writeStatusHistory(route, body, success = '네이버 주문 상태를 확인했습니다.') {
+  const inspection = statusInspection;
+  if (!inspection) return;
+  if (!canUpdateOrders()) {
+    if (!busy) statusFeedback('포장 변경을 먼저 저장하거나 취소해 주세요.', true);
+    return;
+  }
+  inspection.writing = true;
+  $('manual-tracking-fields').disabled = $('close-order-status').disabled = $('order-status-naver-check').disabled = true;
+  setBusy(true);
+  statusFeedback(body ? '송장을 저장하고 있습니다.' : '네이버 주문 상태를 확인하고 있습니다.');
+  let saved = false;
+  try {
+    await api(route, body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : { method: 'POST' });
+    saved = true;
+    if (body) $('manual-tracking-number').value = $('manual-tracking-reason').value = '';
+    const listError = await refreshAfterWrite();
+    await readStatusHistory(inspection);
+    statusFeedback(listError ? `${success} ${listError}` : success, Boolean(listError));
+  } catch (error) {
+    statusFeedback(saved ? `${success} 처리 이력을 갱신하지 못했습니다. ${error.message}` : error.message, true);
+  } finally {
+    inspection.writing = false;
+    $('manual-tracking-fields').disabled = $('close-order-status').disabled = $('order-status-naver-check').disabled = false;
+    setBusy(false);
+  }
+}
+
+function refreshStatusHistory() {
+  if (!statusInspection?.data?.canRefreshNaver) return;
+  return writeStatusHistory(`/api/order-intake/orders/${statusInspection.order.id}/channel-status/check`);
+}
+
+function saveManualTracking(event) {
+  event.preventDefault();
+  const manual = statusInspection?.data?.manualTracking;
+  if (!manual) return;
+  const carrierCode = $('manual-tracking-carrier').value, trackingNumber = $('manual-tracking-number').value.trim(),
+    reason = $('manual-tracking-reason').value.trim();
+  if (!manual.carriers.some(carrier => carrier.code === carrierCode) || !/^\d{10,14}$/.test(trackingNumber) || !reason || reason.length > 200) {
+    statusFeedback('택배사, 숫자 10~14자리 송장번호와 입력 사유를 확인해 주세요.', true);
+    return;
+  }
+  return writeStatusHistory(`/api/dispatch-completion/${manual.boxId}/manual-tracking`, { carrierCode, trackingNumber, reason }, '송장을 연결했습니다.');
 }
 
 function dispatchBlockReason(order, box, destinationReady) {
@@ -411,16 +526,19 @@ function renderOrders() {
     const [label, state] = orderStatus(order);
     const status = row.insertCell();
     const labels = element('div', '', 'intake-statuses');
-    if (box?.tracking?.registrationRecheck) labels.append(element('span', '판매채널 송장 재확인 필요', 'status attention'));
-    else if (box?.completedAt) labels.append(element('span', hasSalesChannel ? '판매채널 송장 등록 완료' : '출고 완료', 'status dispatch-complete'));
-    else if (box?.tracking?.number) labels.append(element('span', '송장 연결', 'status tracking-recorded'));
-    else if (box?.canConfirmAddress) labels.append(element('span', '배송지 확인 필요', 'status attention'));
-    else if (box?.tracking?.needsReview) labels.append(element('span', '송장 확인 필요', 'status attention'));
-    else if (dispatched || (registered && !hasHistory)) {
-      labels.append(element('span', dispatched ? '출고 등록' : '부분 출고 등록', 'status dispatched'));
+    const addStatus = (text, style) => addStatusButton(labels, text, style, order, box);
+    const external = order.channelStatus;
+    if (external?.label && external.highlight !== false) addStatus(external.label, 'attention');
+    else {
+      if (box?.tracking?.registrationRecheck) addStatus('판매채널 송장 재확인 필요', 'attention');
+      else if (box?.completedAt) addStatus(hasSalesChannel ? '판매채널 송장 등록 완료' : '출고 완료', 'dispatch-complete');
+      else if (box?.tracking?.number) addStatus('송장 연결', 'tracking-recorded');
+      else if (box?.canConfirmAddress) addStatus('배송지 확인 필요', 'attention');
+      else if (box?.tracking?.needsReview) addStatus('송장 확인 필요', 'attention');
+      else if (dispatched || (registered && !hasHistory)) addStatus(dispatched ? '출고 등록' : '부분 출고 등록', 'dispatched');
+      if ((!dispatched && !order.manuallyCanceled) || order.canceled) addStatus(label, state);
     }
-    if ((!dispatched && !order.manuallyCanceled) || order.canceled) labels.append(element('span', label, `status ${state}`));
-    if (order.manuallyCanceled) labels.append(element('span', '수동 취소', 'status manual-canceled'));
+    if (order.manuallyCanceled) addStatus('수동 취소', 'manual-canceled');
     status.append(labels);
     const dispatchNotice = !dispatched && dispatchBlockReason(order, box, destinationReady);
     if (dispatchNotice) status.append(element('small', dispatchNotice, 'destination-attention'));
@@ -964,6 +1082,15 @@ function initIntakeFreeze() {
   apply();
 }
 
+$('order-status-naver-check').addEventListener('click', refreshStatusHistory);
+$('manual-tracking-form').addEventListener('submit', saveManualTracking);
+$('close-order-status').addEventListener('click', () => $('order-status-history').close());
+$('order-status-history').addEventListener('cancel', event => { if (statusInspection?.writing) event.preventDefault(); });
+$('order-status-history').addEventListener('close', () => {
+  const trigger = statusInspection?.trigger;
+  statusInspection = null;
+  if (trigger) $(trigger.id)?.focus({ preventScroll: true });
+});
 initIntakeFreeze();
 function searchOrders(mode = new URLSearchParams(activeSearch).get('dispatch')) {
   if (!canUpdateOrders()) { syncDispatchSearch(new URLSearchParams(activeSearch).get('dispatch')); return; }

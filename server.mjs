@@ -16,6 +16,9 @@ import { checkDispatchCancellations } from './lib/dispatch-cancellations.mjs';
 import { dispatchCompletionActions, getDispatchCompletion, pendingDispatchBoxIds, setDispatchCompletion } from './lib/dispatch-completion.mjs';
 import { logenExport } from './lib/logen-export.mjs';
 import { createNaverClient } from './lib/naver.mjs';
+import { refreshOrderChannelStatus } from './lib/order-channel-status.mjs';
+import { orderStatusHistory } from './lib/order-status-history.mjs';
+import { setManualDispatchTracking } from './lib/manual-dispatch-tracking.mjs';
 import { createNaverDispatchSchedule } from './lib/naver-dispatch-schedule.mjs';
 import { previewShippingBoard } from './lib/shipping-preview.mjs';
 import { productCatalog, addProduct, linkProductName, productCostHistory, addProductCost, setProductShippingFee } from './lib/products.mjs';
@@ -29,7 +32,7 @@ import { CARRIERS, unlockNaverFiles, classifyInvoiceFiles, prepareInvoiceFile, i
   exportInvoices, downloadInvoices, invoiceFileOrderIds, latestInvoice, refreshInvoiceStatus, refreshOutsideInvoiceStatus,
   invoiceView, invoiceSourceView, invoiceDateRunIds, checkInvoiceDate, applyInvoiceTrackingReview, confirmInvoiceTracking, lookupInvoiceOrder,
   checkNaverDispatchBox, confirmCoupangDispatchAddress, dispatchBoxTracking, findNaverDispatchRun,
-  naverDispatchRecheckCandidateIds, pendingNaverAddressReviewBoxIds } from './lib/invoices.mjs';
+  naverDispatchRecheckCandidateIds, pendingNaverAddressReviewBoxIds, manualDispatchLabelClaims, manualDispatchBoxLabel } from './lib/invoices.mjs';
 import { createInvoiceExportFile, listInvoiceExportFiles, downloadInvoiceExportFile } from './lib/invoice-export-files.mjs';
 import { expireInvoiceUnpacked, listInvoiceUnpackedBoxes, setInvoiceUnpacked } from './lib/invoice-unpacked.mjs';
 import { readDiscordConfig, discordScopeAllowed, discordEnvPath } from './lib/discord-config.mjs';
@@ -147,6 +150,14 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
     fileFilter: excelFileFilter }).single('file');
   const invoiceUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024, files: 100, fields: 3 },
     fileFilter: excelFileFilter }).fields([{ name: 'naverFiles', maxCount: 50 }, { name: 'courierFiles', maxCount: 50 }, { name: 'files', maxCount: 50 }]);
+  const orderStatusRequest = handler => async (request, response) => {
+    try { await handler(request, response); }
+    catch (error) {
+      if (![400, 404, 409, 502].includes(error.status)) throw error;
+      if (request.workAudit) request.workAudit.errorCode = error.code;
+      response.status(error.status).json({ error: error.message, ...(error.code ? { code: error.code } : {}) });
+    }
+  };
   const idFrom = request => {
     const id = Number(request.params.id);
     if (!Number.isSafeInteger(id) || id < 1) throw new Error('작업 번호를 확인해 주세요.');
@@ -538,7 +549,7 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
             return dispatchBoxTracking(db, ids);
           } });
         audit.scope(request, { unchanged: !saved.changedBoxIds.length, details: { completed: request.body.completed,
-          changedBoxCount: saved.changedBoxIds.length,
+          changedBoxCount: saved.changedBoxIds.length, changedBoxIds: saved.changedBoxIds,
           ...(request.body.addressReviewKey && saved.changedBoxIds.length ? { addressReviewConfirmed: true } : {}) } });
         return saved;
       });
@@ -548,6 +559,21 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
       else throw error;
     }
   });
+  work('post', '/api/dispatch-completion/:boxId/manual-tracking', 'dispatch.tracking.link_manual', orderStatusRequest((request, response) => {
+    const boxId = Number(request.params.boxId);
+    if (Number.isSafeInteger(boxId) && boxId > 0) audit.scope(request, { dispatchBoxIds: [boxId] });
+    const result = audit.write(request, () => {
+      const saved = setManualDispatchTracking(db, boxId, request.body, {
+        readTracking: ids => dispatchBoxTracking(db, ids),
+        findLabelClaims: (carrier, number) => manualDispatchLabelClaims(db, carrier, number),
+        readBoxLabels: id => manualDispatchBoxLabel(db, id),
+        findCarrier: code => CARRIERS.find(carrier => carrier.code === code),
+      });
+      audit.scope(request, { unchanged: !saved.changed, details: { boxId, carrierCode: saved.tracking.carrierCode } });
+      return saved;
+    });
+    response.set('Cache-Control', 'no-store').json(result);
+  }));
   work('post', '/api/dispatch-completion/:boxId/naver-check', 'dispatch.completion.naver_check', async (request, response) => {
     const boxId = Number(request.params.boxId);
     if (!Number.isSafeInteger(boxId) || boxId < 1) return response.status(400).json({ error: '출고 상자 번호를 확인해 주세요.' });
@@ -632,6 +658,18 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
       recipient, orderNumber, dispatchBoxIds }) : getOrderIntake(db);
     response.json({ ...orders, packing: getOrderPacking(db).summary, running: intakeRunning });
   });
+  app.get('/api/order-intake/orders/:id/status-history', orderStatusRequest((request, response) => {
+    const id = Number(request.params.id);
+    const boxId = request.query.boxId === undefined ? undefined : Number(request.query.boxId);
+    response.json(orderStatusHistory(db, id, boxId));
+  }));
+  work('post', '/api/order-intake/orders/:id/channel-status/check', 'order.channel_status.check', orderStatusRequest(async (request, response) => {
+    const id = Number(request.params.id);
+    if (Number.isSafeInteger(id) && id > 0) audit.scope(request, { orderItemIds: [id] });
+    const result = await refreshOrderChannelStatus(db, id, naver);
+    audit.scope(request, { committed: true, details: { channelStatus: result.status.code } });
+    response.json(result);
+  }));
   app.get('/api/order-intake/packing', (_request, response) => response.json(getOrderPacking(db)));
   work('patch', '/api/order-intake/packing', 'packing.update', (request, response) => {
     if (intakeRunning) return response.status(409).json({ error: '주문 수집·상품명 정리가 진행 중입니다.' });

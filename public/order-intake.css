@@ -82,6 +82,8 @@
 .intake-table .box-tracking { color: var(--navy); font-weight: 600; font-variant-numeric: tabular-nums; }
 .intake-table .status.closed { background: var(--soft); color: #454855; }
 .intake-table .status.manual-canceled { background: #f5d3de; color: #8c293e; }
+.intake-table .intake-status-button { min-height: 28px; height: auto; border: 0; text-align: left; }
+.intake-table .intake-status-button:hover:not(:disabled), .intake-table .intake-status-button:focus-visible { text-decoration: underline; text-underline-offset: 2px; }
 .intake-order-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; margin-top: 6px; }
 .intake-action {
   width: 100%; min-width: 0; height: 40px; padding: 0 4px; border-radius: 8px;
@@ -103,6 +105,17 @@
 .intake-review .intake-actions { justify-content: flex-end; margin-top: 16px; }
 .intake-review p { font-size: 12px; line-height: 1.65; overflow-wrap: anywhere; }
 .review-original { color: #5f626b; }
+#order-status-feedback[role=alert] { color: #8c293e; }
+.intake-status-history { width: min(560px, calc(100% - 32px)); max-height: calc(100% - 32px); }
+.intake-status-history h2, .intake-status-history h3 { margin: 0; }
+.intake-status-history h3 { margin-bottom: 12px; font-size: 14px; }
+.intake-status-entries { margin: 0; padding: 0; list-style: none; }
+.intake-status-entries li { padding: 8px 0; border-top: 1px solid var(--border); overflow-wrap: anywhere; }
+.intake-history-entry { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 2px 8px; font-size: 13px; }
+.intake-status-entries small, .intake-history-entry time { color: #5f626b; font-size: 11px; }
+.intake-status-entries p { margin: 3px 0 0; }
+.intake-manual-tracking { padding-top: 12px; margin-top: 12px; border-top: 1px solid var(--border); }
+.intake-manual-tracking input, .intake-manual-tracking select { min-width: 0; width: 100%; }
 #review-error, #delivery-error, #naver-password-error, #manual-order-error, #exchange-management-error { color: #8c293e; }
 .intake-delivery-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .intake-delivery-fields .intake-field { margin: 0; }

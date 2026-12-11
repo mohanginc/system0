@@ -6,6 +6,7 @@ import path from 'node:path';
 import * as XLSX from 'xlsx';
 import officeCrypto from 'officecrypto-tool';
 import { createDiscordHandler } from '../lib/discord-bot.mjs';
+import { dispatchReference } from '../lib/dispatch-reference.mjs';
 import { listWorkAuditByOrder } from '../lib/work-audit.mjs';
 import { courierFile, naverFile, sourceFile } from './fixtures/weekend-invoices.mjs';
 
@@ -156,6 +157,106 @@ test('봇이 네이버 수집·검수·준비 수량 조회를 조합하고 웹�
   assert.match(result.content, /새 상품주문 1건/);
   assert.match(result.content, /수집 주문 검수 저장/);
   assert.ok(session.calls.some(call => call.route === '/api/order-intake/orders/' + rowId && call.method === 'PATCH'));
+});
+
+test('디스코드는 저장된 상품주문 이력을 읽고 요청받은 경우에만 네이버 상태를 새로 확인합니다', async t => {
+  const orderId = '202611270099999999', productOrderId = '202611270100000001';
+  const order = { orderId, productOrderId, productName: original[1][0], optionName: original[1][1],
+    quantity: 2, placeOrderStatus: 'NOT_YET', status: 'PAYED' };
+  const lookups = [];
+  const session = await boot(t, { naver: {
+    async listNewOrders() { return { orders: [order] }; },
+    async queryProductOrders(ids) {
+      lookups.push(ids);
+      return [{ ...order, status: 'DELIVERED', placeOrderStatus: 'OK', claimType: 'RETURN', claimStatus: 'RETURN_REQUEST', remainQuantity: 1 }];
+    },
+  } });
+  const { orders: [collected] } = await (await session.web('/api/order-intake/collect', json('POST', {}))).json();
+  const path = `/api/order-intake/orders/${collected.id}`;
+  const search = tool('read_order_management', { workDate: null, recipient: null, orderNumber: productOrderId, offset: 0 });
+  const history = tool('read_order_status_history', { rowId: collected.id });
+
+  await session.run(`${productOrderId}번 상품주문의 저장된 처리 이력 보여줘.`, [search, history, async result => {
+    const saved = await (await session.web(`${path}/status-history`)).json();
+    assert.equal(result.productOrderId, productOrderId);
+    assert.deepEqual(result.entries, saved.entries);
+    assert.deepEqual(result.channelStatus, saved.channelStatus);
+    return '저장된 처리 이력을 조회했습니다.';
+  }]);
+  assert.deepEqual(lookups, []);
+
+  const checked = await session.run(`${productOrderId}번 네이버 반품 상태를 다시 확인하고 처리 이력도 보여줘.`, [
+    search, tool('check_order_channel_status', { rowId: collected.id }), result => {
+      assert.equal(result.channelStatus.code, 'return_requested');
+      return history;
+    }, async result => {
+      const saved = await (await session.web(`${path}/status-history`)).json();
+      assert.equal(result.entries[0].label, '반품 요청');
+      assert.deepEqual(result.channelStatus, saved.channelStatus);
+      assert.deepEqual(result.entries, saved.entries);
+      return '네이버에서 반품 요청 상태를 확인했습니다.';
+    },
+  ]);
+  assert.deepEqual(lookups, [[productOrderId]]);
+  assert.match(checked.content, /반품 요청/);
+  assert.equal(session.calls.filter(call => call.route === `${path}/channel-status/check` && call.method === 'POST').length, 1);
+});
+
+test('주소가 다른 로젠 원본의 수동 주문은 디스코드에서 송장을 연결하고 웹에서 실제 출고를 완료합니다', async t => {
+  const session = await boot(t, { naver: { async queryProductOrders() { assert.fail('수동 주문은 네이버 조회 대상이 아닙니다.'); } } });
+  const shipping = { recipient: '수동 주문 테스트 수취인', phone: '010-9001-0001', baseAddress: '서울 가상구 테스트로 25', detailedAddress: '302호' };
+  const product = { name: '수동 주문 가상 쿠션', quantity: 1 };
+  const { order } = await (await session.web('/api/order-intake/manual', json('POST', {
+    requestId: randomUUID(), shipping, product, paymentAmount: 18000,
+  }))).json();
+  const packing = await (await session.web('/api/order-intake/packing')).json();
+  const { date, dispatchBoxes: [box] } = await (await session.web('/api/order-intake/dispatch', json('POST', {
+    expectedVersion: packing.version, boxIds: [], orderItemIds: [order.id],
+  }))).json();
+  const number = '45678600123', dispatchPath = '/api/dispatch-completion';
+  const boxPath = `${dispatchPath}/${box.id}/manual-tracking`;
+  const statusPath = `/api/order-intake/orders/${order.id}/status-history?boxId=${box.id}`;
+  const file = courierFile([{ trackingNumber: number, internalId: dispatchReference(date, box.id), productName: product.name,
+    recipient: shipping.recipient, phone: shipping.phone, address: '경기 가상시 불일치로 38 202호' }]);
+  const form = new FormData();
+  form.append('courierFiles', new Blob([file.buffer]), file.name);
+  form.append('sourceDate', date);
+  form.append('deliveryCompanyCode', 'KGB');
+  await session.web('/api/invoices/import', { method: 'POST', body: form }, 201);
+
+  const status = () => session.web(statusPath).then(response => response.json());
+  const dispatch = () => session.web(`${dispatchPath}?date=${date}`).then(response => response.json()).then(data => data.boxes[0]);
+  assert.equal((await status()).manualTracking.boxId, box.id);
+  assert.deepEqual((await status()).entries.map(entry => entry.label), ['출고 등록']);
+  assert.deepEqual((await dispatch()).tracking, { needsReview: true });
+  assert.deepEqual((await (await session.web(`${dispatchPath}?pending=1`)).json()).boxes, []);
+  await session.web(dispatchPath, json('PATCH', { boxIds: [box.id], completed: true }), 409);
+
+  const linked = await session.run(`${box.dispatchNumber} 로젠 송장 ${number} 연결해줘.`, [
+    tool('read_dispatch_boxes', { date, query: box.dispatchNumber, offset: 0 }), result => {
+      assert.deepEqual(result.boxes.map(({ id, canEnterManualTracking }) => ({ id, canEnterManualTracking })), [{ id: box.id, canEnterManualTracking: true }]);
+      return tool('link_manual_dispatch_tracking', { boxId: box.id, carrierCode: 'KGB', trackingNumber: number, reason: null });
+    }, result => {
+      assert.equal(result.changed, true);
+      assert.equal(result.tracking.number, number);
+      return `${number} 송장을 연결했습니다.`;
+    },
+  ]);
+  assert.match(linked.content, /수동 주문 송장 연결/);
+  const event = listWorkAuditByOrder(session.db, order.productOrderId)
+    .find(value => value.action === 'dispatch.tracking.link_manual' && value.source === 'discord');
+  assert.equal(event.outcome, 'success');
+  assert.equal(event.actorId, scope.userId);
+  assert.equal(event.targets[0].orderItemId, order.id);
+  assert.equal((await (await session.web(boxPath, json('POST', { carrierCode: 'KGB', trackingNumber: number, reason: '재시도 확인' }))).json()).changed, false);
+  assert.equal((await dispatch()).tracking.number, number);
+  assert.equal((await dispatch()).completedAt, null);
+  assert.deepEqual((await status()).entries.map(entry => entry.label), ['송장 연결', '출고 등록']);
+
+  const completion = await (await session.web(dispatchPath, json('PATCH', { boxIds: [box.id], completed: true }))).json();
+  assert.deepEqual(completion.changedBoxIds, [box.id]);
+  assert.ok((await dispatch()).completedAt);
+  assert.deepEqual((await status()).entries.map(entry => entry.label), ['출고 완료', '송장 연결', '출고 등록']);
 });
 
 test('봇과 공용 감사 로그가 주문 저장, 네이버 발주확인 미완료와 배송지 확인을 구분합니다', async t => {

@@ -696,7 +696,7 @@ test('출고와 판매채널 취소를 표시하고 부분 출고의 남은 수�
   const held = { ...order(4, 1, 0), state: 'hold', dispatchHeld: true, canEditDelivery: true };
   const { rows } = render([revised, partial, canceled, held], [], { packingOrders: [partial] });
   assert.match(statusCell(rows[0]).textContent, /^출고 등록$/);
-  assert.equal(descendants(rows[0], el => el.tagName === 'button' || el.type === 'checkbox').length, 0);
+  assert.equal(descendants(rows[0], el => el.tagName === 'button' && !el.classList.contains('intake-status-button') || el.type === 'checkbox').length, 0);
   assert.match(statusCell(rows[1]).textContent, /부분 출고 등록.*등록 1개 · 남음 1개/);
   assert.equal(descendants(rows[1], el => el.type === 'checkbox').length, 1);
   assert.match(statusCell(rows[2]).textContent, /판매채널 취소/);
@@ -789,7 +789,7 @@ test('등록한 합배송·분리배송은 읽기 전용으로 남고 부분 출
   assert.ok(combined.every(row => row.classList.contains('pack-group-combined')));
   for (const row of [...old, ...combined]) {
     assert.match(statusCell(row).textContent, /^출고 등록$/);
-    assert.equal(descendants(row, el => el.tagName === 'button' || el.type === 'checkbox').length, 0);
+    assert.equal(descendants(row, el => el.tagName === 'button' && !el.classList.contains('intake-status-button') || el.type === 'checkbox').length, 0);
   }
 
   get('open-dispatch').listeners.click();
@@ -829,4 +829,88 @@ test('송장 연결·판매채널 송장 등록 완료를 합배송과 분리배
   assert.match(packingCell(pending).textContent, /로젠택배 45681000004.*쿠팡 등록 미확인/);
   assert.match(packingCell(complete).textContent, /로젠택배 45681000005/);
   assert.doesNotMatch(packingCell(complete).textContent, /등록 미확인/);
+});
+
+test('분리배송의 상태 버튼은 해당 출고 이력을 열고 완료 주문의 네이버 상태를 갱신한다', async () => {
+  const product = { ...order(1, 0, 0), registeredQuantity: 2, state: 'closed' };
+  const at = '2026-12-11T07:40:00.000Z';
+  const shipments = [4, 5].map(id => ({ ...box(id, [1, 1]), dispatchNumber: `20261211-00${id}`, completedAt: at }));
+  const claim = { code: 'RETURNING', label: '반품 처리 중', observedAt: at, highlight: true };
+  const calls = [];
+  let checked = false;
+  const { get, readOrders } = render([product], [], { dispatchBoxes: shipments, fetch: async (url, options) => {
+    calls.push([url, options.method]);
+    let response;
+    if (url.endsWith('/status-history?boxId=5')) response = { entries: [{ at, label: '판매채널 송장 등록 완료', dispatchNumber: shipments[1].dispatchNumber }],
+      channelStatus: checked ? claim : undefined, canRefreshNaver: true };
+    else if (url.endsWith('/channel-status/check')) { checked = true; response = {}; }
+    else if (url === '/api/order-intake?view=management') response = { orders: [{ ...product, channelStatus: claim }], dispatchBoxes: shipments, summary: {} };
+    else if (url === '/api/order-intake/packing') response = { boxes: [], orders: [] };
+    else assert.fail(`예상하지 않은 경로 ${url}`);
+    return { ok: true, json: async () => response };
+  } });
+
+  const secondStatus = findClass(statusCell(readOrders()[1]), 'intake-status-button');
+  await secondStatus.listeners.click();
+  assert.equal(get('order-status-history').open, true);
+  assert.match(get('order-status-order').textContent, /test-order-1.*20261211-005/);
+  assert.match(get('order-status-entries').textContent, /판매채널 송장 등록 완료.*20261211-005/);
+  assert.doesNotMatch(get('order-status-entries').textContent, /20261211-004/);
+  assert.equal(get('manual-tracking-form').hidden, true);
+  assert.equal(get('order-status-naver-check').hidden, false);
+  await get('order-status-naver-check').listeners.click();
+  assert.deepEqual(calls, [
+    ['/api/order-intake/orders/1/status-history?boxId=5', undefined],
+    ['/api/order-intake/orders/1/channel-status/check', 'POST'],
+    ['/api/order-intake?view=management', undefined], ['/api/order-intake/packing', undefined],
+    ['/api/order-intake/orders/1/status-history?boxId=5', undefined],
+  ]);
+  assert.match(get('order-status-current').textContent, /반품 처리 중/);
+  assert.match(get('order-status-entries').textContent, /판매채널 송장 등록 완료/);
+  assert.ok(readOrders().every(row => findClass(statusCell(row), 'intake-status-button').textContent === '반품 처리 중'));
+});
+
+test('전화 주문 상자에 송장을 저장하고 실제 출고 확인은 별도 조작으로 남긴다', async () => {
+  const product = { ...order(1, 0, 0), provider: 'manual', registeredQuantity: 1 };
+  const shipment = { ...box(4, [1, 1]), dispatchNumber: '20261211-004' };
+  const at = '2026-12-11T07:40:00.000Z', calls = [];
+  const number = '01234567890';
+  let attached = false;
+  const { get, readOrders } = render([product], [], { dispatchBoxes: [shipment], fetch: async (url, options) => {
+    const body = options.body ? JSON.parse(options.body) : undefined;
+    calls.push([url, body]);
+    let response;
+    if (url.endsWith('/status-history?boxId=4')) response = { entries: [{ at, label: attached ? '송장 연결' : '출고 등록' }],
+      canRefreshNaver: false, manualTracking: attached ? undefined : { boxId: 4, carriers: [{ code: 'KGB', name: '로젠택배' }] } };
+    else if (url === '/api/dispatch-completion/4/manual-tracking') { attached = true; response = {}; }
+    else if (url === '/api/order-intake?view=management') response = { orders: [product],
+      dispatchBoxes: [{ ...shipment, tracking: { number, carrierName: '로젠택배' }, canComplete: true }], summary: {} };
+    else if (url === '/api/order-intake/packing') response = { boxes: [], orders: [] };
+    else assert.fail(`예상하지 않은 경로 ${url}`);
+    return { ok: true, json: async () => response };
+  } });
+
+  await findClass(statusCell(readOrders()[0]), 'intake-status-button').listeners.click();
+  assert.equal(get('manual-tracking-form').hidden, false);
+  assert.equal(get('order-status-naver-check').hidden, true);
+  assert.equal(get('manual-tracking-carrier').children[0].textContent, '로젠택배');
+  get('manual-tracking-carrier').value = 'KGB';
+  get('manual-tracking-number').value = '123';
+  get('manual-tracking-reason').value = '전화 주문의 실제 송장 확인';
+  const submit = () => get('manual-tracking-form').listeners.submit({ preventDefault() {} });
+  await submit();
+  assert.equal(calls.length, 1);
+  assert.match(get('order-status-feedback').textContent, /10~14자리/);
+  get('manual-tracking-number').value = number;
+  await submit();
+
+  assert.deepEqual(calls[1], ['/api/dispatch-completion/4/manual-tracking', {
+    carrierCode: 'KGB', trackingNumber: number, reason: '전화 주문의 실제 송장 확인',
+  }]);
+  assert.equal(get('manual-tracking-form').hidden, true);
+  assert.match(get('order-status-entries').textContent, /송장 연결/);
+  const [row] = readOrders();
+  assert.equal(findClass(statusCell(row), 'intake-status-button').textContent, '송장 연결');
+  assert.match(packingCell(row).textContent, /로젠택배 01234567890/);
+  assert.equal(findClass(packingCell(row), 'dispatch-completion-action').textContent, '출고 확인');
 });

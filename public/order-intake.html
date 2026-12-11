@@ -158,6 +158,28 @@
         </div>
       </form>
     </dialog>
+    <dialog id="order-status-history" class="intake-review intake-status-history" aria-labelledby="order-status-heading">
+      <h2 id="order-status-heading">주문 처리 이력</h2>
+      <p id="order-status-order" class="review-original"></p>
+      <p id="order-status-current" hidden></p>
+      <p id="order-status-feedback" role="status" hidden></p>
+      <ol id="order-status-entries" class="intake-status-entries"></ol>
+      <form id="manual-tracking-form" class="intake-manual-tracking" hidden>
+        <h3>송장 입력</h3>
+        <fieldset id="manual-tracking-fields">
+          <div class="intake-delivery-fields">
+            <label class="intake-field">택배사 <select id="manual-tracking-carrier" required></select></label>
+            <label class="intake-field">송장번호 <input id="manual-tracking-number" inputmode="numeric" pattern="[0-9]{10,14}" maxlength="14" autocomplete="off" required></label>
+            <label class="intake-field intake-field-wide">입력 사유 <input id="manual-tracking-reason" maxlength="200" autocomplete="off" required></label>
+          </div>
+          <div class="intake-actions"><button type="submit" class="primary">송장 저장</button></div>
+        </fieldset>
+      </form>
+      <div class="intake-actions">
+        <button id="order-status-naver-check" type="button" hidden>네이버 상태 확인</button>
+        <button id="close-order-status" type="button" autofocus>닫기</button>
+      </div>
+    </dialog>
     <dialog id="manual-order-dialog" class="intake-review manual-order-dialog" aria-labelledby="manual-order-title">
       <form id="manual-order-form">
         <h2 id="manual-order-title">수동 주문 입력</h2>

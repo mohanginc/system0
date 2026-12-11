@@ -116,8 +116,42 @@ test('송장 조회는 300개씩 조회 전용 POST를 호출하고 문자열 �
     placeOrderStatus: 'OK', remainQuantity: 1, trackingNumber: '001234567890', deliveryCompanyCode: 'KGB',
     deliveryMethod: 'DELIVERY', deliveryStatus: 'COLLECT_REQUEST', isWrongTrackingNumber: false,
     recipient: '테스트 수취인', phone: '010-0000-0000', address: '테스트시 테스트구',
-    detailAddress: '테스트 상세', claimStatus: '' });
+    detailAddress: '테스트 상세', store: '', changedAt: '', claimStatus: '', claimType: '', claimId: '',
+    claimChangedAt: '', claimRequestQuantity: null });
   assert.ok(mock.requests.every(row => !/\/(dispatch|confirm|cancel)(\/|$)/.test(row.path)));
+});
+
+test('반품 응답은 출고 정보가 없어도 같은 클레임의 상태 근거만 반환한다', async () => {
+  const ids = ['000000000000000001', '000000000000000002', '000000000000000003'];
+  const time = '2026-12-11T10:00:00+09:00';
+  const mock = fixture(() => reply(200, { data: [
+    detail(ids[0], { productOrder: { productOrderId: ids[0], productOrderStatus: 'DELIVERED',
+      claimType: 'RETURN', claimId: 'current-return', merchantChannelId: 'test-store' },
+    currentClaim: { return: { claimId: 'current-return', claimStatus: 'RETURN_REQUEST',
+      claimRequestDate: time, requestQuantity: 1, claimRequestReason: '개별 주문 정보' } },
+    delivery: { trackingNumber: 123 } }),
+    detail(ids[1], { productOrder: { productOrderId: ids[1], productOrderStatus: 'DELIVERED',
+      claimStatus: 'RETURN_REJECT', claimId: 'withdrawn-return', remainQuantity: 1 },
+    currentClaim: { return: { claimId: 'different-return', claimStatus: 'RETURN_REQUEST', claimRequestDate: time } } }),
+    detail(ids[2], { productOrder: { productOrderId: ids[2], productOrderStatus: 'DELIVERED',
+      claimStatus: 'COLLECTING', claimId: 'collecting-return', remainQuantity: 1 },
+    lastChangedDate: time, currentClaim: { return: { claimId: 'collecting-return', claimStatus: 'COLLECTING' } } }),
+  ] }));
+  const [requested, withdrawn, collecting] = await mock.client.queryProductOrders(ids);
+  assert.equal(requested.store, 'test-store');
+  assert.equal(requested.claimType, 'RETURN');
+  assert.equal(requested.claimStatus, 'RETURN_REQUEST');
+  assert.equal(requested.claimChangedAt, time);
+  assert.equal(requested.claimRequestQuantity, 1);
+  assert.equal(requested.trackingNumber, '');
+  assert.equal(requested.remainQuantity, undefined);
+  assert.doesNotMatch(JSON.stringify(requested), /개별 주문 정보/);
+  assert.equal(withdrawn.claimStatus, 'RETURN_REJECT');
+  assert.equal(withdrawn.claimId, 'withdrawn-return');
+  assert.equal(withdrawn.claimChangedAt, '');
+  assert.equal(collecting.claimType, 'RETURN');
+  assert.equal(collecting.claimStatus, 'COLLECTING');
+  assert.equal(collecting.changedAt, time);
 });
 
 test('송장 조회의 잘못된 입력은 외부 호출 전에 거부한다', async () => {
