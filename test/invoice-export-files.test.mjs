@@ -77,17 +77,20 @@ test('추가 엑셀은 요청한 미등록 상품만 보관하고 전체본과 �
   assert.equal(invoiceView(db, id).viewVersion, before.viewVersion);
 });
 
-test('추가 파일은 오래된 버전과 미조회 상품을 차단하고 상태 조회 뒤 다시 만들 수 있다', async t => {
+test('미조회 상품의 추가 엑셀을 바로 만들며 상태가 바뀐 뒤에는 이전 버전을 차단한다', async t => {
   const { db, id, orders } = fixture(t);
   const request = { expectedVersion: invoiceView(db, id).viewVersion, mode: 'pending', productOrderIds: [orders[0].productOrderId] };
   const unknown = createInvoiceExportFile(db, id, request);
-  assert.equal(unknown.file, null);
-  assert.equal(unknown.skipped[0].code, 'registration_unchecked');
+  assert.deepEqual(unknown.file.productOrderIds, [orders[0].productOrderId]);
+  assert.deepEqual(unknown.skipped, []);
+  assert.deepEqual(workbookOrders(downloadInvoiceExportFile(db, id, unknown.file.id).buffer),
+    [[orders[0].productOrderId, orders[0].trackingNumber]]);
+  assert.ok(invoiceView(db, id).items.every(item => item.registrationState === 'unchecked'));
   await refreshInvoiceStatus(db, id, { queryProductOrders: async () => orders.map(order => registeredOrder(order,
     { status: 'PAYED', trackingNumber: '', deliveryCompanyCode: '', deliveryStatus: '' })) });
   assert.throws(() => createInvoiceExportFile(db, id, request), { code: 'stale_invoice_version' });
   assert.throws(() => createInvoiceExportFile(db, id, { ...request, productOrderIds: Array(2).fill(orders[0].productOrderId) }), /중복 없는/);
-  assert.deepEqual(listInvoiceExportFiles(db, id), []);
+  assert.deepEqual(listInvoiceExportFiles(db, id), [unknown.file]);
   const file = createInvoiceExportFile(db, id, { ...request, expectedVersion: invoiceView(db, id).viewVersion }).file;
   assert.deepEqual(file.productOrderIds, [orders[0].productOrderId]);
 });

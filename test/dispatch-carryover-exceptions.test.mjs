@@ -93,25 +93,20 @@ async function match(session, source, file, verify = () => {}) {
   return runId;
 }
 
-async function download(session, source, runId, { mode = 'export', allowed = true } = {}) {
+async function download(session, source, runId, { mode = 'export' } = {}) {
   const url = `${invoices}/${runId}`;
   if (source === 'web') {
     const { viewVersion } = await session.read(url);
-    const response = await session.web(url + '/file', json('POST', { mode, expectedVersion: viewVersion }), allowed ? 200 : 400);
-    return allowed ? Buffer.from(await response.arrayBuffer()) : null;
+    const response = await session.web(url + '/file', json('POST', { mode, expectedVersion: viewVersion }), 200);
+    return Buffer.from(await response.arrayBuffer());
   }
   const result = await session.bot(`송장 작업 #${runId}의 ${mode === 'saved' ? '보관본' : '네이버 등록용 파일'}을 줘.`, [
     ['read_invoice', { runId }], ['get_invoice_file', { runId, mode }], result => {
-      assert.equal(result.ok, allowed);
-      if (allowed) assert.equal(result.attached, true);
-      else assert.match(result.error, /확인/);
-      return allowed ? '엑셀을 첨부했습니다.' : '지금은 등록용 엑셀을 만들 수 없습니다.';
+      assert.equal(result.ok, true, result.reason);
+      assert.equal(result.attached, true);
+      return '엑셀을 첨부했습니다.';
     },
   ]);
-  if (!allowed) {
-    assert.ok(!result.files?.length);
-    return null;
-  }
   assert.equal(result.files?.length, 1);
   return Buffer.from(result.files[0].attachment);
 }
@@ -135,7 +130,7 @@ test('테스트11 네이버 등록 전·동일·불일치·취소·응답 누락
     const expectedStates = ['pending', 'complete', 'conflict', 'conflict', 'unchecked', 'conflict', 'conflict'];
     const runId = await match(session, source, file, result => {
       assert.deepEqual(result.items.map(item => item.registrationState), expectedStates);
-      assert.equal(result.fileActions.pendingCount, 1);
+      assert.equal(result.fileActions.pendingCount, 2);
       const notes = result.items.map(item => item.registrationNote || '');
       assert.match(notes[2], /다른 송장/);
       assert.match(notes[3], /취소/);
@@ -145,15 +140,18 @@ test('테스트11 네이버 등록 전·동일·불일치·취소·응답 누락
     });
     assert.deepEqual(session.queried, [orders.map(order => order.productOrderId)]);
     const rows = formatNumbers(await download(session, source, runId));
-    assert.deepEqual(rows, [[ready.productOrderId, labels[0]]]);
+    assert.deepEqual(rows, [[ready.productOrderId, labels[0]], [missing.productOrderId, labels[4]]]);
+    assert.deepEqual(session.queried, [orders.map(order => order.productOrderId)]);
     outputs.push(rows);
   }
   assert.deepEqual(outputs[0], outputs[1]);
 });
 
-test('테스트12 네이버 전체 조회 실패 중 웹·봇 엑셀을 막고 재조회 후 복구한다', async t => {
+test('테스트12 네이버 전체 조회 실패에도 웹·봇에서 엑셀을 만들고 명시적 재조회 결과를 저장한다', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: atMorning(days.d2) });
   const orders = newTestOrders(2);
+  const productOrderIds = orders.map(order => order.productOrderId);
+  const expected = orders.map((order, index) => [order.productOrderId, labels[index]]);
   for (const source of ['web', 'bot']) {
     let fail = true;
     const session = await prepare(t, orders, { shouldFail: () => fail });
@@ -161,10 +159,13 @@ test('테스트12 네이버 전체 조회 실패 중 웹·봇 엑셀을 막고 �
     const runId = await match(session, source, file, result => {
       assert.match(result.targetStatusError || result.run.targetStatusError, /조회하지 못했습니다/);
       assert.ok(result.items.every(item => item.registrationState === 'unchecked'));
-      assert.equal(result.fileActions.create, false);
+      assert.equal(result.fileActions.create, true);
+      assert.equal(result.fileActions.pendingCount, 2);
       assert.equal(result.fileActions.saved, false);
     });
-    await download(session, source, runId, { allowed: false });
+    const archived = await download(session, source, runId);
+    assert.deepEqual(formatNumbers(archived), expected);
+    assert.deepEqual(session.queried, [productOrderIds]);
     fail = false;
     if (source === 'web') {
       const result = await session.read(invoices + '/check-date', json('POST', { date: days.d }));
@@ -180,8 +181,11 @@ test('테스트12 네이버 전체 조회 실패 중 웹·봇 엑셀을 막고 �
         },
       ]);
     }
-    const rows = formatNumbers(await download(session, source, runId));
-    assert.deepEqual(rows, orders.map((order, index) => [order.productOrderId, labels[index]]));
+    const verified = await session.read(`${invoices}/${runId}`);
+    assert.ok(verified.items.every(item => item.registrationState === 'pending' && item.statusFresh));
+    assert.deepEqual(formatNumbers(await download(session, source, runId)), expected);
+    assert.deepEqual(await download(session, source, runId, { mode: 'saved' }), archived);
+    assert.deepEqual(session.queried, [productOrderIds, productOrderIds]);
   }
 });
 

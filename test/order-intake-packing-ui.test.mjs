@@ -39,10 +39,12 @@ class Node {
   setAttribute() {}
   focus() { this.focused = true; }
   select() {}
+  showModal() { this.open = true; }
+  close() { this.open = false; this.listeners.close?.(); }
   querySelector() { return null; }
 }
 
-function render(orders, boxes, { packingOrders = orders, scopeOrderIds, dispatchBoxes = [], fetch } = {}) {
+function render(orders, boxes, { packingOrders = orders, scopeOrderIds, dispatchBoxes = [], plan, version, hash, fetch } = {}) {
   const nodes = new Map();
   const get = id => {
     const rows = nodes.get('intake-rows');
@@ -54,10 +56,10 @@ function render(orders, boxes, { packingOrders = orders, scopeOrderIds, dispatch
   get('intake-table').tHead = { rows: [{ cells: ['주문 · 배송 정보', '상품 · 수량', '상태 · 작업', '상자에 담기'].map(textContent => ({ textContent })) }] };
   const context = vm.createContext({ document: { getElementById: get, createElement: tag => new Node(tag),
     createDocumentFragment: () => new Node('fragment'), querySelectorAll: () => [] },
-    window: { confirm: () => true }, AbortSignal, URLSearchParams, File, FormData, crypto: { randomUUID },
+    window: { confirm: () => true, location: { hash } }, AbortSignal, URLSearchParams, File, FormData, crypto: { randomUUID },
     Option: class extends Node {
       constructor(text, value) { super('option'); this.textContent = text; this.value = value; }
-    }, fetch, orders, boxes, packingOrders, scopeOrderIds, dispatchBoxes });
+    }, fetch, orders, boxes, packingOrders, scopeOrderIds, dispatchBoxes, plan, version });
   const end = intakeSource.indexOf('\ninitIntakeFreeze();');
   assert.ok(end > 0);
   vm.runInContext(`const { createPackingEditor, orderNumber } = (() => {
@@ -70,7 +72,7 @@ function render(orders, boxes, { packingOrders = orders, scopeOrderIds, dispatch
     })();
     ${intakeSource.slice(0, end)}
     ordersData = { orders, dispatchBoxes, summary: {} };
-    editor.setState({ orders: packingOrders, boxes }, scopeOrderIds);`, context);
+    editor.setState({ orders: packingOrders, boxes, plan, version }, scopeOrderIds);`, context);
   const readOrders = () => get('intake-rows').children.filter(row => !isChannelHeading(row));
   return { rows: readOrders(), count: get('row-count').textContent, get, readOrders, run: code => vm.runInContext(code, context),
     rerender(nextOrders) {
@@ -92,6 +94,182 @@ const findClass = (node, css) => descendants(node, child => child.classList.cont
 const quantityText = row => findClass(productCell(row), 'intake-product-quantity').textContent;
 const orderRows = (rows, id) => rows.filter(row => deliveryCell(row).textContent.includes(`test-order-${id}`));
 const badges = rows => rows.flatMap(row => descendants(row, el => el.classList.contains('pack-kind')).map(el => el.textContent));
+const planCards = get => get('packing-plan-boxes').children;
+const planCard = (get, number) => planCards(get).find(card => card.dataset.boxNumber === number);
+const action = (node, text) => descendants(node, el => el.tagName === 'button' && el.textContent === text)[0];
+
+test('포장계획에서 분리·합포장을 미리 보고 같은 저장 요청을 다시 보낼 수 있다', async () => {
+  const orders = [1, 2].map(id => ({ ...order(id, 2, 0), availableQuantity: 2, destinationGroup: 'A',
+    cleanedName: id === 1 ? '가상 커버' : '가상 본품' }));
+  const shipping = { recipient: '수취인', baseAddress: '서울시 가상구 주문로 21', detailedAddress: '101호' };
+  const listedOrders = orders.map(item => ({ ...item, shipping }));
+  const requests = [];
+  const responses = [
+    { ok: false, status: 409, json: async () => ({ error: '포장 구성이 변경되었습니다.' }) },
+    { ok: true, json: async () => ({
+      version: 'new', plan: { id: 1, nextBoxNumber: 4 },
+      orders: orders.map(item => ({ ...item, allocatedQuantity: 2, availableQuantity: 0 })),
+      boxes: [
+        { ...box(7, [2, 1]), displayNumber: '2-2' },
+        { ...box(8, [1, 2], [2, 1]), displayNumber: '3', planOperation: { kind: 'merge', outputNumbers: ['3'] },
+          sourceBoxes: [{ ...box(1, [1, 2]), displayNumber: '1' }, { ...box(6, [2, 1]), displayNumber: '2-1' }] },
+      ],
+    }) },
+  ];
+  const { get, readOrders } = render(listedOrders, [], { packingOrders: orders, version: 'before', fetch: async (route, options) => {
+    assert.equal(route, '/api/order-intake/packing');
+    requests.push({ method: options.method, body: JSON.parse(options.body) });
+    return responses.shift();
+  } });
+  const toggle = () => get('packing-plan-toggle').listeners.click();
+  assert.equal(get('packing-plan').hidden, true);
+  assert.equal(readOrders().length, 2);
+  toggle();
+  assert.equal(get('packing-plan').hidden, false);
+  assert.deepEqual(planCards(get).map(card => card.dataset.boxNumber), ['1', '2']);
+  assert.equal(readOrders().length, 0);
+  const destination = '수취인 서울시 가상구 주문로 21 101호';
+  assert.deepEqual(planCards(get).map(card => findClass(card, 'pack-plan-delivery').textContent), [destination, destination]);
+  assert.equal(get('packing-summary').textContent, '포장계획 2상자 · 배정 4개 · 미배정 0개');
+  assert.equal(requests.length, 0);
+
+  action(planCard(get, '2'), '포장 분할').listeners.click();
+  const input = descendants(get('split-plan-quantities'), node => node.type === 'number');
+  assert.deepEqual(input.map(field => field.value), ['1', '1']);
+  input[0].value = '0';
+  const split = () => get('split-plan-form').listeners.submit({ preventDefault() {} });
+  split();
+  assert.match(get('split-plan-error').textContent, /1개 이상.*2개/);
+  assert.equal(get('split-plan-dialog').open, true);
+  input[0].value = '1';
+  split();
+  assert.equal(get('split-plan-dialog').open, false);
+  assert.deepEqual(planCards(get).map(card => card.dataset.boxNumber), ['1', '2-1', '2-2']);
+  assert.deepEqual(planCards(get).map(card => findClass(card, 'pack-plan-delivery').textContent), [destination, destination, destination]);
+
+  for (const number of ['1', '2-1']) {
+    const selection = descendants(planCard(get, number), node => node.type === 'checkbox')[0];
+    selection.checked = true;
+    selection.listeners.change();
+  }
+  get('merge-plan-boxes').listeners.click();
+  assert.deepEqual(planCards(get).map(card => card.dataset.boxNumber), ['3', '2-2']);
+  const combined = planCard(get, '3');
+  assert.equal(findClass(combined, 'pack-plan-delivery').textContent, destination);
+  assert.equal(findClass(combined, 'pack-plan-badge').textContent, '[3: 1+2-1]');
+  assert.deepEqual(descendants(combined, node => node.classList.contains('pack-plan-source')).map(node => node.textContent), ['1', '2-1']);
+  assert.match(combined.textContent, /가상 커버.*2개.*가상 본품.*1개/);
+  assert.ok(combined.classList.contains('pack-plan-combined'));
+  assert.equal(findClass(combined, 'pack-plan-kind').textContent, '합배송');
+  assert.ok(!planCard(get, '2-2').classList.contains('pack-plan-combined'));
+  assert.equal(findClass(combined, 'pack-plan-kind-split').textContent, '분리배송');
+  assert.equal(findClass(planCard(get, '2-2'), 'pack-plan-kind-split').textContent, '분리배송');
+  assert.equal(descendants(combined, node => node.classList.contains('pack-plan-split')).length, 1);
+  action(combined, '포장 분할').listeners.click();
+  assert.match(get('intake-message').textContent, /합포장 되돌리기/);
+  assert.equal(requests.length, 0);
+
+  toggle();
+  assert.equal(get('packing-plan').hidden, true);
+  assert.equal(readOrders().length, 2);
+  assert.equal(get('save-packing-plan').hidden, false);
+  toggle();
+  assert.equal(findClass(planCard(get, '3'), 'pack-plan-badge').textContent, '[3: 1+2-1]');
+  await get('save-packing-plan').listeners.click();
+  assert.match(get('pack-feedback').textContent, /포장 구성이 변경되었습니다/);
+  assert.equal(findClass(planCard(get, '3'), 'pack-plan-badge').textContent, '[3: 1+2-1]');
+  await get('save-packing-plan').listeners.click();
+  assert.deepEqual(requests, Array.from({ length: 2 }, () => ({
+    method: 'PATCH',
+    body: { expectedVersion: 'before', planOps: [
+      { kind: 'seed', orderItemIds: [1, 2] }, { kind: 'split', box: '2', quantities: [1, 1] },
+      { kind: 'merge', boxes: ['1', '2-1'] },
+    ] },
+  })));
+  assert.equal(get('save-packing-plan').hidden, true);
+  assert.equal(findClass(planCard(get, '3'), 'pack-plan-badge').textContent, '[3: 1+2-1]');
+  get('open-dispatch').listeners.click();
+  assert.match(get('dispatch-choices').children[0].textContent, /상자 3.*가상 커버/);
+  assert.match(get('dispatch-choices').children[1].textContent, /상자 2-2.*가상 본품/);
+  toggle();
+  assert.equal(readOrders().length, 2);
+  assert.match(packingCell(orderRows(readOrders(), 2)[0]).textContent, /상자 2-2.*상자 3/);
+  assert.ok(badges(orderRows(readOrders(), 2)).includes('분리배송'));
+});
+
+test('포장계획은 채널과 목록 순서를 유지하며 새 상자 번호에도 그 순서를 쓴다', () => {
+  const naver = id => ({ ...order(id, 1, 0), availableQuantity: 1, destinationGroup: 'A' });
+  const first = naver(3), second = naver(1);
+  const coupang = { ...naver(2), provider: 'coupang', orderId: 'coupang-2' };
+  const listed = [coupang, first, second];
+  const packed = [second, coupang, first];
+  const numbers = ['test-order-3', 'test-order-1', 'coupang-2'];
+  const findNumbers = nodes => nodes.map(row => numbers.find(number => row.textContent.includes(number)));
+  const { get, readOrders } = render(listed, [], { packingOrders: packed });
+  assert.deepEqual(findNumbers(readOrders()), numbers);
+  get('packing-plan-toggle').listeners.click();
+  assert.deepEqual(findNumbers(planCards(get)), numbers);
+  assert.deepEqual(planCards(get).map(card => card.dataset.boxNumber), ['1', '2', '3']);
+  get('packing-plan-toggle').listeners.click();
+  assert.deepEqual(findNumbers(readOrders()), numbers);
+  const saved = [coupang, second, first].map((item, index) => ({ ...box(index + 1, [item.id, 1]), displayNumber: String(index + 1) }));
+  const reloaded = render(listed, saved, { packingOrders: packed.map(item => ({ ...item, availableQuantity: 0, allocatedQuantity: 1 })),
+    plan: { id: 1, nextBoxNumber: 4 }, hash: '#packing' });
+  assert.deepEqual(findNumbers(planCards(reloaded.get)), numbers);
+});
+
+test('포장계획은 상자 배송지의 수취인과 상세 주소를 우선 표시한다', () => {
+  const packed = { ...order(1, 2, 2), availableQuantity: 0, destinationGroup: 'A' };
+  const listed = { ...packed, shipping: { recipient: '원래 수취인', baseAddress: '가상구 원래로', detailedAddress: '101호' } };
+  const actualShipping = { recipient: '별도 수취인', baseAddress: '가상구 변경로', detailedAddress: '201호' };
+  const parent = { ...box(1, [1, 2]), displayNumber: '1', hasDeliveryOverride: true };
+  const split = { kind: 'split', outputNumbers: ['1-1', '1-2'] };
+  const saved = ['1-1', '1-2'].map((displayNumber, index) => ({ ...box(index + 2, [1, 1]), displayNumber,
+    planOperation: split, sourceBoxes: [parent], hasDeliveryOverride: true, shipping: actualShipping }));
+  const { get } = render([listed], saved, { packingOrders: [packed], plan: { id: 1, history: [parent] }, hash: '#packing' });
+  const actual = '별도 수취인 가상구 변경로 201호';
+  assert.deepEqual(planCards(get).map(card => findClass(card, 'pack-plan-delivery').textContent), [actual, actual]);
+  action(planCard(get, '1-1'), '분리 되돌리기').listeners.click();
+  assert.equal(findClass(planCard(get, '1'), 'pack-plan-delivery').textContent, actual);
+});
+
+test('저장한 합포장을 되돌린 뒤 저장한 분리를 되돌리는 순서로 미리 본다', async () => {
+  const orders = [1, 2].map(id => ({ ...order(id, 2, 2), availableQuantity: 0, destinationGroup: 'A' }));
+  const seed = (id, number) => ({ ...box(id, [id, 2]), displayNumber: number, planOperation: { kind: 'seed', outputNumbers: [number] } });
+  const cover = seed(1, '1'), main = seed(2, '2');
+  const split = { kind: 'split', outputNumbers: ['2-1', '2-2'] };
+  const first = { ...box(3, [2, 1]), displayNumber: '2-1', planOperation: split, sourceBoxes: [main] };
+  const second = { ...box(4, [2, 1]), displayNumber: '2-2', planOperation: split, sourceBoxes: [main] };
+  const merged = { ...box(5, [1, 2], [2, 1]), displayNumber: '3', planOperation: { kind: 'merge', outputNumbers: ['3'] },
+    sourceBoxes: [cover, { ...first, sourceBoxes: undefined }] };
+  const requests = [];
+  const { get, readOrders } = render(orders, [second, merged], {
+    version: 'saved', plan: { id: 1, nextBoxNumber: 4, history: [cover, main, first] },
+    fetch: async (_route, options) => {
+      requests.push(JSON.parse(options.body));
+      return { ok: true, json: async () => ({ version: 'undone', plan: { id: 1, nextBoxNumber: 4 }, orders, boxes: [cover, main] }) };
+    },
+  });
+  assert.equal(readOrders().length, 2);
+  get('packing-plan-toggle').listeners.click();
+  assert.deepEqual(planCards(get).map(card => card.dataset.boxNumber), ['3', '2-2']);
+  assert.equal(action(planCard(get, '2-2'), '분리 되돌리기'), undefined);
+  action(planCard(get, '3'), '합포장 되돌리기').listeners.click();
+  assert.deepEqual(planCards(get).map(card => card.dataset.boxNumber), ['1', '2-1', '2-2']);
+  action(planCard(get, '2-1'), '분리 되돌리기').listeners.click();
+  assert.deepEqual(planCards(get).map(card => card.dataset.boxNumber), ['1', '2']);
+  assert.equal(requests.length, 0);
+  await get('save-packing-plan').listeners.click();
+  assert.deepEqual(requests, [{ expectedVersion: 'saved', planOps: [{ kind: 'undo', box: '3' }, { kind: 'undo', box: '2-1' }] }]);
+});
+
+test('디스코드 포장 링크는 포장계획을 열고 저장하지 않는다', () => {
+  const ready = { ...order(1, 2, 0), availableQuantity: 2 };
+  const { get } = render([ready], [], { hash: '#packing', fetch: () => assert.fail('포장 링크 진입만으로 저장할 수 없습니다.') });
+  assert.equal(get('packing-plan').hidden, false);
+  assert.deepEqual(planCards(get).map(card => card.dataset.boxNumber), ['1']);
+  assert.equal(get('save-packing-plan').hidden, false);
+});
 
 test('주문 수집과 파일 업로드는 검색 작업일을 보내지 않고 서버 기본 날짜를 사용한다', async t => {
   const html = read('order-intake.html');
@@ -436,6 +614,27 @@ test('분리된 상품이 다른 주문과 상자를 공유하면 해당 상자�
   assert.match(packingCell(split[0]).textContent, /합배송/);
   assert.doesNotMatch(packingCell(split[1]).textContent, /합배송/);
   assert.deepEqual(badges(orderRows(rows, 2)), ['합배송']);
+});
+
+test('출고 이력은 분리 테두리와 같은 상자의 안쪽 합배송 테두리를 겹쳐 표시한다', () => {
+  const orders = [order(1, 2, 0), order(2, 2, 0), order(3, 1, 0)]
+    .map(item => ({ ...item, quantity: 0, registeredQuantity: item.quantity, state: 'closed' }));
+  const dispatched = (id, ...items) => ({ ...box(id, ...items), dispatchNumber: '20261211-00' + id });
+  const shipments = [dispatched(1, [1, 1]), dispatched(2, [1, 1], [2, 2]), dispatched(3, [3, 1])];
+  for (const hash of ['', '#packing']) {
+    const { rows } = render(orders, [], { dispatchBoxes: shipments, hash });
+    const [solo, packedMain] = orderRows(rows, 1), [packedCover] = orderRows(rows, 2);
+    assert.ok(solo.classList.contains('pack-group-split') && packedMain.classList.contains('pack-group-split'));
+    assert.equal(solo.classList.contains('pack-inner-combined'), false);
+    assert.ok(packedMain.classList.contains('pack-inner-combined') && packedMain.classList.contains('pack-inner-start'));
+    assert.equal(packedMain.classList.contains('pack-inner-end'), false);
+    assert.ok(packedCover.classList.contains('pack-inner-combined') && packedCover.classList.contains('pack-inner-end'));
+    assert.equal(packedCover.classList.contains('pack-inner-start'), false);
+  }
+  const { rows } = render([orders[0], orders[2], orders[1]], [], { dispatchBoxes: shipments });
+  const [between] = orderRows(rows, 3);
+  assert.equal(between.classList.contains('pack-inner-combined'), false);
+  assert.ok(orderRows(rows, 1)[1].classList.contains('pack-inner-end'));
 });
 
 test('포장 작업 바에서 수량을 확인하고 같은 배송지 상자를 만들며 저장 실패는 작업 바에 남긴다', async () => {

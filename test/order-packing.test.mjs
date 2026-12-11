@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { openDatabase } from '../lib/database.mjs';
 import { collectOrderIntake } from '../lib/order-intake.mjs';
-import { getOrderPacking, reviseOrderPacking } from '../lib/order-packing.mjs';
+import { getOrderPacking, registerOrderDispatch, revertOrderDispatch, reviseBoxDelivery, reviseOrderPacking } from '../lib/order-packing.mjs';
 
 const defaultAddress = { name: '가상 수취인', baseAddress: '가상시 가상로 10', detailedAddress: '101호', zipCode: '12345' };
 
@@ -113,4 +113,76 @@ test('상세 조회의 부분 취소는 배송지 연결과 기존 상자를 보
   assert.equal(changed.availableQuantity, 0);
   assert.equal(after.summary.reviewBoxCount, 1);
   assert.deepEqual(after.boxes, [{ ...planned.boxes[0], needsReview: true }, planned.boxes[1]]);
+});
+
+test('작업으로 가져온 상자를 분리·합포장하고 저장된 번호와 이력을 따라 되돌린다', async t => {
+  const db = openDatabase(':memory:');
+  t.after(() => db.close());
+  await collect(db, [item(1, { quantity: 1 }), item(2), item(3, { quantity: 1, shippingAddress: { ...defaultAddress, detailedAddress: '202호' } })]);
+  const initial = getOrderPacking(db), [one, two, other] = initial.orders;
+  const legacy = reviseOrderPacking(db, { expectedVersion: initial.version, removeBoxIds: [], boxes: [{ items: [packed(one.id, 1)] }] });
+  const save = (state, ...planOps) => reviseOrderPacking(db, { expectedVersion: state.version, planOps });
+  const final = save(legacy, { kind: 'seed', boxIds: [legacy.boxes[0].id], orderItemIds: [two.id] },
+    { kind: 'split', box: '2', quantities: [1, 1] }, { kind: 'merge', boxes: ['1', '2-1'] });
+  assert.deepEqual(final.boxes.map(box => box.displayNumber), ['2-2', '3']);
+  assert.equal(final.plan.nextBoxNumber, 4);
+  assert.deepEqual(final.boxes[1].sourceBoxes.map(({ displayNumber, items }) => [displayNumber, items]), [
+    ['1', [packed(one.id, 1)]], ['2-1', [packed(two.id, 1)]],
+  ]);
+  assert.deepEqual(final.boxes.map(box => box.canUndo), [false, true]);
+  assert.deepEqual(final.boxes[0].planOperation, { kind: 'split', outputNumbers: ['2-1', '2-2'] });
+  assert.deepEqual(getOrderPacking(db), final);
+  assert.throws(() => reviseOrderPacking(db, { expectedVersion: final.version, removeBoxIds: [final.boxes[1].id], boxes: [] }), { status: 409 });
+  assert.throws(() => save(legacy, { kind: 'undo', box: '3' }), { status: 409 });
+  assert.throws(() => save(final, { kind: 'seed', orderItemIds: [other.id] }, { kind: 'merge', boxes: ['3', '4'] }), /전체 배송지/);
+  assert.deepEqual(getOrderPacking(db), final, '두 번째 작업이 실패하면 상자와 번호를 모두 되돌립니다.');
+  const restored = save(final, { kind: 'undo', box: '3' }, { kind: 'undo', box: '2-1' });
+  assert.deepEqual(restored.boxes.map(box => [box.displayNumber, box.items]), [
+    ['1', [packed(one.id, 1)]], ['2', [packed(two.id, 2)]],
+  ]);
+  assert.ok(restored.boxes.every(box => !box.canUndo));
+  assert.equal(restored.plan.nextBoxNumber, 4);
+  const splitAgain = save(restored, { kind: 'split', box: '2', quantities: [1, 1] });
+  assert.deepEqual(splitAgain.boxes.map(box => box.displayNumber), ['1', '2-1', '2-2']);
+  const registered = registerOrderDispatch(db, { expectedVersion: splitAgain.version, boxIds: splitAgain.boxes.map(box => box.id), orderItemIds: [] });
+  assert.deepEqual(registered.dispatchBoxes.map(box => [box.packingBoxId, box.displayNumber]), splitAgain.boxes.map(box => [box.id, box.displayNumber]));
+  assert.equal(getOrderPacking(db).plan, null);
+  const reversed = revertOrderDispatch(db, { boxId: registered.dispatchBoxes[1].id });
+  assert.equal(reversed.displayNumber, '2-1');
+  assert.notEqual(reversed.packingBoxId, registered.dispatchBoxes[1].packingBoxId);
+  const reopened = getOrderPacking(db);
+  assert.equal(reopened.plan.id, final.plan.id);
+  assert.equal(reopened.boxes[0].canUndo, false, '다른 분리 상자가 이미 출고되어 원래 상자로 합칠 수 없습니다.');
+  assert.deepEqual(reopened.boxes[0].sourceBoxes.map(box => box.displayNumber), ['2']);
+  registerOrderDispatch(db, { expectedVersion: reopened.version, boxIds: [reopened.boxes[0].id], orderItemIds: [] });
+  const nextPlan = save(getOrderPacking(db), { kind: 'seed', orderItemIds: [other.id] });
+  assert.notEqual(nextPlan.plan.id, reopened.plan.id);
+  const restoredInNextPlan = revertOrderDispatch(db, { boxId: registered.dispatchBoxes[0].id });
+  assert.equal(restoredInNextPlan.displayNumber, '2');
+  assert.equal(getOrderPacking(db).plan.id, nextPlan.plan.id);
+  assert.deepEqual(getOrderPacking(db).boxes.map(box => box.displayNumber), ['1', '2']);
+});
+
+test('분리 상자의 별도 배송지를 복사하고 후속 배송지 변경이 있으면 분리 되돌리기를 막는다', async t => {
+  const db = openDatabase(':memory:');
+  t.after(() => db.close());
+  await collect(db, [item(1, { quantity: 3, shippingAddress: { ...defaultAddress, tel1: '010-0000-1000' } })]);
+  const initial = getOrderPacking(db);
+  const save = (state, ...planOps) => reviseOrderPacking(db, { expectedVersion: state.version, planOps });
+  const split = save(initial, { kind: 'seed', orderItemIds: [initial.orders[0].id] }, { kind: 'split', box: '1', quantities: [2, 1] });
+  const delivery = reviseBoxDelivery(db, split.boxes[0].id, { expectedVersion: split.version, shipping: { detailedAddress: '201호' } });
+  assert.ok(delivery.boxes.every(box => !box.canUndo));
+  assert.equal(delivery.boxes[0].planOperation.undoBlocked, true);
+  assert.throws(() => save(delivery, { kind: 'undo', box: '1-2' }), { status: 409 });
+  assert.throws(() => save(delivery, { kind: 'merge', boxes: ['1-1', '1-2'] }), /따로 지정/);
+  const resplit = save(delivery, { kind: 'split', box: '1-1', quantities: [1, 1] });
+  assert.deepEqual(resplit.boxes.map(box => [box.displayNumber, box.shipping.detailedAddress]), [
+    ['1-2', '101호'], ['1-1-1', '201호'], ['1-1-2', '201호'],
+  ]);
+  const [parent] = resplit.boxes[1].sourceBoxes;
+  assert.deepEqual([parent.hasDeliveryOverride, parent.planOperation.undoBlocked], [true, true]);
+  assert.doesNotMatch(JSON.stringify(resplit.plan.history), /201호|가상시/);
+  const restored = save(resplit, { kind: 'undo', box: '1-1-1' });
+  assert.deepEqual(restored.boxes.map(box => [box.displayNumber, box.shipping.detailedAddress]), [['1-2', '101호'], ['1-1', '201호']]);
+  assert.ok(restored.boxes.every(box => !box.canUndo));
 });

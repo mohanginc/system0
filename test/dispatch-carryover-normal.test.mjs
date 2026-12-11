@@ -156,7 +156,7 @@ async function desk(t, source, datasets) {
         result => {
           assert.equal(result.ok, true, JSON.stringify(result));
           assert.equal(result.targetSource, 'collected_orders');
-          assert.equal(result.fileActions.pendingCount, 0);
+          assert.equal(result.fileActions.pendingCount, expected.length);
           runId = result.runId;
           return ['check_invoice_registration', { date }];
         },
@@ -176,7 +176,7 @@ async function desk(t, source, datasets) {
     } else {
       const matched = await read(invoiceImport, multipart({ sourceDate: date, deliveryCompanyCode: 'KGB' }, [['courierFiles', attach]]), 201);
       assert.equal(matched.run.targetSource, 'collected_orders');
-      assert.equal(matched.fileActions.pendingCount, 0);
+      assert.equal(matched.fileActions.pendingCount, expected.length);
       const preview = await read(`/api/invoices/${matched.run.id}/check`, json('POST', {}));
       assert.equal(preview.fileActions.pendingCount, expected.length);
       const response = await web(`/api/invoices/${preview.run.id}/file`, json('POST', { mode: 'export', expectedVersion: preview.viewVersion }));

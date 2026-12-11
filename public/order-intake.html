@@ -54,6 +54,9 @@
             <p id="intake-summary"></p>
           </div>
         <div class="intake-actions">
+          <button id="packing-plan-toggle" type="button" role="switch" aria-checked="false" aria-controls="packing-plan">
+            포장계획 <span class="pack-plan-switch-track" aria-hidden="true"></span>
+          </button>
           <button id="exchange-settlement-button" type="button">교환 정산</button>
           <button id="retry-button" type="button" hidden>상품명 정리 재시도</button>
         </div>
@@ -68,6 +71,10 @@
           <label class="intake-freeze-option"><input id="intake-freeze" type="checkbox"> 상단 틀 고정</label>
         </form>
       </div>
+      <section id="packing-plan" class="packing-plan" aria-label="포장계획" hidden>
+        <fieldset id="packing-plan-controls"><div id="packing-plan-boxes" class="packing-plan-boxes"></div></fieldset>
+        <p id="packing-plan-empty" class="intake-empty" hidden>포장계획에 넣을 상품이 없습니다.</p>
+      </section>
       <form id="pack-form" novalidate>
         <fieldset id="pick-controls" disabled>
           <table id="intake-table" class="intake-table" hidden>
@@ -89,6 +96,9 @@
         <button id="clear-pack-selection" type="button" hidden>선택 해제</button>
         <button id="add-box" class="primary" type="submit" form="pack-form" hidden>상자 만들기</button>
         <button id="save-packing" class="primary" type="button" hidden>포장 변경 저장</button>
+        <button id="merge-plan-boxes" type="button" hidden>선택 상자 합포장</button>
+        <button id="discard-packing-plan" type="button" hidden>포장계획 변경 취소</button>
+        <button id="save-packing-plan" class="primary" type="button" hidden>포장계획 저장</button>
       </div>
     </section>
     <div id="packing" class="pack-layout" hidden>
@@ -121,6 +131,21 @@
         </div>
       </fieldset>
     </section>
+    <dialog id="split-plan-dialog" class="intake-review" aria-labelledby="split-plan-title">
+      <form id="split-plan-form" novalidate>
+        <header><h2 id="split-plan-title">상자 나누기</h2><p id="split-plan-summary"></p></header>
+        <div class="split-plan-fields">
+          <label for="split-plan-count">나눌 상자 수</label>
+          <input id="split-plan-count" type="number" min="2" max="50" step="1" inputmode="numeric">
+          <div id="split-plan-quantities" class="split-plan-quantities"></div>
+          <p id="split-plan-error" role="alert" hidden></p>
+        </div>
+        <div class="pack-actions">
+          <button id="cancel-plan-split" type="button">취소</button>
+          <button type="submit" class="primary">나누기</button>
+        </div>
+      </form>
+    </dialog>
     <dialog id="naver-password-dialog" class="intake-review" aria-labelledby="naver-password-title">
       <form id="naver-password-form">
         <h2 id="naver-password-title">네이버 파일 암호</h2>

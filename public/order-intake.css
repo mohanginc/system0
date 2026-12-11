@@ -133,7 +133,17 @@
 .intake-table .pack-group { --pack-group-border: var(--navy); }
 .intake-table .pack-group-split { --pack-group-border: var(--pink); }
 .intake-table .pack-group-end:has(+ .pack-group-start) { --pack-group-bottom-width: 0px; }
+.intake-table .pack-inner-combined { --pack-inner-inset: 5px; }
+.intake-table .pack-inner-combined.pack-group { --pack-inner-inset: 3px; }
 @media (min-width: 801px) {
+  .intake-table .pack-inner-combined > td { position: relative; }
+  .intake-table .pack-inner-combined > td::after {
+    content: ''; position: absolute; z-index: 1; pointer-events: none; inset: -1px 0;
+  }
+  .intake-table .pack-inner-combined > td:first-child::after { inset-inline-start: var(--pack-inner-inset); border-left: 2px solid var(--navy); }
+  .intake-table .pack-inner-combined > td:last-child::after { inset-inline-end: var(--pack-inner-inset); border-right: 2px solid var(--navy); }
+  .intake-table .pack-inner-start > td::after { inset-block-start: 4px; border-top: 2px solid var(--navy); }
+  .intake-table .pack-inner-end > td::after { inset-block-end: 4px; border-bottom: 2px solid var(--navy); }
   .intake-table .pack-group > td:first-child { border-left: 2px solid var(--pack-group-border); }
   .intake-table .pack-group > td:last-child { border-right: 2px solid var(--pack-group-border); }
   .intake-table .pack-group-start > td { border-top: 2px solid var(--pack-group-border); }
@@ -148,6 +158,13 @@
   .intake-table tr.pack-group { border-inline: 2px solid var(--pack-group-border); }
   .intake-table tr.pack-group-start { border-top: 2px solid var(--pack-group-border); }
   .intake-table tr.pack-group-end { border-bottom: var(--pack-group-bottom-width, 2px) solid var(--pack-group-border); }
+  .intake-table .pack-inner-combined { position: relative; }
+  .intake-table .pack-inner-combined::after {
+    content: ''; position: absolute; z-index: 1; pointer-events: none;
+    inset: -1px var(--pack-inner-inset); border-inline: 2px solid var(--navy);
+  }
+  .intake-table .pack-inner-start::after { inset-block-start: 4px; border-top: 2px solid var(--navy); }
+  .intake-table .pack-inner-end::after { inset-block-end: 4px; border-bottom: 2px solid var(--navy); }
   .intake-table td, .intake-table td:first-child { border: 0; padding: 6px; min-width: 0; }
   .intake-table td::before { content: attr(data-label); display: block; color: #545c70; font-size: 10px; margin-bottom: 3px; }
 }

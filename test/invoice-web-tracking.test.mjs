@@ -234,6 +234,37 @@ test('등록용 엑셀은 등록할 주문이 없으면 비활성화된다', () 
   assert.match(h.nodes.get('export-note').textContent, /새로 등록할 주문이 없습니다/);
 });
 
+test('저장 주문 매칭은 네이버 조회 없이 등록용 엑셀을 다운로드한다', async () => {
+  const initial = detail({
+    run: { id: 8, targetSource: 'collected_orders', createdAt: '2026-12-07T01:00:00Z', targetStatusError: '이전 네이버 조회 실패' },
+    items: [{ id: 1, decision: 'include', registrationState: 'unchecked', statusFresh: false, blockingIssueKeys: [] }],
+    fileActions: { create: true, pendingCount: 1 }, trackingReview: { groups: [], pendingCount: 0 }, rematchRequired: false,
+  });
+  const h = harness(initial);
+  h.context.setTimeout = () => {};
+  h.context.URL = { createObjectURL: () => 'blob:invoice-test' };
+  h.context.fetch = async (url, options) => {
+    h.calls.push({ url, method: options.method, body: JSON.parse(options.body) });
+    return { ok: true, blob: async () => ({ size: 1 }), headers: { get: () => '' } };
+  };
+  h.context.mockApi = async url => {
+    h.calls.push({ url });
+    return { ...initial, run: { ...initial.run, generatedAt: '2026-12-07T01:01:00Z' } };
+  };
+  h.run('refreshControls()');
+  const button = h.nodes.get('export-button');
+  assert.equal(button.disabled, false);
+  assert.equal(h.nodes.get('export-note').textContent, '매칭 결과 기준 등록용 엑셀 대상 1건');
+  await button.listeners.get('click')();
+  assert.deepEqual(h.calls, [
+    { url: '/api/invoices/8/file', method: 'POST', body: { mode: 'export', expectedVersion: 'version-1' } },
+    { url: '/api/invoices/8' },
+  ]);
+  assert.equal(h.nodes.get('body').children[0].clicked, true);
+  assert.equal(h.nodes.get('check-button').disabled, false);
+  assert.equal(h.run('current.items[0].registrationState'), 'unchecked');
+});
+
 test('이전 경고 확인과 실제 배송지 확인을 구분하고 체크한 주문만 저장한다', async () => {
   const issue = { key: 'address-1', kind: 'box_recipient_mismatch', message: '로젠 파일의 주소를 확인하세요.',
     blocking: true, resolved: true, addressConfirmable: true, addressConfirmed: false };
@@ -328,7 +359,7 @@ test('기존 보관본과 추가·전체 파일을 같은 다시 받기 목록�
   assert.deepEqual(links.map(link => link.href), ['/api/invoices/8/download', '/api/invoices/8/additional-files/2', '/api/invoices/8/additional-files/1']);
   assert.match(links[0].textContent, /기존 보관본/);
   assert.match(links[1].textContent, /전체 확인용.*2건/);
-  assert.match(links[2].textContent, /미등록 추가본.*1건/);
+  assert.match(links[2].textContent, /등록용 추가본.*1건/);
   h.context.mockApi = async () => ({ files: [] });
   await h.run('current.run.savedFileAvailable = false; loadArchivedFiles(current.run)');
   assert.equal(h.nodes.get('invoice-file-history').hidden, true);

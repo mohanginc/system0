@@ -19,6 +19,8 @@ const deliveryFields = {
 let busy = false, editedName = null, barcodeOrder = null, editedDelivery = null, ordersData = null, activeSearch = '', dispatchNavigation = false;
 let pendingNaverFile = null, manualOrder = null, manualSubmission = null;
 const editor = createPackingEditor({ api, isBusy: () => busy, setBusy, message, renderOrders, reloadOrders: () => loadOrders(),
+  getOrders: () => ordersData ? [...new Set(orderListEntries(ordersData).map(({ order }) => order))] : [],
+  onPlanDelivery: (order, box) => openDelivery(order, box),
   onDispatch: () => { dispatchNavigation = true; } });
 const exchangeManager = createExchangeManager({ $, element, api, canUpdateOrders, setBusy, refreshAfterWrite });
 const orderLookup = number => new URLSearchParams({ orderNumber: number }).toString();
@@ -198,6 +200,7 @@ function ordersByBox(orders, boxes, dispatchOnly) {
   }
   const combined = new Map();
   for (const box of boxes) {
+    if (!box.dispatched && box.displayNumber != null) continue;
     // 분리배송 테두리와 겹치는 상자는 해당 상자 칸에 합배송을 표시한다.
     if (box.items.length > 1 && box.items.every(item => !allocations.has(item.orderItemId) || allocations.get(item.orderItemId).length === 1)) {
       combined.set(box, []);
@@ -207,6 +210,10 @@ function ordersByBox(orders, boxes, dispatchOnly) {
   for (const order of orders) {
     const assigned = allocations.get(order.id);
     const hasHistory = assigned.some(({ box }) => box?.dispatched);
+    if (!hasHistory && assigned.length && assigned.every(({ box }) => box?.displayNumber != null)) {
+      groups.push([{ order, assigned, hasHistory }]);
+      continue;
+    }
     if (assigned.length > 1) {
       groups.push(assigned.map(allocation => ({ order, hasHistory, assigned: allocation.box ? [allocation] : [],
         quantity: allocation.quantity, kind: 'split' })));
@@ -275,6 +282,16 @@ function channelHeading(channel, columnCount) {
   return row;
 }
 
+function orderListEntries({ orders, dispatchBoxes = [], provider }, dispatchMode) {
+  const dispatchOnly = dispatchMode === 'pending' || dispatchMode === '1';
+  const retiredIds = new Set(dispatchBoxes.map(box => box.packingBoxId).filter(id => id != null));
+  const historicalBoxes = dispatchBoxes.map(box => ({ ...box, dispatched: true,
+    title: box.packingBoxId != null && !box.dispatchNumber ? `상자 ${box.packingBoxId}` : `출고 상자 ${box.dispatchNumber || box.id}` }));
+  if (dispatchMode === 'pending') return ordersByDispatchDate(orders, historicalBoxes, provider);
+  const boxes = dispatchOnly ? historicalBoxes : [...historicalBoxes, ...editor.visibleBoxes().filter(box => !retiredIds.has(box.id))];
+  return ordersByChannel(orders, boxes, provider, dispatchOnly);
+}
+
 function renderOrders() {
   if (!ordersData) return;
   const { summary, orders, providers, updatedAt, from, to, dispatchBoxes = [] } = ordersData;
@@ -297,27 +314,43 @@ function renderOrders() {
   $('intake-summary').textContent = details.join(' · ');
   $('retry-button').hidden = !summary.pendingCount;
   const rows = document.createDocumentFragment(), headers = [...$('intake-table').tHead.rows[0].cells];
-  const retiredIds = new Set(dispatchBoxes.map(box => box.packingBoxId).filter(id => id != null));
-  const historicalBoxes = dispatchBoxes.map(box => ({ ...box, dispatched: true,
-    title: box.packingBoxId != null && !box.dispatchNumber ? `상자 ${box.packingBoxId}` : `출고 상자 ${box.dispatchNumber || box.id}` }));
-  const boxes = dispatchOnly ? historicalBoxes : [...historicalBoxes, ...editor.visibleBoxes().filter(box => !retiredIds.has(box.id))];
   const boxesWithAction = new Set();
-  const entries = pending ? ordersByDispatchDate(orders, boxes, ordersData.provider)
-    : ordersByChannel(orders, boxes, ordersData.provider, dispatchOnly);
-  for (const { order, assigned, kind, first, last, reviewHere, orderActionHere, hasHistory, quantity, channel, startsChannel, dateHeading } of entries) {
+  const plannedIds = editor.plannedOrderIds();
+  const entries = orderListEntries(ordersData, dispatchMode);
+  const displayed = entries.filter(entry => !plannedIds.has(entry.order.id) || entry.assigned.some(({ box }) => box?.dispatched));
+  const innerBoxIds = displayed.map(({ kind, assigned }) => {
+    const box = assigned.length === 1 ? assigned[0].box : null;
+    return kind !== 'combined' && box?.items.length > 1 ? box.id : null;
+  });
+  const innerBoxCounts = new Map();
+  for (const id of innerBoxIds) if (id !== null) innerBoxCounts.set(id, (innerBoxCounts.get(id) || 0) + 1);
+  let lastChannel;
+  for (const [index, { order, assigned, kind, first, last, reviewHere, orderActionHere, hasHistory, quantity, channel, startsChannel, dateHeading }] of displayed.entries()) {
     if (dateHeading) {
       const heading = element('tr', '', 'intake-dispatch-date'), cell = element('th', dateHeading);
       cell.colSpan = headers.length;
       heading.append(cell);
       rows.append(heading);
     }
-    if (startsChannel) rows.append(channelHeading(channel, headers.length));
+    if (startsChannel || channel !== lastChannel) rows.append(channelHeading(channel, headers.length));
+    lastChannel = channel;
     const row = document.createElement('tr');
     if (order.manuallyCanceled) row.classList.add('intake-manual-canceled');
     if (kind) {
       row.classList.add('pack-group', `pack-group-${kind}`);
       if (first) row.classList.add('pack-group-start');
       if (last) row.classList.add('pack-group-end');
+    }
+    const innerBoxId = innerBoxIds[index];
+    if (innerBoxCounts.get(innerBoxId) > 1) {
+      const next = displayed[index + 1];
+      row.classList.add('pack-inner-combined');
+      if (innerBoxIds[index - 1] !== innerBoxId || dateHeading || startsChannel || displayed[index - 1]?.channel !== channel) {
+        row.classList.add('pack-inner-start');
+      }
+      if (innerBoxIds[index + 1] !== innerBoxId || next?.dateHeading || next?.startsChannel || next?.channel !== channel) {
+        row.classList.add('pack-inner-end');
+      }
     }
     const split = kind === 'split';
     const box = assigned[0]?.box;
@@ -329,7 +362,11 @@ function renderOrders() {
     const packingCurrent = order.state !== 'pending' || packingOrder?.quantity === order.quantity;
     const canReview = reviewHere && !dispatched && packingCurrent && order.state !== 'closed'
       && !order.manuallyCanceled && order.quantity > 0 && order.reviewVersion != null;
-    if (kind && first) source.append(element('span', split ? '분리배송' : '합배송', split ? 'pack-kind pack-kind-split' : 'pack-kind'));
+    const plannedSplit = !kind && assigned.filter(({ box }) => box?.displayNumber != null).length > 1;
+    if (plannedSplit || kind && first) {
+      const separate = split || plannedSplit;
+      source.append(element('span', separate ? '분리배송' : '합배송', separate ? 'pack-kind pack-kind-split' : 'pack-kind'));
+    }
     const meta = element('div', '', 'intake-order-meta');
     meta.append(element('strong', providerNames[provider] || provider || '—'), element('small', number, 'intake-order-number'));
     if (order.workDate) meta.append(element('small', `작업일 ${order.workDate}`));
@@ -380,7 +417,8 @@ function renderOrders() {
     const [label, state] = orderStatus(order);
     const status = row.insertCell();
     const labels = element('div', '', 'intake-statuses');
-    if (box?.completedAt) labels.append(element('span', hasSalesChannel ? '판매채널 송장 등록 완료' : '출고 완료', 'status dispatch-complete'));
+    if (box?.tracking?.registrationRecheck) labels.append(element('span', '판매채널 송장 재확인 필요', 'status attention'));
+    else if (box?.completedAt) labels.append(element('span', hasSalesChannel ? '판매채널 송장 등록 완료' : '출고 완료', 'status dispatch-complete'));
     else if (box?.tracking?.number) labels.append(element('span', '송장 연결', 'status tracking-recorded'));
     else if (box?.canConfirmAddress) labels.append(element('span', '배송지 확인 필요', 'status attention'));
     else if (box?.tracking?.needsReview) labels.append(element('span', '송장 확인 필요', 'status attention'));
@@ -411,7 +449,7 @@ function renderOrders() {
     const tracking = box?.canConfirmAddress ? box.tracking.addressReview : box?.tracking;
     if (tracking?.number) {
       packing.append(element('small', `${tracking.carrierName} ${tracking.number}`, 'box-tracking'));
-      if (!box.completedAt && provider !== 'manual') {
+      if (!box.completedAt && !box.tracking?.registrationRecheck && provider !== 'manual') {
         packing.append(element('small', `${providerNames[provider] || provider || '판매채널'} 등록 미확인`));
       }
     }
@@ -442,7 +480,7 @@ function renderOrders() {
     rows.append(row);
   }
   $('intake-rows').replaceChildren(rows);
-  $('intake-table').hidden = !orders.length;
+  $('intake-table').hidden = !displayed.length;
   $('intake-empty').hidden = Boolean(orders.length);
   $('intake-empty').textContent = pending ? '등록 확인을 기다리는 상자가 없습니다.'
     : dispatchOnly ? '표시할 출고 상자가 없습니다.' : activeSearch ? '검색 조건에 맞는 주문이 없습니다.'
@@ -1008,6 +1046,11 @@ window.addEventListener('pageshow', event => {
     setBusy(false);
   }
   loadOrders();
+});
+window.addEventListener('beforeunload', event => {
+  if (!editor.hasChanges()) return;
+  event.preventDefault();
+  event.returnValue = true;
 });
 const pageQuery = new URLSearchParams(window.location.search), initialSearch = new URLSearchParams();
 const linkedOrder = pageQuery.get('orderNumber');

@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { openDatabase } from '../lib/database.mjs';
 import { createNaverDispatchSchedule } from '../lib/naver-dispatch-schedule.mjs';
 
-test('한국 시간 23시 55분부터 날짜별로 한 번 실행하며 DB를 다시 열어도 같은 날에는 중복 실행하지 않는다', async t => {
+test('한국 시간 23시 55분에 날짜별로 한 번 실행하며 DB를 다시 열어도 같은 날에는 중복 실행하지 않는다', async t => {
   const work = fileURLToPath(new URL('../.work/', import.meta.url));
   mkdirSync(work, { recursive: true });
   const directory = mkdtempSync(join(work, 'naver-dispatch-schedule-'));
@@ -47,6 +47,10 @@ test('한국 시간 23시 55분부터 날짜별로 한 번 실행하며 DB를 �
   assert.equal(await restarted(), null);
   clock = '2026-12-06T14:55:00.000Z';
   assert.deepEqual(await restarted(), expected);
+  clock = '2026-12-07T14:56:00.000Z';
+  assert.equal(await restarted(), null);
+  clock = '2026-12-07T14:59:59.000Z';
+  assert.equal(await restarted(), null);
   assert.deepEqual(dates, ['2026-12-05', '2026-12-06']);
 });
 

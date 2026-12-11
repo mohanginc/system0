@@ -16,9 +16,11 @@ test('네이버 엑셀 30건을 유지하며 미포장 5상자를 표시하고 2
   t.mock.timers.enable({ apis: ['Date'], now: new Date(utc(registeredDay, '07:41:00')) });
   const orders = Array.from({ length: 30 }, (_, index) => naverOrder(index + 1, { date: registeredDay, productName }));
   const uploaded = new Map();
+  const checks = [];
   const { app, baseUrl, bot, read, web } = await launchScenario(t, { naver: {
     async listNewOrders() { return { orders }; },
     async queryProductOrders(ids) {
+      checks.push(ids.length);
       return orders.filter(order => ids.includes(order.productOrderId)).map(order => {
         const trackingNumber = uploaded.get(order.productOrderId) || '';
         return { productOrderId: order.productOrderId, orderId: order.orderId, recipient: destination.name, phone: destination.tel1,
@@ -44,11 +46,12 @@ test('네이버 엑셀 30건을 유지하며 미포장 5상자를 표시하고 2
   ]);
   const setAt = utc(workDay, '00:25:00');
   t.mock.timers.setTime(Date.parse(setAt));
+  const checksBefore = checks.length;
   const matched = await read('/api/invoices/import', multipart({ sourceDate: workDay, deliveryCompanyCode: 'KGB' },
     [['courierFiles', courier]]), 201);
   const runId = matched.run.id, invoiceUrl = '/api/invoices/' + runId;
-  assert.equal(matched.fileActions.pendingCount, 0);
-  assert.equal((await read(invoiceUrl + '/check', json('POST', {}))).fileActions.pendingCount, 30);
+  assert.equal(matched.fileActions.pendingCount, 30);
+  assert.ok(matched.items.every(item => item.registrationState === 'unchecked' && !item.statusFresh));
   const unpackedUrl = invoiceUrl + '/unpacked-boxes';
   const list = () => read(unpackedUrl).then(result => result.boxes);
   const change = ({ boxId, trackingNumber }, unpacked, status = 200) =>
@@ -118,10 +121,12 @@ test('네이버 엑셀 30건을 유지하며 미포장 5상자를 표시하고 2
   const excel = await web(invoiceUrl + '/file', json('POST', { mode: 'auto', expectedVersion: refreshed.viewVersion }));
   const output = workbookRows(await excel.arrayBuffer()).slice(1);
   assert.deepEqual(output.map(row => [row[0], row[3]]), targets.map(box => [box.order.productOrderId, box.trackingNumber]));
+  assert.equal(checks.length, checksBefore);
   assert.deepEqual(workbookRows(await (await web(logenUrl)).arrayBuffer(), 'rus00'), labels);
 
   for (const box of targets) uploaded.set(box.order.productOrderId, box.trackingNumber);
   const confirmed = await read(invoiceUrl + '/check', json('POST', {}));
+  assert.deepEqual(checks.slice(checksBefore), [30]);
   assert.equal(confirmed.items.filter(item => item.registrationState === 'complete').length, 30);
   const boardAfterRegistration = await board();
   assert.equal(boardAfterRegistration.fulfillment.boxCount, 5);

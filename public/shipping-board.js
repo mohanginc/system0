@@ -168,7 +168,8 @@ function renderDispatchTracking(detail, shipment, ready) {
   if (shipment.completedAt) {
     detail.append(element('small', hasSalesChannel ? '판매채널 송장 등록 완료' : '출고 완료', 'dispatch-meta'));
   } else if (ready) {
-    const status = addressReview ? '배송지 확인 필요' : tracking?.number ? (hasSalesChannel ? '판매채널 등록 확인 대기' : '출고 확인 대기')
+    const status = addressReview ? '배송지 확인 필요' : shipment.tracking?.registrationRecheck ? '판매채널 송장 재확인 필요'
+      : tracking?.number ? (hasSalesChannel ? '판매채널 등록 확인 대기' : '출고 확인 대기')
       : shipment.tracking?.needsReview || shipment.invoiceUnpacked ? '송장 확인 필요' : '송장 연결 전';
     detail.append(element('small', status, 'dispatch-meta'));
   }
@@ -273,7 +274,8 @@ function renderGroup(group, open, view = 'confirmed') {
     const recipient = row.cells[0];
     if (carriedOver) recipient.append(element('small', '미출고분', 'dispatch-badge carryover-badge'));
     if (registered && shipment.dispatchNumber) {
-      recipient.append(element('small', `출고 상자 ${shipment.dispatchNumber}`, 'dispatch-meta'));
+      const packingPlanNumber = shipment.packingDisplayNumber ? ' · 포장계획 ' + shipment.packingDisplayNumber : '';
+      recipient.append(element('small', '출고 상자 ' + shipment.dispatchNumber + packingPlanNumber, 'dispatch-meta'));
     }
     if (registered) {
       const location = [data[2], data[3]].join(' · ');

@@ -101,16 +101,17 @@ test('파일 첨부 요청은 기존 매칭·파일 API를 사용하고 내부 �
     'X-System0-Discord-Guild': scope.guildId, 'X-System0-Discord-Channel': scope.channelId, 'X-System0-Discord-Trace': event.id });
 });
 
-test('로젠 출력완료 엑셀 한 개를 매칭하고 에이전트가 미등록 확인 건만 첨부한다', async () => {
+test('로젠 출력완료 엑셀 한 개를 매칭하고 네이버 등록 조회 없이 업로드 파일을 첨부한다', async () => {
   const invoice = { ...detail, run: { ...detail.run, targetSource: 'collected_orders', targetStatusError: '일부 주문 응답 누락' },
-    items: [{ decision: 'include', registrationState: 'pending' }, { decision: 'hold', registrationState: 'unchecked', registrationNote: '조회 미확인' }],
+    items: [{ decision: 'include', registrationState: 'unchecked' }, { decision: 'hold', registrationState: 'unchecked', registrationNote: '조회 미확인' }],
     issues: [], currentOutsideOrders: [], unmatchedCouriers: [], trackingReview: { groups: [], pendingCount: 1 },
     fileActions: { ...detail.fileActions, pendingCount: 1 } };
-  for (const agent of [false, true]) {
+  for (const interpretation of [null, 'work_agent', 'check_registration']) {
+    const agent = interpretation !== null;
     const mock = fakeServer({ invoice, fileCount: 1, fileMode: agent ? 'export' : 'auto' });
     let steps = 0;
     const handle = createDiscordHandler({ config, fetcher: async (url, options) => {
-      if (agent && url.endsWith('/api/discord/interpret')) return response({ action: 'work_agent' });
+      if (agent && url.endsWith('/api/discord/interpret')) return response({ action: interpretation });
       if (url.endsWith('/api/discord/agent-step')) {
         const { input } = JSON.parse(options.body);
         const last = input.at(-1);
@@ -119,12 +120,13 @@ test('로젠 출력완료 엑셀 한 개를 매칭하고 에이전트가 미등�
           const matched = JSON.parse(last.output);
           assert.equal(matched.targetSource, 'collected_orders');
           assert.equal(matched.targetStatusError, '일부 주문 응답 누락');
+          assert.equal(matched.items[0].registrationState, 'unchecked');
           assert.equal(matched.items[1].registrationNote, '조회 미확인');
           assert.equal(matched.fileActions.pendingCount, 1);
         }
         if (steps === 3) {
           assert.equal(JSON.parse(last.output).includedCount, 1);
-          return response({ text: '미등록 확인 1건을 첨부했습니다. 1건은 조회 미확인입니다.' });
+          return response({ text: '엑셀에 상품주문 1건을 포함했습니다.' });
         }
         return response({ output: [{ type: 'function_call', call_id: String(steps), name: steps === 1 ? 'import_invoice_files' : 'get_invoice_file',
           arguments: JSON.stringify(steps === 1 ? { date: event.date } : { runId: 7, mode: 'export' }) }] });
@@ -134,10 +136,12 @@ test('로젠 출력완료 엑셀 한 개를 매칭하고 에이전트가 미등�
     const output = await handle({ ...event, action: agent ? undefined : event.action,
       text: '이 송장으로 네이버에 올릴 파일을 만들어줘', attachments: [event.attachments[1]] });
     assert.ok(output.files?.length, output.content);
-    assert.match(output.content, /미등록 확인 1건/);
+    assert.match(output.content, /엑셀에 상품주문 1건/);
+    assert.doesNotMatch(output.content, /미등록 확인/);
     assert.deepEqual(mock.calls.filter(call => call.route.startsWith('https:')).map(call => call.route), [event.attachments[1].url]);
     assert.equal(mock.calls.filter(call => call.route === '/api/invoices/import').length, 1);
     assert.equal(mock.calls.filter(call => call.route === '/api/invoices/7/file').length, 1);
+    assert.ok(!mock.calls.some(call => /\/check-date$|\/naver-check$|\/check$/.test(call.route)));
   }
 });
 

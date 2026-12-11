@@ -41,7 +41,6 @@ function refreshControls() {
   const pendingTracking = current?.trackingReview?.pendingCount || 0;
   const collected = current?.run.targetSource === 'collected_orders';
   const exportable = collected ? current.fileActions?.pendingCount || 0 : downloadItems().length;
-  const pendingStatus = collected ? downloadItems().filter(item => item.registrationState === 'unchecked' || !item.statusFresh).length : 0;
   const blocked = (current?.items || []).some(item => item.decision === 'include' && (item.registrationState === 'conflict' || blockingKeys(item).length));
   const needsReview = pendingTracking > 0 || unresolved > 0 || blocked || scopeUnavailable() || current?.rematchRequired;
   for (const control of document.querySelectorAll('button, input, select, textarea')) control.disabled = busy || control.dataset.locked === 'true';
@@ -84,7 +83,7 @@ function refreshControls() {
   }
   $('save-button').textContent = busy && dirty ? '저장 중…' : '검토 내용 저장';
   if (current) $('export-note').textContent = dirty ? '변경한 검토 내용을 먼저 저장하세요.'
-    : collected && current.fileActions?.create ? `등록용 엑셀 대상 ${count(exportable)}건${pendingStatus ? ` · 등록 재확인 필요 ${count(pendingStatus)}건` : ''}`
+    : collected && current.fileActions?.create ? `매칭 결과 기준 등록용 엑셀 대상 ${count(exportable)}건`
     : collected && current.fileActions?.reason ? current.fileActions.reason
     : scopeUnavailable() || current.rematchRequired ? '등록용 엑셀을 만들려면 파일을 다시 매칭하세요.'
     : pendingTracking ? `송장 선택 ${count(pendingTracking)}건이 남았습니다.`
@@ -804,14 +803,12 @@ async function importFiles(event) {
     form.delete('naverFiles'); form.delete('naverPassword');
     form.set('deliveryCompanyCode', $('carrier').value);
   }
-  setBusy(true); message(hasNaverFiles ? '송장을 매칭하고, 이번 네이버 파일에 없는 관련 주문의 등록 상태를 조회하고 있습니다.'
-    : '로젠 파일과 저장된 출고 상자를 매칭하고 네이버 등록 상태를 조회하고 있습니다.');
+  setBusy(true); message(hasNaverFiles ? '송장과 주문을 매칭하고 있습니다.'
+    : '로젠 파일과 저장된 출고 상자를 매칭하고 있습니다.');
   try {
     const data = await api('/api/invoices/import', { method: 'POST', body: form });
     showRun(data); $('naver-password').value = '';
-    if (data.run.targetStatusError && !data.fileActions?.create) {
-      message('송장을 매칭했습니다. 네이버 등록 상태를 확인하려면 ‘등록 상태 확인’을 다시 눌러 주세요.', true);
-    } else message('매칭 결과와 경고를 확인한 뒤 엑셀을 다운로드하세요.');
+    message('매칭 결과와 경고를 확인한 뒤 엑셀을 다운로드하세요.');
     await loadHistory();
   }
   catch (error) { message(error.message, true); }
@@ -1033,7 +1030,7 @@ async function loadArchivedFiles(run, open = false) {
     if (request !== archivedFilesRequest || current?.run.id !== runId) return;
     for (const file of files) {
       const row = element('li');
-      row.append(additionalFileLink(runId, file, `${formatTime(file.createdAt)} · ${file.mode === 'all' ? '전체 확인용' : '미등록 추가본'} · ${count(file.productOrderIds.length)}건`));
+      row.append(additionalFileLink(runId, file, `${formatTime(file.createdAt)} · ${file.mode === 'all' ? '전체 확인용' : '등록용 추가본'} · ${count(file.productOrderIds.length)}건`));
       list.append(row);
     }
     history.hidden = !run.savedFileAvailable && !files.length;
@@ -1079,7 +1076,7 @@ function openAdditionalExport(mode) {
     });
     filter(); updateCount();
   }
-  invoiceActionDialog({ title: completeFile ? '전체 확인용 엑셀' : '선택 주문 미등록 엑셀', fields, path: 'additional-files',
+  invoiceActionDialog({ title: completeFile ? '전체 확인용 엑셀' : '선택 주문 등록용 엑셀', fields, path: 'additional-files',
     getBody() {
       const productOrderIds = completeFile ? null : entries.filter(entry => entry.checkbox.checked).map(entry => entry.productOrderId);
       if (!completeFile && !productOrderIds.length) throw new Error('엑셀에 넣을 상품주문을 하나 이상 선택해 주세요.');
@@ -1097,7 +1094,7 @@ function openAdditionalExport(mode) {
       document.body.append(link); link.click(); link.remove();
       loadArchivedFiles(current.run, true);
       loadHistory().catch(error => { $('history-message').textContent = error.message; });
-      message(`${completeFile ? '전체' : '미등록 추가'} 엑셀 ${count(result.included.length)}건의 다운로드를 요청했습니다.${result.skipped.length ? ` 미포함 ${count(result.skipped.length)}건` : ''}`);
+      message(`${completeFile ? '전체 확인용' : '등록용 추가'} 엑셀 ${count(result.included.length)}건의 다운로드를 요청했습니다.${result.skipped.length ? ` 미포함 ${count(result.skipped.length)}건` : ''}`);
     },
   });
 }

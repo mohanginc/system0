@@ -82,36 +82,23 @@ function naverRows(bytes) {
 async function matchAndExport(scenario, mode, date, carrierFile, targetFile) {
   if (mode === 'web') {
     const files = [['courierFiles', carrierFile], ...(targetFile ? [['naverFiles', targetFile]] : [])];
-    const matched = await scenario.read(invoice + '/import', multipart({ sourceDate: date, deliveryCompanyCode: 'KGB' }, files), 201);
-    if (!targetFile) assert.equal(matched.fileActions.create, false);
-    const view = targetFile ? matched : await scenario.read(`${invoice}/${matched.run.id}/check`, json('POST', {}));
+    const view = await scenario.read(invoice + '/import', multipart({ sourceDate: date, deliveryCompanyCode: 'KGB' }, files), 201);
     assert.equal(view.fileActions.create, true);
+    assert.ok(view.items.every(item => !item.statusFresh));
     const response = await scenario.web(`${invoice}/${view.run.id}/file`, json('POST', { mode: 'export', expectedVersion: view.viewVersion }));
     return { view, rows: naverRows(Buffer.from(await response.arrayBuffer())) };
   }
 
-  let view, runId;
-  const exportFile = result => {
-    assert.equal(result.fileActions.create, true);
-    view = result;
-    return ['get_invoice_file', { runId, mode: 'export' }];
-  };
-  const message = targetFile ? '첨부한 출력완료 파일대로 네이버 등록용 엑셀을 만들어줘.'
-    : '첨부한 출력완료 파일을 매칭하고, 네이버 등록 상태를 조회한 뒤 등록용 엑셀을 만들어줘.';
-  const reply = await scenario.bot(message, [
+  let view;
+  const reply = await scenario.bot('첨부한 출력완료 파일대로 네이버 등록용 엑셀을 만들어줘.', [
     ['import_invoice_files', { date }],
     result => {
       assert.equal(result.ok, true);
-      runId = result.runId;
-      if (targetFile) return exportFile(result);
-      assert.equal(result.fileActions.create, false);
-      return ['check_invoice_registration', { date }];
+      assert.equal(result.fileActions.create, true);
+      assert.ok(result.items.every(item => !item.statusFresh));
+      view = result;
+      return ['get_invoice_file', { runId: result.runId, mode: 'export' }];
     },
-    ...(targetFile ? [] : [result => {
-      assert.ok(result.runIds.includes(runId));
-      assert.equal(result.summary.succeeded, 1);
-      return ['read_invoice', { runId }];
-    }, exportFile]),
     result => { assert.equal(result.attached, true); return '확인한 대상의 파일을 첨부했습니다.'; },
   ], targetFile ? [carrierFile, targetFile] : [carrierFile]);
   assert.equal(reply.files.length, 1);
@@ -239,6 +226,7 @@ test('테스트9 날짜가 섞인 로젠 파일 매칭과 네이버 첨부의 �
   const results = [];
   for (const mode of ['web', 'discord']) {
     const naver = testNaver(products);
+    const query = t.mock.method(naver, 'queryProductOrders');
     const scenario = await launchScenario(t, { naver });
     const issued = [];
     for (const [index, date] of [days.d2, days.d1].entries()) {
@@ -251,8 +239,10 @@ test('테스트9 날짜가 섞인 로젠 파일 매칭과 네이버 첨부의 �
     }
     t.mock.timers.setTime(dayStart(days.d));
     const carrier = printedFile(issued);
+    const checksBefore = query.mock.callCount();
     const all = await matchAndExport(scenario, mode, days.d, carrier);
     const selected = await matchAndExport(scenario, mode, days.d, carrier, naverFile([products[1]]));
+    assert.equal(query.mock.callCount(), checksBefore);
     assert.deepEqual(all.rows, expected);
     assert.deepEqual(selected.rows, [expected[1]]);
     assert.equal(invoiceSnapshot(all.view).target, 'collected_orders');
@@ -269,7 +259,9 @@ test('테스트10 송장 누락·무효 키·중복 번호는 유효한 행과 �
   const results = [];
   for (const mode of ['web', 'discord']) {
     t.mock.timers.setTime(dayStart(days.d2));
-    const scenario = await launchScenario(t, { naver: testNaver(products) });
+    const naver = testNaver(products);
+    const query = t.mock.method(naver, 'queryProductOrders');
+    const scenario = await launchScenario(t, { naver });
     await scenario.read(intake + '/collect', json('POST', { workDate: days.d2 }));
     const boxes = await register(scenario.read, () => true);
     const [valid, absent, blank, conflictA, conflictB] = products.map(order => boxes.get(order.productOrderId));
@@ -277,7 +269,9 @@ test('테스트10 송장 누락·무효 키·중복 번호는 유효한 행과 �
     const labels = [[knownNumber, ref(valid)], [knownNumber, ref(valid)], ['', ref(blank)], [duplicateNumber, ref(conflictA)],
       [duplicateNumber, ref(conflictB)], [unknownNumber, dispatchReference(days.d2, 999)], ['45682000714', '1.5E+17']];
     t.mock.timers.setTime(dayStart(days.d));
+    const checksBefore = query.mock.callCount();
     const { view, rows } = await matchAndExport(scenario, mode, days.d, printedFile(labels));
+    assert.equal(query.mock.callCount(), checksBefore);
     assert.deepEqual(rows, [[products[0].productOrderId, knownNumber]]);
     assert.ok(!view.items.some(item => item.productOrderId === products[1].productOrderId));
     assert.equal(view.items.find(item => item.productOrderId === products[2].productOrderId).decision, 'hold');

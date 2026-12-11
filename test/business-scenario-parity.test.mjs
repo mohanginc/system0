@@ -217,3 +217,36 @@ test('웹 출고 등록 후 디스코드가 이월 상자를 완료하고 웹에
   const events = db.prepare(`SELECT source, outcome FROM work_audit WHERE action = 'dispatch.completion.edit' ORDER BY id`).all();
   assert.deepEqual(events.map(event => [event.source, event.outcome]), [['discord', 'success'], ['web', 'success']]);
 });
+
+test('포장계획의 웹 분할을 디스코드에서 합배송하고 웹에서 되돌린다', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date(morning) });
+  const { read, bot } = await launch(t);
+  await read(intake + '/collect', json('POST', { workDate: date }));
+  const before = await read(packing);
+  const id = order => before.orders.find(item => item.productOrderId === order.productOrderId).id;
+  const saved = await read(packing, json('PATCH', { expectedVersion: before.version, planOps: [
+    { kind: 'seed', orderItemIds: [id(combinedA), id(split)], boxIds: [] },
+    { kind: 'split', box: '2', quantities: [1, 1] },
+  ] }));
+  assert.deepEqual(saved.boxes.map(box => box.displayNumber).sort(), ['1', '2-1', '2-2']);
+  const response = await bot('포장계획의 상자 1과 2-1을 합배송해줘.', [
+    ['read_order_packing', { offset: 0, query: null }],
+    result => {
+      assert.equal(result.plan.id, saved.plan.id);
+      assert.deepEqual(result.boxes.map(box => box.displayNumber).sort(), ['1', '2-1', '2-2']);
+      return ['save_packing_plan', { planOps: [{ kind: 'merge', boxes: ['1', '2-1'] }] }];
+    },
+    result => {
+      assert.ok(result.ok, result.reason);
+      assert.deepEqual(result.boxes.find(box => box.displayNumber === '3').sourceNumbers.sort(), ['1', '2-1']);
+      return '상자 3에 두 상품을 합배송했습니다.';
+    },
+  ]);
+  assert.match(response.content, /포장계획 저장/);
+  const combined = await read(packing);
+  assert.deepEqual(combined.boxes.find(box => box.displayNumber === '3').items.map(item => item.orderItemId).sort(), [id(combinedA), id(split)].sort());
+  const undone = await read(packing, json('PATCH', { expectedVersion: combined.version, planOps: [
+    { kind: 'undo', box: '3' }, { kind: 'undo', box: '2-1' },
+  ] }));
+  assert.deepEqual(undone.boxes.map(box => [box.displayNumber, box.items[0].quantity]).sort(), [['1', 1], ['2', 2]]);
+});

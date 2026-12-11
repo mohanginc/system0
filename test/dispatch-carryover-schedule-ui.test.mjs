@@ -51,7 +51,9 @@ test('테스트14 · 23시 55분 이후 등록과 조회 실패·다른 송장�
   const file = labelsFor(boxes);
   reads.length = 0;
   const match = await read(invoicePath + '/import', multipart({ sourceDate: days.d2, deliveryCompanyCode: 'KGB' }, [['courierFiles', file]]), 201);
-  assert.equal(match.fileActions.pendingCount, 0);
+  assert.equal(match.fileActions.pendingCount, 3);
+  assert.ok(match.fileActions.create);
+  assert.deepEqual(match.items.map(item => item.registrationState), ['unchecked', 'unchecked', 'unchecked']);
   assert.deepEqual(reads, []);
   const [late, failed, mismatch] = boxes;
   lookupFailures.add(failed.productOrderId);
@@ -103,9 +105,10 @@ const browserModule = process.env.SYSTEM0_TEST_BROWSER_MODULE;
 test('테스트16 · 브라우저 송장 처리와 봇 보관본, 누락 상자의 작업 목록을 비교한다', {
   skip: browserModule ? false : 'SYSTEM0_TEST_BROWSER_MODULE에 Playwright 모듈 경로를 지정하면 실행합니다.',
 }, async t => {
-  const { baseUrl, boxes, bot, read, registered } = await prepare(t, 2, { productName: '같은 가상 상품' });
+  const { baseUrl, boxes, bot, read, registered, reads } = await prepare(t, 2, { productName: '같은 가상 상품' });
   const [included, omitted] = boxes;
   const file = labelsFor([included]);
+  reads.length = 0;
   t.mock.timers.setTime(dateAt(days.d, '00:30:00'));
   const { chromium } = await import(browserModule);
   const browser = await chromium.launch({ executablePath: process.env.SYSTEM0_TEST_CHROME_PATH || undefined });
@@ -126,10 +129,7 @@ test('테스트16 · 브라우저 송장 처리와 봇 보관본, 누락 상자�
   assert.equal(view.issues.length, 0);
   assert.equal(view.items[0].registrationState, 'unchecked');
   await page.locator('#check-button').waitFor();
-  assert.equal(await page.locator('#export-button').isDisabled(), true);
-  const checkedBeforeExport = page.waitForResponse(response => response.url().endsWith(invoicePath + '/check-date'));
-  await page.locator('#check-button').click();
-  assert.equal((await checkedBeforeExport).status(), 200);
+  assert.equal(await page.locator('#export-button').isEnabled(), true);
   const downloading = page.waitForEvent('download');
   await page.locator('#export-button').click();
   const download = await downloading;
@@ -137,6 +137,15 @@ test('테스트16 · 브라우저 송장 처리와 봇 보관본, 누락 상자�
   for await (const chunk of await download.createReadStream()) chunks.push(chunk);
   const bytes = Buffer.concat(chunks);
   assert.deepEqual(workbookRows(bytes).slice(1).map(row => [row[0], row[3]]), [[included.productOrderId, included.trackingNumber]]);
+  await page.getByText('네이버 등록용 엑셀을 만들었습니다.', { exact: true }).waitFor();
+  assert.deepEqual(reads, []);
+  const exported = await read(`${invoicePath}/${view.run.id}`);
+  assert.equal(exported.items[0].registrationState, 'unchecked');
+
+  const checkedAfterExport = page.waitForResponse(response => response.url().endsWith(invoicePath + '/check-date'));
+  await page.locator('#check-button').click();
+  assert.equal((await checkedAfterExport).status(), 200);
+  assert.ok(reads.some(ids => ids.includes(included.productOrderId)));
 
   await page.goto(baseUrl + `/?dispatch=pending`);
   await page.locator('.box-tracking').getByText(included.trackingNumber, { exact: false }).waitFor();
