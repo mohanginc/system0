@@ -2,15 +2,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
+import * as shippingCards from '../public/shipping-card-order.js';
 
-const source = readFileSync(new URL('../public/shipping-board.js', import.meta.url), 'utf8');
+const source = readFileSync(new URL('../public/shipping-board.js', import.meta.url), 'utf8').replace(/^import .*;$/m, '');
 const setupEnd = source.indexOf("$('previous-month').addEventListener(");
 assert.ok(setupEnd > 0);
 const settle = () => new Promise(resolve => setImmediate(resolve));
 function deferred() { let resolve, reject; const promise = new Promise((yes, no) => { resolve = yes; reject = no; }); return { promise, resolve, reject }; }
 function harness(apiStub, document, globals = {}) {
   const rendered = [], calendars = [], notifications = [];
-  const context = vm.createContext({ console, URLSearchParams, apiStub, rendered, calendars, notifications, document, ...globals });
+  const context = vm.createContext({ console, URLSearchParams, apiStub, rendered, calendars, notifications, document, ...shippingCards, ...globals });
   vm.runInContext(source.slice(0, setupEnd), context);
   vm.runInContext(`
     selectedDate = '2026-11-14'; calendarMonth = '2026-11';

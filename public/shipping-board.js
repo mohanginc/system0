@@ -1,4 +1,4 @@
-'use strict';
+import { registeredCardState, registeredDisplayGroups, registeredTotal } from './shipping-card-order.js';
 const $ = id => document.getElementById(id);
 const workDate = (value = Date.now()) => new Date(new Date(value).getTime() + 9 * 60 * 60 * 1000).toISOString().slice(0, 10);
 const count = value => Number(value || 0).toLocaleString('ko-KR');
@@ -11,7 +11,6 @@ const messages = { confirmed: { text: '', error: false }, new: { text: '', error
 const formatTime = value => new Date(value).toLocaleString('ko-KR', { timeZone: 'Asia/Seoul',
   year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
 const invoiceState = state => ['unavailable', 'pending', 'complete'].includes(state) ? state : 'unavailable';
-const registeredTotal = entry => entry?.totalBoxCount ?? entry?.boxCount ?? 0;
 const allJobsSelected = () => selectedBatchId === null && selectedRegisteredAt === null;
 function canDownloadLogen() {
   if (selectedBatchId !== null || boardData?.selectedBatchId !== null || boardData.date !== selectedDate
@@ -186,22 +185,13 @@ function renderGroup(group, open, view = 'confirmed') {
   const registered = view === 'registered', preview = view === 'new';
   const canEnterStock = registered && group.boxCount > 0 && group.readyStock !== undefined;
   const canEnterProduction = registered && group.additionalProduction !== undefined;
-  const hasReadyStock = canEnterStock && group.readyStock !== null;
-  const hasAdditionalProduction = canEnterProduction && group.additionalProduction > 0;
-  const awaiting = registered && group.awaitingConfirmationBoxCount > 0 && !group.boxCount && !hasAdditionalProduction;
-  const showPackingQuantity = hasReadyStock || hasAdditionalProduction;
-  const complete = registered ? !group.invoiceUnpackedBoxCount && !hasAdditionalProduction
-    && group.completedBoxCount > 0 && group.completedBoxCount === registeredTotal(group)
-    : invoiceState(group.invoiceState) === 'complete' && !group.unprepared && !group.needsAttention;
-  const mixedFinished = registered && !hasAdditionalProduction && group.boxCount === 0 && !group.heldBoxCount
-    && group.canceledBoxCount > 0 && group.canceledBoxCount < registeredTotal(group)
-    && group.shipments.every(shipment => shipment.completedAt || shipment.dispatchState === 'canceled');
-  const completedDispatch = registered && (complete || mixedFinished);
-  const completedCount = mixedFinished ? registeredTotal(group) - group.canceledBoxCount : group.completedBoxCount;
+  const card = registered ? registeredCardState(group) : { quantity: group.count, unit: preview ? '개' : '묶음' };
+  const { hasReadyStock, hasAdditionalProduction, showPackingQuantity, awaiting, mixedFinished, completedDispatch } = card;
+  const complete = registered ? completedDispatch : invoiceState(group.invoiceState) === 'complete' && !group.unprepared && !group.needsAttention;
   const allCanceled = registered && !hasAdditionalProduction && group.canceledBoxCount > 0 && group.canceledBoxCount === registeredTotal(group);
   const details = element('details', undefined, 'shipment-card'); details.dataset.key = group.key;
   details.dataset.invoiceState = invoiceState(group.invoiceState); details.open = open;
-  details.classList.toggle('is-complete', complete || mixedFinished); details.classList.toggle('is-unprepared', Boolean(group.unprepared));
+  details.classList.toggle('is-complete', complete); details.classList.toggle('is-unprepared', Boolean(group.unprepared));
   details.classList.toggle('is-attention', Boolean(group.needsAttention));
   details.classList.toggle('is-canceled', allCanceled);
   details.classList.toggle('is-awaiting-confirmation', awaiting);
@@ -242,11 +232,7 @@ function renderGroup(group, open, view = 'confirmed') {
     name.append(element('small', '재고 입력', 'stock-entry-hint'));
   }
   const quantity = element('div', undefined, 'bundle-number');
-  const displayedQuantity = awaiting ? group.awaitingConfirmationBoxCount
-    : showPackingQuantity ? group.packingBoxCount : completedDispatch ? completedCount : registered ? group.boxCount : group.count;
-  const displayedUnit = awaiting ? '확인 대기' : showPackingQuantity ? '포장할 개수'
-    : completedDispatch ? '출고 완료' : registered ? '상자' : preview ? '개' : '묶음';
-  quantity.append(element('strong', count(displayedQuantity)), element('span', displayedUnit));
+  quantity.append(element('strong', count(card.quantity)), element('span', card.unit));
   const arrow = element('span', undefined, 'expand-arrow'); arrow.setAttribute('aria-hidden', 'true');
   summary.append(name, quantity, arrow); details.append(summary);
   const container = element('div', undefined, 'shipment-details'), table = element('table', undefined, 'shipment-table');
@@ -317,24 +303,6 @@ function renderGroup(group, open, view = 'confirmed') {
   if (group.shipments.length) container.append(table);
   details.append(container); return details;
 }
-function registeredDisplayGroups(registered) {
-  const packingGroups = registered?.groups || [];
-  const confirmationGroups = registered?.awaitingConfirmationGroups || [];
-  if (!confirmationGroups.length) return packingGroups;
-  const groups = new Map(packingGroups.map(group => [group.key, group]));
-  for (const confirmation of confirmationGroups) {
-    const packing = groups.get(confirmation.key);
-    const awaitingShipments = confirmation.shipments.map(shipment => ({ ...shipment, awaitingConfirmation: true }));
-    groups.set(confirmation.key, {
-      ...(packing || confirmation),
-      shipments: [...(packing?.shipments || []), ...awaitingShipments].sort((a, b) => a.boxId - b.boxId),
-      totalBoxCount: registeredTotal(packing) + registeredTotal(confirmation),
-      awaitingConfirmationBoxCount: awaitingShipments.length,
-    });
-  }
-  const openCount = group => group.boxCount + (group.awaitingConfirmationBoxCount || 0);
-  return [...groups.values()].sort((a, b) => openCount(b) - openCount(a) || b.quantity - a.quantity || a.name.localeCompare(b.name, 'ko'));
-}
 function renderBoard(data) {
   const sameScope = boardData?.date === data.date && boardData?.selectedBatchId === data.selectedBatchId
     && boardData?.selectedRegisteredAt === data.selectedRegisteredAt;
@@ -342,7 +310,7 @@ function renderBoard(data) {
   const openRegistered = sameScope ? new Set([...$('registered-groups').querySelectorAll('details[open]')].map(node => node.dataset.key)) : new Set();
   const registered = data.fulfillment ?? data.registered, totalRegistered = registeredTotal(registered);
   const additionalProduction = registered?.additionalProduction || 0;
-  const registeredGroups = registeredDisplayGroups(registered);
+  const registeredGroups = registered?.awaitingConfirmationGroups?.length ? registeredDisplayGroups(registered) : registered?.groups || [];
   const awaitingConfirmation = registered?.awaitingConfirmationBoxCount || 0;
   const waitingForConfirmation = awaitingConfirmation > 0;
   const packingLabel = data.date === workDate() ? '포장 대상' : '출고 대상';
