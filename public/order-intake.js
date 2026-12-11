@@ -194,7 +194,9 @@ function ordersByBox(orders, boxes, dispatchOnly) {
   }
   for (const order of dispatchOnly ? [] : orders) {
     const assigned = allocations.get(order.id);
-    if (!assigned.some(({ box }) => box.dispatched)) continue;
+    const hasHistory = assigned.some(({ box }) => box.dispatched);
+    const savedParts = assigned.filter(({ box }) => box.displayNumber != null).length;
+    if (!hasHistory && savedParts < 2) continue;
     const allocated = assigned.reduce((sum, { box, quantity }) => sum + (box.dispatched ? 0 : quantity), 0);
     if (order.quantity > allocated) assigned.push({ box: null, quantity: order.quantity - allocated });
   }
@@ -210,10 +212,6 @@ function ordersByBox(orders, boxes, dispatchOnly) {
   for (const order of orders) {
     const assigned = allocations.get(order.id);
     const hasHistory = assigned.some(({ box }) => box?.dispatched);
-    if (!hasHistory && assigned.length && assigned.every(({ box }) => box?.displayNumber != null)) {
-      groups.push([{ order, assigned, hasHistory }]);
-      continue;
-    }
     if (assigned.length > 1) {
       groups.push(assigned.map(allocation => ({ order, hasHistory, assigned: allocation.box ? [allocation] : [],
         quantity: allocation.quantity, kind: 'split' })));
@@ -318,12 +316,12 @@ function renderOrders() {
   const plannedIds = editor.plannedOrderIds();
   const entries = orderListEntries(ordersData, dispatchMode);
   const displayed = entries.filter(entry => !plannedIds.has(entry.order.id) || entry.assigned.some(({ box }) => box?.dispatched));
-  const innerBoxIds = displayed.map(({ kind, assigned }) => {
+  const innerBoxes = displayed.map(({ kind, assigned }) => {
     const box = assigned.length === 1 ? assigned[0].box : null;
-    return kind !== 'combined' && box?.items.length > 1 ? box.id : null;
+    return kind !== 'combined' && box?.items.length > 1 ? box : null;
   });
   const innerBoxCounts = new Map();
-  for (const id of innerBoxIds) if (id !== null) innerBoxCounts.set(id, (innerBoxCounts.get(id) || 0) + 1);
+  for (const box of innerBoxes) if (box) innerBoxCounts.set(box, (innerBoxCounts.get(box) || 0) + 1);
   let lastChannel;
   for (const [index, { order, assigned, kind, first, last, reviewHere, orderActionHere, hasHistory, quantity, channel, startsChannel, dateHeading }] of displayed.entries()) {
     if (dateHeading) {
@@ -341,14 +339,14 @@ function renderOrders() {
       if (first) row.classList.add('pack-group-start');
       if (last) row.classList.add('pack-group-end');
     }
-    const innerBoxId = innerBoxIds[index];
-    if (innerBoxCounts.get(innerBoxId) > 1) {
+    const innerBox = innerBoxes[index];
+    if (innerBoxCounts.get(innerBox) > 1) {
       const next = displayed[index + 1];
       row.classList.add('pack-inner-combined');
-      if (innerBoxIds[index - 1] !== innerBoxId || dateHeading || startsChannel || displayed[index - 1]?.channel !== channel) {
+      if (innerBoxes[index - 1] !== innerBox || dateHeading || startsChannel || displayed[index - 1]?.channel !== channel) {
         row.classList.add('pack-inner-start');
       }
-      if (innerBoxIds[index + 1] !== innerBoxId || next?.dateHeading || next?.startsChannel || next?.channel !== channel) {
+      if (innerBoxes[index + 1] !== innerBox || next?.dateHeading || next?.startsChannel || next?.channel !== channel) {
         row.classList.add('pack-inner-end');
       }
     }
@@ -362,11 +360,7 @@ function renderOrders() {
     const packingCurrent = order.state !== 'pending' || packingOrder?.quantity === order.quantity;
     const canReview = reviewHere && !dispatched && packingCurrent && order.state !== 'closed'
       && !order.manuallyCanceled && order.quantity > 0 && order.reviewVersion != null;
-    const plannedSplit = !kind && assigned.filter(({ box }) => box?.displayNumber != null).length > 1;
-    if (plannedSplit || kind && first) {
-      const separate = split || plannedSplit;
-      source.append(element('span', separate ? '분리배송' : '합배송', separate ? 'pack-kind pack-kind-split' : 'pack-kind'));
-    }
+    if (kind && first) source.append(element('span', split ? '분리배송' : '합배송', split ? 'pack-kind pack-kind-split' : 'pack-kind'));
     const meta = element('div', '', 'intake-order-meta');
     meta.append(element('strong', providerNames[provider] || provider || '—'), element('small', number, 'intake-order-number'));
     if (order.workDate) meta.append(element('small', `작업일 ${order.workDate}`));

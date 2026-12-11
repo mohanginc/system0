@@ -192,9 +192,26 @@ test('포장계획에서 분리·합포장을 미리 보고 같은 저장 요청
   assert.match(get('dispatch-choices').children[0].textContent, /상자 3.*가상 커버/);
   assert.match(get('dispatch-choices').children[1].textContent, /상자 2-2.*가상 본품/);
   toggle();
-  assert.equal(readOrders().length, 2);
-  assert.match(packingCell(orderRows(readOrders(), 2)[0]).textContent, /상자 2-2.*상자 3/);
-  assert.ok(badges(orderRows(readOrders(), 2)).includes('분리배송'));
+  assert.equal(get('row-count').textContent, '2건');
+  assert.equal(readOrders().length, 3);
+  const splitRows = orderRows(readOrders(), 2), [cover] = orderRows(readOrders(), 1);
+  assert.deepEqual(splitRows.map(quantityText), ['1개', '1개']);
+  assert.ok(splitRows.every(row => row.classList.contains('pack-group-split')));
+  assert.match(packingCell(splitRows[0]).textContent, /상자 2-2 · 1개/);
+  assert.match(packingCell(splitRows[1]).textContent, /상자 3 · 1개/);
+  assert.equal(splitRows[0].classList.contains('pack-inner-combined'), false);
+  assert.ok(splitRows[1].classList.contains('pack-inner-combined') && cover.classList.contains('pack-inner-combined'));
+});
+
+test('상자 일부만 저장한 주문은 미배정 수량과 주문 작업을 한 번씩 보여준다', () => {
+  const partial = { ...order(1, 4, 2), availableQuantity: 2, destinationGroup: 'A', canEditDelivery: true, reviewVersion: 'ready' };
+  const saved = ['1-1', '1-2'].map((displayNumber, index) => ({ ...box(index + 1, [1, 1]), displayNumber }));
+  const { rows, count } = render([partial], saved, { plan: { id: 1, nextBoxNumber: 2 } });
+  assert.equal(count, '1건');
+  assert.deepEqual(rows.map(quantityText), ['1개', '1개', '2개']);
+  assert.match(packingCell(rows[0]).textContent, /상자 1-1 · 1개/);
+  assert.match(packingCell(rows[2]).textContent, /미배정 2개/);
+  assert.equal(rows.filter(row => action(statusCell(row), '삭제')).length, 1);
 });
 
 test('포장계획은 채널과 목록 순서를 유지하며 새 상자 번호에도 그 순서를 쓴다', () => {
@@ -250,7 +267,8 @@ test('저장한 합포장을 되돌린 뒤 저장한 분리를 되돌리는 순�
       return { ok: true, json: async () => ({ version: 'undone', plan: { id: 1, nextBoxNumber: 4 }, orders, boxes: [cover, main] }) };
     },
   });
-  assert.equal(readOrders().length, 2);
+  assert.equal(get('row-count').textContent, '2건');
+  assert.equal(readOrders().length, 3);
   get('packing-plan-toggle').listeners.click();
   assert.deepEqual(planCards(get).map(card => card.dataset.boxNumber), ['3', '2-2']);
   assert.equal(action(planCard(get, '2-2'), '분리 되돌리기'), undefined);
