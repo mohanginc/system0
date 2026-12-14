@@ -68,7 +68,15 @@
           <div id="naver-result-section">
             <div class="invoice-export">
               <p id="export-note" role="status"></p>
-              <div class="export-actions"><button id="unpacked-boxes-button" type="button" hidden>미포장 상자 선택</button><button id="full-export-button" type="button" hidden>전체 확인용 엑셀</button><button id="export-button" class="primary" type="button" disabled>네이버 등록용 엑셀</button></div>
+              <div class="export-actions">
+                <div id="unpacked-boxes-action" class="invoice-unpacked-action" hidden>
+                  <button id="unpacked-boxes-button" type="button">미포장 상자 선택</button>
+                  <button id="unpacked-boxes-help" class="invoice-unpacked-help" type="button" aria-label="미포장 상자 도움말" aria-describedby="unpacked-boxes-tooltip">?</button>
+                  <span id="unpacked-boxes-tooltip" class="invoice-unpacked-tooltip" role="tooltip">체크한 상자는 네이버 등록용 엑셀에 포함됩니다. 네이버 송장 등록이 확인돼도 출고보드의 포장 대상에 남습니다. 미포장 체크는 밤 11시 55분에 자동으로 해제됩니다.</span>
+                </div>
+                <button id="full-export-button" type="button" hidden>전체 확인용 엑셀</button>
+                <button id="export-button" class="primary" type="button" disabled>네이버 등록용 엑셀</button>
+              </div>
             </div>
             <details id="invoice-file-history" class="invoice-file-history" hidden><summary>보관 엑셀 다시 받기</summary><ul id="invoice-file-list"></ul></details>
             <div class="check-registration"><div><strong>네이버 송장 등록 상태</strong><p>등록용 엑셀에는 네이버 미등록으로 확인된 주문만 들어갑니다.</p><p id="registration-result" class="registration-result" role="status" aria-live="polite"></p></div><button id="check-button" type="button">등록 상태 확인</button></div>

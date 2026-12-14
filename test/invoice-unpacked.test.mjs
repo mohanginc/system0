@@ -69,6 +69,18 @@ test('네이버 엑셀 30건을 유지하며 미포장 5상자를 표시하고 2
     const page = await browser.newPage({ viewport: { width: 1080, height: 960 } });
     await page.clock.setFixedTime(new Date());
     await page.goto(baseUrl + '/invoices.html?run=' + runId);
+    const help = page.getByRole('button', { name: '미포장 상자 도움말' });
+    const tooltip = page.locator('#unpacked-boxes-tooltip');
+    await help.waitFor();
+    assert.equal(await tooltip.isVisible(), false);
+    await help.hover();
+    await tooltip.waitFor();
+    assert.match(await tooltip.textContent(), /네이버 등록용 엑셀에 포함.*포장 대상에 남습니다.*밤 11시 55분/);
+    await help.focus();
+    await page.mouse.move(0, 0);
+    await tooltip.waitFor();
+    await help.press('Escape');
+    await tooltip.waitFor({ state: 'hidden' });
     await page.getByRole('button', { name: '미포장 상자 선택' }).click();
     const dialog = page.locator('#unpacked-boxes-dialog');
     const rows = dialog.locator('#unpacked-boxes-rows tr');

@@ -54,7 +54,7 @@ function refreshControls() {
   $('saved-naver-password').disabled = busy || dirty || collected;
   $('save-button').disabled = busy || !dirty || scopeUnavailable() || current?.rematchRequired;
   $('export-button').disabled = busy || dirty || !canExportRegistration();
-  $('unpacked-boxes-button').hidden = !current?.items.some(item => item.sourceRows?.some(source => source.dispatchBoxId))
+  $('unpacked-boxes-action').hidden = !current?.items.some(item => item.sourceRows?.some(source => source.dispatchBoxId))
     || scopeUnavailable() || current.rematchRequired;
   $('unpacked-boxes-button').disabled = busy || dirty;
   $('check-button').disabled = busy || !current || dirty || (!current.items.length && !current.outsideOrders?.length) || scopeUnavailable() || current.rematchRequired;
@@ -1421,6 +1421,11 @@ $('save-button').addEventListener('click', saveReview);
 $('replace-tracking-button').addEventListener('click', replaceCurrentTracking);
 $('export-button').addEventListener('click', downloadRegistrationExcel);
 $('unpacked-boxes-button').addEventListener('click', openUnpackedBoxes);
+const unpackedHelp = $('unpacked-boxes-help');
+unpackedHelp.addEventListener('keydown', event => { if (event.key === 'Escape') unpackedHelp.dataset.dismissed = ''; });
+for (const trigger of ['focus', 'pointerenter']) {
+  unpackedHelp.addEventListener(trigger, () => { delete unpackedHelp.dataset.dismissed; });
+}
 $('unpacked-boxes-close').addEventListener('click', () => $('unpacked-boxes-dialog').close());
 $('unpacked-boxes-dialog').addEventListener('cancel', event => { if (unpackedBoxWrites) event.preventDefault(); });
 $('pending-export-button').addEventListener('click', () => openAdditionalExport('pending'));

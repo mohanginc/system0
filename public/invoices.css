@@ -188,6 +188,16 @@ main.invoice-layout.history-collapsed { display: grid; grid-template-columns: 18
 .invoice-export button.primary { background: #fff; color: var(--navy); border-color: #fff; }
 .export-actions { display: flex; flex-shrink: 0; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
 .export-actions button:not(.primary) { background: transparent; border-color: #fff; color: #fff; }
+.invoice-unpacked-action { position: relative; display: flex; }
+#unpacked-boxes-button { border-radius: 22px 0 0 22px; border-inline-end: 0; }
+.invoice-export .invoice-unpacked-help { flex: 0 0 40px; width: 40px; padding: 0; border-radius: 0 22px 22px 0; }
+.invoice-unpacked-tooltip {
+  position: absolute; z-index: 2; inset-inline-end: 0; bottom: 100%; width: min(290px, calc(100vw - 40px));
+  padding: 10px 12px; background: #fff; color: var(--navy); border: 1px solid #dedfe4; border-radius: 8px;
+  font-size: 12px; line-height: 1.6; visibility: hidden;
+}
+.invoice-unpacked-help:not([data-dismissed]):is(:hover, :focus) + .invoice-unpacked-tooltip,
+.invoice-unpacked-help:not([data-dismissed]) + .invoice-unpacked-tooltip:hover { visibility: visible; }
 .invoice-export button.primary:hover:not(:disabled) { background: #faeaf0; }
 .invoice-export :focus-visible { outline-color: #fff; }
 .invoice-file-history { padding: 12px 20px; border-bottom: 1px solid #e5e5e2; }
