@@ -17,15 +17,18 @@ const fullAddress = `${destination.baseAddress} ${destination.detailedAddress}`;
 
 function testNaver(products) {
   let incoming = products;
+  const registeredTracking = new Map();
   return {
     setIncoming(orders) { incoming = orders; },
+    confirmTracking(productOrderId, trackingNumber) { registeredTracking.set(productOrderId, trackingNumber); },
     async listNewOrders() { return { orders: incoming }; },
     async queryProductOrders(ids) {
-      return products.filter(order => ids.includes(order.productOrderId)).map(order => ({
-        productOrderId: order.productOrderId, orderId: order.orderId, status: 'PAYED', placeOrderStatus: 'OK',
-        remainQuantity: order.quantity, recipient: destination.name, phone: destination.tel1, address: destination.baseAddress,
-        detailAddress: destination.detailedAddress, deliveryCompanyCode: '', trackingNumber: '',
-      }));
+      return products.filter(order => ids.includes(order.productOrderId)).map(order => {
+        const trackingNumber = registeredTracking.get(order.productOrderId) || '';
+        return { productOrderId: order.productOrderId, orderId: order.orderId, status: trackingNumber ? 'DELIVERING' : 'PAYED', placeOrderStatus: 'OK',
+          remainQuantity: order.quantity, recipient: destination.name, phone: destination.tel1, address: destination.baseAddress,
+          detailAddress: destination.detailedAddress, deliveryCompanyCode: trackingNumber ? 'KGB' : '', trackingNumber };
+      });
     },
   };
 }
@@ -123,6 +126,8 @@ test('테스트7 쿠팡 송장 연결 여부와 웹·디스코드 완료·되돌
   ]), 201);
   t.mock.timers.setTime(dayStart(days.d));
   const queue = async () => (await read(management + '&dispatch=pending')).dispatchBoxes;
+  const packingBoard = async () => (await read(boardPath(days.d))).fulfillment.boxes;
+  assert.ok((await packingBoard()).some(box => box.id === linked.id && box.carriedOver && box.tracking?.number === tracking));
   assert.deepEqual((await queue()).filter(box => box.canComplete).map(box => [box.id, box.tracking.number]), [[linked.id, tracking]]);
 
   const invalid = await read(completion, json('PATCH', { boxIds: [unprinted.id], completed: true }), 409);
@@ -147,6 +152,7 @@ test('테스트7 쿠팡 송장 연결 여부와 웹·디스코드 완료·되돌
   const accepted = await read(completion, json('PATCH', { boxIds: [linked.id], completed: true }));
   assert.deepEqual(accepted.changedBoxIds, [linked.id]);
   assert.ok(!(await queue()).some(box => box.id === linked.id));
+  assert.ok(!(await packingBoard()).some(box => box.id === linked.id));
   await bot('웹에서 확인한 쿠팡 출고를 찾아 완료 상태를 되돌려줘.', [
     completionQuery(days.d2), result => {
       const box = result.boxes.find(row => row.id === linked.id);
@@ -178,6 +184,7 @@ test('테스트7 쿠팡 송장 연결 여부와 웹·디스코드 완료·되돌
   assert.ok(!(await queue()).some(box => box.id === linked.id));
   const restored = await read(completion, json('PATCH', { boxIds: [linked.id], completed: false }));
   assert.deepEqual(restored.changedBoxIds, [linked.id]);
+  assert.ok((await packingBoard()).some(box => box.id === linked.id && box.carriedOver && box.tracking?.number === tracking));
   assert.deepEqual((await queue()).filter(box => box.canComplete).map(box => [box.id, box.tracking.number]), [[linked.id, tracking]]);
 });
 
@@ -219,34 +226,61 @@ test('테스트8 미등록 주문과 등록한 이월 상자를 구분하고 당
   assert.match(reply.content, /logen-export\?date=2026-12-05/);
 });
 
-test('테스트9 날짜가 섞인 로젠 파일 매칭과 네이버 첨부의 범위 선택을 양쪽에서 비교한다', async t => {
-  t.mock.timers.enable({ apis: ['Date'], now: dayStart(days.d2) });
-  const products = [naverOrder(61), naverOrder(62, { date: days.d1 })];
+test('테스트9 토요일·일요일 상자를 월요일에 처음 송장 연결하면 네이버 등록 확인까지 이월 포장에 남는다', async t => {
+  const saturday = '2026-12-12', sunday = '2026-12-13', monday = '2026-12-14';
+  t.mock.timers.enable({ apis: ['Date'], now: dayStart(saturday) });
+  const products = [naverOrder(61, { date: saturday }), naverOrder(62, { date: sunday })];
   const expected = products.map((order, index) => [order.productOrderId, String(45682000611 + index)]).sort();
   const results = [];
   for (const mode of ['web', 'discord']) {
     const naver = testNaver(products);
     const query = t.mock.method(naver, 'queryProductOrders');
     const scenario = await launchScenario(t, { naver });
-    const issued = [];
-    for (const [index, date] of [days.d2, days.d1].entries()) {
+    const issued = [], boxes = [];
+    for (const [index, date] of [saturday, sunday].entries()) {
       t.mock.timers.setTime(dayStart(date));
       const { productOrderId } = products[index];
       naver.setIncoming([products[index]]);
       await scenario.read(intake + '/collect', json('POST', { workDate: date }));
       const box = (await register(scenario.read, order => order.productOrderId === productOrderId)).get(productOrderId);
+      boxes.push(box);
       issued.push([String(45682000611 + index), dispatchReference(date, box.id)]);
     }
-    t.mock.timers.setTime(dayStart(days.d));
+    t.mock.timers.setTime(dayStart(monday));
     const carrier = printedFile(issued);
     const checksBefore = query.mock.callCount();
-    const all = await matchAndExport(scenario, mode, days.d, carrier);
-    const selected = await matchAndExport(scenario, mode, days.d, carrier, naverFile([products[1]]));
+    const before = (await scenario.read(boardPath(monday))).fulfillment;
+    assert.equal(before.boxCount, 2);
+    assert.equal(before.carriedOverBoxCount, 2);
+    assert.ok(before.boxes.every(box => !box.tracking?.number));
+    const all = await matchAndExport(scenario, mode, monday, carrier);
+    const after = (await scenario.read(boardPath(monday))).fulfillment;
+    assert.equal(after.boxCount, 2);
+    assert.equal(after.carriedOverBoxCount, 2);
+    assert.deepEqual(after.boxes.map(box => [box.id, box.dispatchDate, box.tracking?.number]),
+      [[boxes[0].id, saturday, issued[0][0]], [boxes[1].id, sunday, issued[1][0]]]);
+    await scenario.bot('월요일 포장 대상에 지난 주말 송장 연결 상자가 있는지 확인해줘.', [
+      shippingQuery(monday), result => {
+        assert.equal(result.registered.boxCount, 2);
+        assert.deepEqual(result.registered.groups.flatMap(group => group.carryovers || []).map(box => box.dispatchDate).sort(), [saturday, sunday]);
+        return '토요일과 일요일 상자가 월요일 포장 대상에 있습니다.';
+      },
+    ]);
+    const selected = await matchAndExport(scenario, mode, monday, carrier, naverFile([products[1]]));
     assert.equal(query.mock.callCount(), checksBefore);
     assert.deepEqual(all.rows, expected);
     assert.deepEqual(selected.rows, [expected[1]]);
     assert.equal(invoiceSnapshot(all.view).target, 'collected_orders');
     assert.equal(invoiceSnapshot(selected.view).target, 'naver_file');
+    naver.confirmTracking(products[1].productOrderId, issued[1][0]);
+    const confirmed = await scenario.read(completion + '/' + boxes[1].id + '/naver-check', json('POST', {}));
+    assert.equal(confirmed.status, 'complete');
+    const remaining = (await scenario.read(boardPath(monday))).fulfillment;
+    assert.equal(remaining.carriedOverBoxCount, 1);
+    assert.deepEqual(remaining.boxes.map(box => box.id), [boxes[0].id]);
+    const originalDay = (await scenario.read(boardPath(sunday))).fulfillment;
+    assert.equal(originalDay.completedBoxCount, 1);
+    assert.deepEqual(originalDay.boxes.map(box => box.id), [boxes[1].id]);
     results.push([invoiceSnapshot(all.view), invoiceSnapshot(selected.view)]);
   }
   assert.deepEqual(results[1], results[0]);

@@ -155,13 +155,14 @@ test('테스트16 · 브라우저 송장 처리와 봇 보관본, 누락 상자�
   await page.goto(baseUrl + `/shipping-board.html?date=${days.d}`);
   await page.locator('#registered-groups summary').click();
   await page.getByText(`출고 상자 ${omitted.dispatchNumber}`, { exact: true }).waitFor();
-  assert.equal(await page.getByText(`출고 상자 ${included.dispatchNumber}`, { exact: true }).count(), 0);
-  assert.equal(await page.locator('#bundle-count').textContent(), '1');
+  await page.getByText(`출고 상자 ${included.dispatchNumber}`, { exact: true }).waitFor();
+  await page.locator('.dispatch-detail').getByText(included.trackingNumber, { exact: false }).waitFor();
+  assert.equal(await page.locator('#bundle-count').textContent(), '2');
   assert.doesNotMatch(await page.locator('#registered-count').textContent(), /판매채널 등록 확인 대기/);
 
   const reply = await bot('오늘 포장 대상과 판매채널 등록 확인 대기를 보고 이미 만든 네이버 파일을 다시 줘.', [
     boardTool(days.d), result => {
-      assert.deepEqual(result.registered.groups.flatMap(group => group.dispatchNumbers), [omitted.dispatchNumber]);
+      assert.deepEqual(result.registered.groups.flatMap(group => group.dispatchNumbers).sort(), [included.dispatchNumber, omitted.dispatchNumber].sort());
       assert.equal(result.registered.awaitingConfirmationBoxCount, 0);
       return boxesTool(null);
     }, result => {
@@ -315,7 +316,7 @@ test('쿠팡 이월 상자는 가려진 주소를 확인하고 송장과 등록 
   const row = card.getByRole('row').filter({ has: dispatchNumber });
   const detail = row.locator('.dispatch-detail').filter({ hasText: coupang.trackingNumber });
   await detail.getByText('배송지 확인 필요', { exact: true }).waitFor();
-  assert.equal(await page.locator('#bundle-count').textContent(), '1');
+  assert.equal(await page.locator('#bundle-count').textContent(), '2');
   await page.setViewportSize({ width: 390, height: 960 });
   assert.ok(await card.locator('.shipment-details').evaluate(details => details.scrollWidth <= details.clientWidth));
   const lookupCount = reads.length;
@@ -330,7 +331,7 @@ test('쿠팡 이월 상자는 가려진 주소를 확인하고 송장과 등록 
   assert.ok(prompt.includes(coupang.courierAddress) && prompt.includes(fullAddress));
   assert.equal(reads.length, lookupCount);
   await card.waitFor({ state: 'hidden' });
-  assert.equal(await page.locator('#bundle-count').textContent(), '0');
+  assert.equal(await page.locator('#bundle-count').textContent(), '1');
   await page.goto(baseUrl + `/shipping-board.html?date=${days.d2}`);
   await card.locator('summary').click();
   await detail.getByText('판매채널 송장 등록 완료', { exact: true }).waitFor();

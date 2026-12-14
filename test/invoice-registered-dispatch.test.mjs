@@ -268,7 +268,12 @@ test('배송지 확인은 엑셀에 반영하고 네이버 송장 일치는 주�
   const boxes = () => read('/api/dispatch-completion?date=' + workDate).then(result => result.boxes);
   const packingTargets = () => read('/api/shipping/board?date=' + date).then(data => data.fulfillment.boxes);
   assert.ok((await packingTargets()).some(box => box.id === boxFor(manual).id));
-  assert.ok((await packingTargets()).every(box => box.id !== boxFor(web).id && box.id !== boxFor(discord).id));
+  const linkedCarryovers = await packingTargets();
+  for (const product of [web, discord]) {
+    const pending = linkedCarryovers.find(box => box.id === boxFor(product).id);
+    assert.equal(pending?.carriedOver, true);
+    assert.equal(pending?.tracking?.number, tracking(product));
+  }
 
   for (const item of [normal, web, discord, manual, manualHold, unsafe]) registered.set(item.productOrderId, tracking(item));
   registered.set(wrongNumber.productOrderId, '45675002999');
@@ -952,10 +957,11 @@ test('20상자 중 등록 일치 18상자를 완료하고 남은 네이버·쿠�
   assert.equal((await board(nextDay)).fulfillment.awaitingConfirmationBoxCount, 0);
   await read(`/api/invoices/${run.run.id}/check`, 200, 'POST', {});
   const next = await board(nextDay);
-  assert.equal(next.fulfillment.boxCount, 0);
-  assert.equal(next.fulfillment.carriedOverBoxCount, 0);
+  assert.equal(next.fulfillment.boxCount, 2);
+  assert.equal(next.fulfillment.carriedOverBoxCount, 2);
   assert.equal(next.fulfillment.awaitingConfirmationBoxCount, 0);
-  assert.deepEqual(next.fulfillment.boxes, []);
+  assert.deepEqual(next.fulfillment.boxes.map(box => [box.id, box.tracking.number, box.carriedOver]),
+    [[waitingNaver.id, issued[18][0], true], [waitingCoupang.id, issued[19][0], true]]);
   const queued = (await read(queuePath)).dispatchBoxes;
   assert.deepEqual(queued.map(box => box.id).sort(), outstandingIds.sort());
   assert.deepEqual(queued.map(box => [box.canCheckNaver, box.canComplete]), [[true, false], [false, true]]);
@@ -969,11 +975,11 @@ test('20상자 중 등록 일치 18상자를 완료하고 남은 네이버·쿠�
   const naverCheck = `/api/dispatch-completion/${waitingNaver.id}/naver-check`;
   assert.equal((await read(naverCheck, 200, 'POST', {})).status, 'pending');
   await complete([waitingCoupang.id], true);
-  assert.equal((await board(nextDay)).fulfillment.awaitingConfirmationBoxCount, 0);
+  assert.deepEqual((await board(nextDay)).fulfillment.boxes.map(box => box.id), [waitingNaver.id]);
   assert.deepEqual((await read(queuePath)).dispatchBoxes.map(box => box.id), [waitingNaver.id]);
   assert.ok((await list(nextDay)).boxes.some(box => box.id === waitingCoupang.id && box.canUndo));
   await complete([waitingCoupang.id], false);
-  assert.equal((await board(nextDay)).fulfillment.awaitingConfirmationBoxCount, 0);
+  assert.deepEqual((await board(nextDay)).fulfillment.boxes.map(box => box.id), outstandingIds);
   assert.deepEqual((await read(queuePath)).dispatchBoxes.map(box => box.id).sort(), outstandingIds);
 
   t.mock.timers.setTime(Date.parse(nextDay + 'T14:55:00.000Z'));
@@ -992,6 +998,7 @@ test('20상자 중 등록 일치 18상자를 완료하고 남은 네이버·쿠�
   assert.deepEqual(queried, [[products.at(-1).productOrderId]]);
   assert.equal(await scheduledNaverCheck(), null);
   assert.deepEqual((await read(queuePath)).dispatchBoxes.map(box => box.id), [waitingCoupang.id]);
+  assert.deepEqual((await board(later)).fulfillment.boxes.map(box => box.id), [waitingCoupang.id]);
   await complete([waitingCoupang.id], true);
   const done = await board(later);
   assert.equal(done.fulfillment.boxCount, 0);

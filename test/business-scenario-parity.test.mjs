@@ -184,10 +184,16 @@ test('웹 출고 등록 후 디스코드가 이월 상자를 완료하고 웹에
   ]);
   files.append('sourceDate', date);
   files.append('deliveryCompanyCode', 'KGB');
-  await web('/api/invoices/import', { method: 'POST', body: files }, 201);
-
   const nextDate = '2026-11-28';
   t.mock.timers.setTime(Date.parse(nextDate + 'T00:30:00.000Z'));
+  const boardPath = '/api/shipping/board?date=' + nextDate;
+  const beforeLink = (await read(boardPath)).fulfillment;
+  assert.deepEqual(beforeLink.boxes.map(item => [item.id, item.carriedOver, item.tracking?.number]), [[box.id, true, undefined]]);
+  await web('/api/invoices/import', { method: 'POST', body: files }, 201);
+  const afterLink = (await read(boardPath)).fulfillment;
+  assert.deepEqual(afterLink.boxes.map(item => [item.id, item.carriedOver, item.tracking?.number, item.canComplete]),
+    [[box.id, true, '45681000001', true]]);
+  assert.equal(afterLink.boxCount, 1);
   const management = intake + '?view=management';
   assert.equal((await read(management)).orders.length, 0);
   const before = await read(management + '&dispatch=1');
@@ -209,10 +215,11 @@ test('웹 출고 등록 후 디스코드가 이월 상자를 완료하고 웹에
   assert.deepEqual(boxes.map(item => [item.id, item.completionSource, item.canUndo]), [[box.id, 'manual', true]]);
   const after = await read(management + '&dispatch=1&workDate=' + nextDate);
   assert.deepEqual(after.dispatchBoxes.map(item => [item.id, item.completionSource, item.canUndo]), [[box.id, 'manual', true]]);
+  assert.deepEqual((await read(boardPath)).fulfillment.boxes, []);
   await read('/api/dispatch-completion', json('PATCH', { boxIds: [box.id], completed: false }));
-  const todayBoard = await read('/api/shipping/board?date=' + nextDate);
-  assert.equal(todayBoard.fulfillment.awaitingConfirmationBoxCount, 0);
-  assert.deepEqual(todayBoard.fulfillment.boxes, []);
+  const todayBoard = await read(boardPath);
+  assert.equal(todayBoard.fulfillment.boxCount, 1);
+  assert.deepEqual(todayBoard.fulfillment.boxes.map(item => [item.id, item.carriedOver]), [[box.id, true]]);
   assert.deepEqual((await read(management + '&dispatch=pending')).dispatchBoxes.map(item => item.id), [box.id]);
   const events = db.prepare(`SELECT source, outcome FROM work_audit WHERE action = 'dispatch.completion.edit' ORDER BY id`).all();
   assert.deepEqual(events.map(event => [event.source, event.outcome]), [['discord', 'success'], ['web', 'success']]);
