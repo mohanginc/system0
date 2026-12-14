@@ -19,6 +19,18 @@ async function collect(db, orders, missing = []) {
 
 const packed = (orderItemId, quantity) => ({ orderItemId, quantity });
 
+test('포장 조회가 상세주소 가림 사유를 제공하고 상세주소가 생략된 주문은 등록할 수 있다', async t => {
+  const db = openDatabase(':memory:');
+  t.after(() => db.close());
+  await collect(db, [
+    item(1, { quantity: 1, shippingAddress: { ...defaultAddress, detailedAddress: '***호' } }),
+    item(2, { quantity: 1, shippingAddress: { ...defaultAddress, detailedAddress: null } }),
+  ]);
+  const { orders } = getOrderPacking(db);
+  assert.deepEqual(orders.map(({ destinationReady, destinationIssue }) => [destinationReady, destinationIssue]),
+    [[false, '상세주소에 별표 등 확인이 필요한 문자가 있습니다.'], [true, '']]);
+});
+
 test('같은 배송지의 두 주문을 합포장했다가 수량별로 나누고 원본과 이전 상자 구성을 보존한다', async t => {
   const db = openDatabase(':memory:');
   t.after(() => db.close());

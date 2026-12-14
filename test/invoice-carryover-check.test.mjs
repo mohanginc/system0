@@ -1,0 +1,110 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { dispatchReference } from '../lib/dispatch-reference.mjs';
+import { destination, json, launchScenario, multipart, naverOrder, workbook } from './fixtures/dispatch-carryover.mjs';
+
+const saturday = '2026-12-12', sunday = '2026-12-13', monday = '2026-12-14';
+const clock = (date, hour) => Date.parse(date + 'T' + hour + ':00:00+09:00');
+const intake = '/api/order-intake';
+const checkDate = '/api/invoices/check-date';
+const logen = ['운송장번호', '주문번호', '차수', '원송장번호', '발행횟수', '출력시간', '이름', '전화', '주소'];
+
+async function weekend(t) {
+  t.mock.timers.enable({ apis: ['Date'], now: clock(saturday, '08') });
+  const source = [], remote = new Map(), calls = [];
+  const naver = {
+    listNewOrders: async () => ({ orders: source }),
+    confirmProductOrders: async ids => ({ confirmedIds: ids }),
+    queryProductOrders: async ids => {
+      calls.push(ids);
+      return ids.map(id => remote.get(id)).filter(Boolean);
+    },
+  };
+  const h = await launchScenario(t, { naver });
+  const advance = (date, hour = '08') => t.mock.timers.setTime(clock(date, hour));
+  async function register(date, serials) {
+    advance(date);
+    const orders = serials.map(serial => naverOrder(serial, { date }));
+    source.splice(0, source.length, ...orders);
+    await h.read(intake + '/collect', json('POST', { workDate: date, lookbackDays: 7 }));
+    const packing = await h.read(intake + '/packing');
+    const orderItemIds = orders.map(order => packing.orders.find(row => row.productOrderId === order.productOrderId).id);
+    const { dispatchBoxes } = await h.read(intake + '/dispatch', json('POST', { expectedVersion: packing.version, boxIds: [], orderItemIds }));
+    return dispatchBoxes.map((box, index) => ({ ...box, date, order: orders[index], number: String(45699001230 + serials[index]) }));
+  }
+  async function match(sourceDate, boxes) {
+    const file = workbook('로젠-출력완료.xlsx', [logen, ...boxes.map(box => [
+      box.number, dispatchReference(box.date, box.id), 1, '', 1, '08:00:00',
+      destination.name, destination.tel1, destination.baseAddress + ' ' + destination.detailedAddress,
+    ])]);
+    return h.read('/api/invoices/import', multipart({ sourceDate, deliveryCompanyCode: 'KGB' }, [['courierFiles', file]]), 201);
+  }
+  function status(box, state = 'DELIVERING') {
+    const trackingNumber = state === 'PAYED' ? '' : box.number;
+    remote.set(box.order.productOrderId, { ...box.order, status: state, remainQuantity: 1, trackingNumber,
+      deliveryCompanyCode: trackingNumber ? 'KGB' : '', recipient: destination.name, phone: destination.tel1,
+      address: destination.baseAddress, detailAddress: destination.detailedAddress });
+  }
+  async function board() {
+    return (await h.read('/api/shipping/board?date=' + monday)).fulfillment.boxes;
+  }
+  return { ...h, advance, register, match, status, board, calls };
+}
+
+test('일요일 작업의 등록 확인에서 토요일 보류 송장만 찾아 조회하고 웹과 봇에 같은 결과를 남긴다', async t => {
+  const h = await weekend(t);
+  const [carryover, previouslyConfirmed, noResponse] = await h.register(saturday, [1, 2, 3]);
+  const separate = await h.match(saturday, [carryover, previouslyConfirmed, noResponse]);
+  h.status(previouslyConfirmed);
+  await h.read('/api/dispatch-completion/' + previouslyConfirmed.id + '/naver-check', json('POST', {}));
+  const [latest, noTracking] = await h.register(sunday, [4, 5]);
+  h.advance(monday);
+  const current = await h.match(sunday, [latest]);
+  h.status(carryover);
+  h.status(latest, 'PAYED');
+  h.calls.length = 0;
+
+  const result = await h.read(checkDate, json('POST', { date: sunday }));
+  assert.deepEqual(result.results.map(run => run.runId), [current.run.id]);
+  assert.ok(result.runIds.includes(separate.run.id));
+  assert.deepEqual(result.boxSummary, { complete: 1, pending: 1, conflict: 0, failed: 1 });
+  assert.equal(result.boxes.find(box => box.boxId === carryover.id).status, 'complete');
+  assert.equal(result.boxes.find(box => box.boxId === noResponse.id).status, 'failed');
+  assert.ok(result.errors.some(error => error.boxId === noResponse.id && error.error.includes('누락')));
+  assert.deepEqual(h.calls.flat().sort(), [latest, noResponse, carryover].map(box => box.order.productOrderId).sort());
+  assert.deepEqual((await h.board()).map(box => box.id).sort(), [latest.id, noTracking.id, noResponse.id].sort());
+
+  h.advance(monday, '09');
+  h.status(latest); h.status(noResponse);
+  h.calls.length = 0;
+  await h.bot('12월 13일 네이버 송장 등록 확인하고 아직 남은 이전 출고 주문도 확인해줘.', [
+    ['check_invoice_registration', { date: sunday }],
+    result => {
+      assert.deepEqual(result.boxSummary, { complete: 2, pending: 0, conflict: 0, failed: 0 });
+      assert.deepEqual(result.boxes.map(box => box.boxId).sort(), [latest.id, noResponse.id].sort());
+      return '네이버와 같은 송장 두 상자를 확인했습니다.';
+    },
+  ]);
+  assert.deepEqual(h.calls.flat().sort(), [latest.order.productOrderId, noResponse.order.productOrderId].sort());
+  assert.deepEqual((await h.board()).map(box => box.id), [noTracking.id]);
+  const events = h.app.locals.db.prepare("SELECT source, details_json FROM work_audit WHERE action = 'invoice.registration.check_date' ORDER BY id").all();
+  assert.deepEqual(events.map(row => row.source), ['web', 'discord']);
+  assert.deepEqual(JSON.parse(events[1].details_json).boxSummary, { complete: 2, pending: 0, conflict: 0, failed: 0 });
+});
+
+test('토요일·일요일 상자를 같은 파일로 연결하면 주말 양쪽 주문을 한 번에 확인한다', async t => {
+  const h = await weekend(t);
+  const [previous] = await h.register(saturday, [6]);
+  const [later] = await h.register(sunday, [7]);
+  h.advance(monday);
+  const current = await h.match(sunday, [previous, later]);
+  h.status(previous); h.status(later);
+  h.calls.length = 0;
+
+  const checked = await h.read(checkDate, json('POST', { date: sunday }));
+  assert.deepEqual(checked.runIds, [current.run.id]);
+  assert.deepEqual(checked.boxSummary, { complete: 2, pending: 0, conflict: 0, failed: 0 });
+  assert.equal(h.calls.length, 1);
+  assert.deepEqual(h.calls[0].sort(), [previous.order.productOrderId, later.order.productOrderId].sort());
+  assert.deepEqual(await h.board(), []);
+});

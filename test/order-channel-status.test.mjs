@@ -123,3 +123,108 @@ test('송장 등록 확인과 출고보드 조회가 기존 출고 완료 증거
   assert.deepEqual(readOrderChannelHistory(db, itemId).map(event => event.code), ['return_completed', 'return_requested', 'delivering']);
   assert.deepEqual(completion(), outbound);
 });
+
+test('첫 네이버 확인이 발송 후 반품인 상자는 원송장과 반품 이력을 보존하며 오늘 출고 목록에서 빠진다', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse(days.d1 + 'T03:00:00.000Z') });
+  const product = naverOrder(1, { date: days.d1 });
+  const trackingNumber = '45684000001';
+  const contact = { recipient: destination.name, phone: destination.tel1, address: destination.baseAddress,
+    detailAddress: destination.detailedAddress };
+  const sameOutbound = { productOrderId: product.productOrderId, orderId: product.orderId, status: 'DELIVERING',
+    trackingNumber, remainQuantity: 1, deliveryCompanyCode: 'KGB', deliveryMethod: 'DELIVERY', ...contact };
+  const claim = { claimStatus: 'RETURN_REQUEST', claimType: 'RETURN', claimId: 'return-1' };
+  let remote = { ...sameOutbound, status: 'PAYED' };
+  const naver = { listNewOrders: async () => ({ orders: [product] }),
+    confirmProductOrders: async ids => ({ confirmedIds: ids }), queryProductOrders: async () => [remote] };
+  const { read, bot } = await launchScenario(t, { naver });
+  await read(intake + '/collect', json('POST', { workDate: days.d1, lookbackDays: 7 }));
+  const packing = await read(intake + '/packing');
+  const [{ id: itemId }] = packing.orders;
+  const { dispatchBoxes: [box] } = await read(intake + '/dispatch', json('POST', { expectedVersion: packing.version, boxIds: [], orderItemIds: [itemId] }));
+  const label = workbook('로젠-출력완료.xlsx', [
+    ['운송장번호', '주문번호', '차수', '원송장번호', '발행횟수', '출력시간', '이름', '전화', '주소'],
+    [trackingNumber, dispatchReference(days.d1, box.id), 1, '', 1, '12:00:00', destination.name, destination.tel1,
+      destination.baseAddress + ' ' + destination.detailedAddress],
+  ]);
+  await read('/api/invoices/import', multipart({ sourceDate: days.d1, deliveryCompanyCode: 'KGB' }, [['courierFiles', label]]), 201);
+  const board = async date => (await read('/api/shipping/board?date=' + date)).fulfillment.boxes;
+  const check = () => read('/api/dispatch-completion/' + box.id + '/naver-check', json('POST', {}));
+  t.mock.timers.setTime(Date.parse(observed('03:00:00')));
+  remote = { ...sameOutbound, ...claim };
+  await read('/api/shipping/cancellations/check', json('POST', { date }));
+  const before = (await board(date)).find(row => row.id === box.id);
+  assert.equal(before.dispatchState, 'hold');
+  assert.equal(before.canCheckNaver, true);
+  for (const mismatch of [{ status: 'PAYED' }, { trackingNumber: '45684000002' },
+    { deliveryCompanyCode: 'CJGLS' }, { remainQuantity: 0 }, { address: '다른 배송지' }]) {
+    remote = { ...sameOutbound, ...claim, ...mismatch };
+    assert.equal((await check()).completed, false);
+    assert.equal((await board(date)).find(row => row.id === box.id).dispatchState, 'hold');
+  }
+  remote = { ...sameOutbound, ...claim, claimStatus: 'COLLECTING', status: 'DELIVERED',
+    deliveryStatus: 'DELIVERY_COMPLETION', claimRequestQuantity: 1 };
+  await bot('등록 확인이 필요한 이월 상자를 확인해줘.', [
+    ['read_dispatch_boxes', { date: days.d1, query: null, offset: 0 }],
+    result => { assert.equal(result.boxes[0].canCheckNaver, true); return ['check_dispatch_naver', { boxId: box.id }]; },
+    result => { assert.equal(result.completed, true); assert.equal(result.status, 'complete'); return '확인했습니다.'; },
+  ]);
+  assert.equal((await board(date)).some(row => row.id === box.id), false);
+  const original = (await board(days.d1)).find(row => row.id === box.id);
+  assert.equal(original.dispatchState, 'ready');
+  assert.equal(original.outboundReturn, true);
+  assert.equal(original.tracking.number, trackingNumber);
+  assert.equal((await check()).completed, true);
+  const history = await read(intake + '/orders/' + itemId + '/status-history');
+  assert.equal(history.channelStatus.code, 'return_collecting');
+  assert.ok(history.entries.some(entry => entry.label === '반품 요청'));
+  assert.ok(history.entries.some(entry => entry.label === '반품 수거 중'));
+  assert.equal(history.entries.filter(entry => entry.label === '판매채널 송장 등록 완료').length, 1);
+  await read('/api/shipping/cancellations/check', json('POST', { date: days.d1 }));
+  assert.equal((await board(days.d1)).find(row => row.id === box.id).dispatchState, 'ready');
+});
+
+
+
+test('합포장 상자는 같은 원송장이 확인된 반품이 있어도 미발송 상품이 남으면 출고 보류를 유지한다', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse(days.d1 + 'T03:00:00.000Z') });
+  const first = naverOrder(1, { date: days.d1 });
+  const second = naverOrder(2, { date: days.d1, orderId: first.orderId });
+  const trackingNumber = '45684000001';
+  const contact = { recipient: destination.name, phone: destination.tel1, address: destination.baseAddress,
+    detailAddress: destination.detailedAddress };
+  const remote = new Map([first, second].map(product => [product.productOrderId, {
+    productOrderId: product.productOrderId, orderId: product.orderId, status: 'PAYED', remainQuantity: 1,
+    trackingNumber: '', deliveryCompanyCode: '', ...contact,
+  }]));
+  const naver = { listNewOrders: async () => ({ orders: [first, second] }),
+    confirmProductOrders: async ids => ({ confirmedIds: ids }), queryProductOrders: async ids => ids.map(id => remote.get(id)) };
+  const { read } = await launchScenario(t, { naver });
+  await read(intake + '/collect', json('POST', { workDate: days.d1, lookbackDays: 7 }));
+  const packing = await read(intake + '/packing');
+  const packed = await read(intake + '/packing', json('PATCH', { expectedVersion: packing.version, removeBoxIds: [],
+    boxes: [{ items: packing.orders.map(order => ({ orderItemId: order.id, quantity: 1 })) }] }));
+  const { dispatchBoxes: [box] } = await read(intake + '/dispatch',
+    json('POST', { expectedVersion: packed.version, boxIds: [packed.boxes[0].id], orderItemIds: [] }));
+  const label = workbook('로젠-출력완료.xlsx', [
+    ['운송장번호', '주문번호', '차수', '원송장번호', '발행횟수', '출력시간', '이름', '전화', '주소'],
+    [trackingNumber, dispatchReference(days.d1, box.id), 1, '', 1, '12:00:00', destination.name, destination.tel1,
+      destination.baseAddress + ' ' + destination.detailedAddress],
+  ]);
+  const invoice = await read('/api/invoices/import', multipart({ sourceDate: days.d1, deliveryCompanyCode: 'KGB' }, [['courierFiles', label]]), 201);
+  t.mock.timers.setTime(Date.parse(observed('03:00:00')));
+  const shipped = { status: 'DELIVERING', deliveryCompanyCode: 'KGB', trackingNumber, deliveryStatus: 'DELIVERING' };
+  Object.assign(remote.get(first.productOrderId), shipped, { claimStatus: 'RETURN_REQUEST', claimType: 'RETURN', claimId: 'return-1' });
+  await read('/api/shipping/cancellations/check', json('POST', { date }));
+  const check = () => read('/api/invoices/' + invoice.run.id + '/check', json('POST', {}));
+  const findBox = async () => (await read('/api/shipping/board?date=' + date)).fulfillment.boxes.find(row => row.id === box.id);
+  let reviewed = await check();
+  assert.equal(reviewed.items.find(item => item.productOrderId === first.productOrderId).registrationState, 'complete');
+  assert.equal(reviewed.items.find(item => item.productOrderId === second.productOrderId).registrationState, 'pending');
+  assert.equal((await findBox()).dispatchState, 'hold');
+  assert.equal((await findBox()).completedAt, null);
+
+  Object.assign(remote.get(second.productOrderId), shipped);
+  reviewed = await check();
+  assert.ok(reviewed.items.every(item => item.registrationState === 'complete'));
+  assert.equal(await findBox(), undefined);
+});

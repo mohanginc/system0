@@ -473,7 +473,13 @@ test('날짜 재개 API는 생성된 결과도 찾고 완료 후 정확한 저�
   assert.ok(resumed.items.every(item => item.registrationState === 'complete'));
   assert.equal((await (await request('/api/invoices/drafts?date=2026-10-21')).json()).drafts.length, 0);
   assert.equal((await (await request('/api/invoices?date=2026-10-21')).json()).runs[0].id, id);
-  assert.equal((await (await request('/api/invoices?date=2026-10-22')).json()).runs.length, 0);
+  const [nextDayCard] = (await (await request('/api/invoices?view=cards&date=2026-10-22')).json()).runs;
+  assert.equal(nextDayCard.id, id);
+  assert.equal(nextDayCard.sourceDate, '2026-10-21');
+  assert.equal(nextDayCard.fileCreatedAt, '2026-10-22T00:00:00Z');
+  assert.ok(nextDayCard.files.length);
+  assert.equal(nextDayCard.registrationState, undefined);
+  assert.equal((await (await request('/api/invoices/latest?date=2026-10-22')).json()).invoice.run.id, id);
   assert.equal((await request(`/api/invoices/${id}/export`)).status, 400);
   const before = app.locals.db.prepare('SELECT * FROM invoice_items').all();
   const copied = await request(`/api/invoices/${id}/download`);

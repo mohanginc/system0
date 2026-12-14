@@ -90,7 +90,7 @@ function projectedPlan(packing, operations, orders) {
   return [...boxes.values()].sort((a, b) => planLabels.compare(anchor(a), anchor(b)) || planLabels.compare(a.displayNumber, b.displayNumber));
 }
 
-export function createPackingEditor({ api, isBusy, setBusy, message, renderOrders, reloadOrders, getOrders, onPlanDelivery, onDispatch }) {
+export function createPackingEditor({ api, isBusy, setBusy, message, renderOrders, reloadOrders, getOrders, onPlanDelivery, onExcludedDelivery, onDispatch }) {
   let packing = null, draftBoxes = [], orderById = new Map(), remaining = new Map(), dispatchChoices = [];
   let planMode = false, planOps = [], planBoxes = [], splitPlanBox = null, splitQuantities = [];
   try { planMode = window.sessionStorage?.getItem(planPreference) === 'on'; } catch { /* 브라우저 저장 금지 환경 */ }
@@ -149,6 +149,52 @@ export function createPackingEditor({ api, isBusy, setBusy, message, renderOrder
       .map(order => ({ orderItemId: order.id, quantity: order.availableQuantity, title: productLabel(order),
         detail: [order.recipient, orderNumber(order)].filter(Boolean).join(' · ') }));
     return [...boxes, ...units];
+  }
+
+  function renderDispatchExclusions(orders) {
+    const blockedBoxes = new Map();
+    for (const box of packing?.boxes || []) {
+      const reason = box.needsReview ? '저장한 상자의 주문 상태·배송지·수량을 확인해 주세요.'
+        : !boxInScope(box) ? '합포장된 주문을 모두 조회해야 출고할 수 있습니다.' : '';
+      if (!reason) continue;
+      for (const item of box.items) {
+        if (!blockedBoxes.has(item.orderItemId)) blockedBoxes.set(item.orderItemId, new Set());
+        blockedBoxes.get(item.orderItemId).add(reason);
+      }
+    }
+
+    const rows = document.createDocumentFragment();
+    let excluded = 0;
+    for (const order of orders) {
+      if (!packing || !inScope(order.id) || !(order.quantity > 0) || order.manuallyCanceled
+        || order.canceled || ['closed', 'canceled'].includes(order.state)) continue;
+      const packedOrder = orderById.get(order.id);
+      const reasons = blockedBoxes.get(order.id) || new Set();
+      if (order.naverAddressRefreshPending) reasons.add('네이버에서 변경한 배송지를 확인해 주세요.');
+      else if (order.exchangeAwaitingReturn) reasons.add('교환 상품의 회수를 확인해 주세요.');
+      else if (order.dispatchHeld) reasons.add('system0 출고 보류가 걸려 있습니다.');
+      else if (order.state === 'unverified') reasons.add('판매채널의 주문 상태를 확인해 주세요.');
+      else if (order.state === 'hold') reasons.add('판매채널에서 주문을 보류 중입니다.');
+      if (packedOrder && !packedOrder.destinationReady && (packedOrder.availableQuantity > 0 || reasons.size)) {
+        reasons.add(packedOrder.destinationIssue || '수취인과 배송지를 확인해 주세요.');
+      }
+      if (!reasons.size) continue;
+      const identity = [order.recipient || order.shipping?.recipient || packedOrder?.recipient || '수취인 미확인', orderNumber(order)].filter(Boolean);
+      const row = element('li');
+      row.append(element('strong', identity.join(' · ')), element('span', [...reasons].join(' ')));
+      if (order.canEditDelivery && packedOrder && !packedOrder.destinationReady) {
+        const edit = element('button', order.doorEntrySuggestion ? '배송지 확인' : '배송 정보 수정');
+        edit.type = 'button';
+        edit.addEventListener('click', () => onExcludedDelivery(order));
+        row.append(edit);
+      }
+      rows.append(row);
+      excluded++;
+    }
+    $('dispatch-excluded-orders').replaceChildren(rows);
+    $('dispatch-excluded-count').textContent = `출고 등록에서 제외된 상품주문 ${count(excluded)}건`;
+    $('dispatch-exclusions').hidden = excluded === 0;
+    return excluded;
   }
 
   function syncControls() {
@@ -529,7 +575,8 @@ export function createPackingEditor({ api, isBusy, setBusy, message, renderOrder
   function render() {
     const { scrollX, scrollY } = window;
     remaining = packing ? remainingQuantities() : new Map();
-    planOrderPositions = new Map(getOrders().map(({ id }, index) => [id, index]));
+    const listedOrders = getOrders();
+    planOrderPositions = new Map(listedOrders.map(({ id }, index) => [id, index]));
     planBoxes = packing ? projectedPlan(packing, planOps, orderById) : [];
     packingFeedback();
     renderOrders();
@@ -538,7 +585,8 @@ export function createPackingEditor({ api, isBusy, setBusy, message, renderOrder
     const orders = packing?.orders.filter(order => inScope(order.id)) || [];
     const legacy = boxes.filter(box => box.displayNumber == null);
     $('packing').hidden = planMode || !legacy.length && !hasPackingChanges();
-    $('dispatch-section').hidden = !orders.length && !boxes.length;
+    const excluded = renderDispatchExclusions(listedOrders);
+    $('dispatch-section').hidden = !orders.length && !boxes.length && !excluded;
     closeDispatch();
     if (packing) {
       const reviewBoxCount = boxes.filter(box => box.needsReview).length;

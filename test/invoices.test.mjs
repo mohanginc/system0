@@ -122,6 +122,33 @@ test('한국 등록일 범위·실제 날짜·명시적 택배사와 스토어 �
   assert.equal(listInvoiceRuns(db, '2026-10-21').length, 52);
 });
 
+test('오늘 생성한 다른 처리일의 송장 작업을 날짜 이력과 최근 이력에서 한 번씩 열 수 있다', t => {
+  const db = database(t); seed(db);
+  const sunday = start(db, undefined, undefined, { sourceDate: '2026-12-13' });
+  const file = exportInvoices(db, sunday.run.id);
+  db.prepare('UPDATE invoice_runs SET generated_at = ? WHERE id = ?').run('2026-12-13T14:59:59.999Z', sunday.run.id);
+  const archive = db.prepare(`INSERT INTO invoice_export_files (run_id, mode, product_order_ids_json, sha256, content, created_at)
+    VALUES (?, 'all', '[]', ?, ?, ?)`);
+  archive.run(sunday.run.id, 'archive-before', file.buffer, '2026-12-13T14:59:59.999Z');
+  archive.run(sunday.run.id, 'archive-midnight', file.buffer, '2026-12-13T15:00:00.000Z');
+
+  const cards = date => listInvoiceRuns(db, date, { cardsOnly: true });
+  const [yesterday] = cards('2026-12-13');
+  assert.deepEqual(cards('2026-12-14').map(run => run.id), [sunday.run.id]);
+  const [today] = cards('2026-12-14');
+  assert.equal(yesterday.fileCreatedAt, '2026-12-13T14:59:59.999Z');
+  assert.equal(today.fileCreatedAt, '2026-12-13T15:00:00.000Z');
+  assert.equal(today.sourceDate, '2026-12-13');
+  assert.equal(today.registrationSummary, undefined);
+  assert.deepEqual(cards().map(run => run.id), [sunday.run.id]);
+  assert.deepEqual(cards('2026-12-15'), []);
+  assert.equal(latestInvoice(db, '2026-12-14').run.id, sunday.run.id);
+
+  const draft = start(db, undefined, undefined, { sourceDate: '2026-12-14' });
+  assert.equal(latestInvoice(db, '2026-12-14').run.id, draft.run.id);
+  assert.deepEqual(cards('2026-12-14').map(run => run.id), [sunday.run.id]);
+});
+
 test('빈·unsafe 번호는 연결하지 않고 미매칭을 취소로 단정하지 않으며 경고 확인 후 정상 항목만 내보낸다', t => {
   const db = database(t); seed(db);
   const detail = start(db, [product(), product({ productOrderId: Number.MAX_SAFE_INTEGER + 1 })],

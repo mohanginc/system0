@@ -65,6 +65,18 @@ test('송장 작업 카드는 파일 정보만 표시하고 해당 작업을 연
   assert.deepEqual(h.plain('opened'), [7]);
 });
 
+test('다른 처리일에 만든 송장 카드의 처리일을 표시하고 현재 날짜에서 연다', () => {
+  const h = harness();
+  h.run(`const opened = []; loadRun = (...args) => opened.push(args);
+    selectedSourceDate = '2026-12-14';
+    runs = [{ id: 7, sourceDate: '2026-12-13', fileCreatedAt: '2026-12-14T00:48:00Z', carrierName: '로젠택배', files: [] }];
+    renderHistory();`);
+  const [card] = childrenWith(h.nodes.get('run-list'), 'button');
+  assert.equal(card.children[2].textContent, '작업일 2026-12-13');
+  card.listeners.get('click')();
+  assert.deepEqual(h.plain('opened'), [[7, { preserveDate: true }]]);
+});
+
 test('저장한 원본의 재매칭은 첨부 없이 공용 API를 호출하고 새 작업을 연다', async () => {
   const prior = detail({ run: { id: 8, rematchAvailable: true } });
   const h = harness(prior), next = detail({ run: { id: 9, rematchAvailable: false } });

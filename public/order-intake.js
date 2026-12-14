@@ -22,6 +22,7 @@ let statusInspection = null;
 const editor = createPackingEditor({ api, isBusy: () => busy, setBusy, message, renderOrders, reloadOrders: () => loadOrders(),
   getOrders: () => ordersData ? [...new Set(orderListEntries(ordersData).map(({ order }) => order))] : [],
   onPlanDelivery: (order, box) => openDelivery(order, box),
+  onExcludedDelivery: order => openDelivery(order, null, { fromDispatchExclusion: true }),
   onDispatch: () => { dispatchNavigation = true; } });
 const exchangeManager = createExchangeManager({ $, element, api, canUpdateOrders, setBusy, refreshAfterWrite });
 const orderLookup = number => new URLSearchParams({ orderNumber: number }).toString();
@@ -901,12 +902,18 @@ async function saveBarcode(event) {
   finally { setBusy(false); }
 }
 
-function openDelivery(order, box = null) {
+function openDelivery(order, box = null, { fromDispatchExclusion = false } = {}) {
   if (!(box ? box.canEditDelivery : order.canEditDelivery) || !canUpdateOrders()) return;
   const shipping = box?.shipping || order.shipping;
   editedDelivery = { order, box, shipping, expectedVersion: editor.version() };
   $('delivery-title').textContent = box ? `${box.title} 배송 정보 수정` : '주문 배송 정보 수정';
   $('delivery-original').textContent = [orderNumber(order), order.cleanedName || order.productName].join(' · ');
+  $('delivery-dispatch-hint').hidden = !fromDispatchExclusion;
+  const suggestion = !box && order.doorEntrySuggestion;
+  $('delivery-entry-preview').hidden = !suggestion;
+  $('delivery-entry-preview').textContent = suggestion
+    ? `확인할 상세 주소는 ‘${suggestion.detailedAddress}’입니다. 나머지 출입 안내는 배송 메모에 보존합니다.` : '';
+  $('confirm-door-entry').hidden = !suggestion;
   for (const [field, id] of Object.entries(deliveryFields)) $(id).value = shipping?.[field] || '';
   $('delivery-hold-control').hidden = Boolean(box);
   $('delivery-hold').checked = Boolean(order.dispatchHeld);
@@ -914,7 +921,7 @@ function openDelivery(order, box = null) {
   $('order-delivery').showModal();
 }
 
-async function saveDelivery(event) {
+async function saveDelivery(event, { confirmDoorEntry = false } = {}) {
   event.preventDefault();
   if (busy || !editedDelivery) return;
   const { order: selectedOrder, box, shipping: priorShipping, expectedVersion } = editedDelivery;
@@ -926,7 +933,12 @@ async function saveDelivery(event) {
   const dispatchHeld = $('delivery-hold').checked;
   const shippingChanged = Object.keys(shipping).length > 0;
   const holdChanged = !box && dispatchHeld !== Boolean(selectedOrder.dispatchHeld);
-  if (!shippingChanged && !holdChanged) { $('order-delivery').close(); return; }
+  if (confirmDoorEntry && (box || !selectedOrder.doorEntrySuggestion || shippingChanged || holdChanged)) {
+    $('delivery-error').textContent = '수정한 배송 정보나 보류 상태를 적용하려면 저장을 눌러 주세요.';
+    $('delivery-error').hidden = false;
+    return;
+  }
+  if (!confirmDoorEntry && !shippingChanged && !holdChanged) { $('order-delivery').close(); return; }
   setBusy(true);
   $('delivery-error').hidden = true;
   try {
@@ -942,7 +954,8 @@ async function saveDelivery(event) {
     }
     const { order } = await api(`/api/order-intake/orders/${selectedOrder.id}/delivery`, {
       method: 'PATCH', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ expected: selectedOrder.reviewVersion, ...(shippingChanged ? { shipping } : {}), ...(holdChanged ? { dispatchHeld } : {}) }),
+      body: JSON.stringify({ expected: selectedOrder.reviewVersion, ...(confirmDoorEntry ? { confirmDoorEntry: true } : {}),
+        ...(shippingChanged ? { shipping } : {}), ...(holdChanged ? { dispatchHeld } : {}) }),
     });
     const search = new URLSearchParams(activeSearch);
     const recipientFilter = search.get('recipient');
@@ -1158,6 +1171,7 @@ $('review-form').addEventListener('submit', saveBarcode);
 $('close-review').addEventListener('click', () => $('order-review').close());
 $('order-review').addEventListener('cancel', event => { if (busy) event.preventDefault(); });
 $('delivery-form').addEventListener('submit', saveDelivery);
+$('confirm-door-entry').addEventListener('click', event => saveDelivery(event, { confirmDoorEntry: true }));
 $('close-delivery').addEventListener('click', () => $('order-delivery').close());
 $('order-delivery').addEventListener('cancel', event => { if (busy) event.preventDefault(); });
 window.addEventListener('pageshow', event => {

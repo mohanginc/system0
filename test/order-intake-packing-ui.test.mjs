@@ -98,6 +98,40 @@ const planCards = get => get('packing-plan-boxes').children;
 const planCard = (get, number) => planCards(get).find(card => card.dataset.boxNumber === number);
 const action = (node, text) => descendants(node, el => el.tagName === 'button' && el.textContent === text)[0];
 
+test('출고 등록 카드는 가려진 상세주소 때문에 빠진 수취인과 주문 및 사유를 표시한다', () => {
+  const orders = Array.from({ length: 35 }, (_, index) => ({
+    ...order(index + 1, 1, index < 4 ? 1 : 0), recipient: `가상 수취인 ${index + 1}`,
+    availableQuantity: index < 4 ? 0 : 1,
+  }));
+  Object.assign(orders[34], { canEditDelivery: true, shipping: { detailedAddress: '507호 출입 안내 1234*' } });
+  const packingOrders = orders.map(row => row.id === 35 ? {
+    ...row, destinationReady: false, destinationIssue: '상세주소에 별표 등 확인이 필요한 문자가 있습니다.',
+  } : row);
+  const { get } = render(orders, [box(1, [1, 1], [2, 1]), box(2, [3, 1], [4, 1])],
+    { packingOrders, scopeOrderIds: orders.map(row => row.id) });
+  assert.equal(get('dispatch-available').textContent, '등록 가능 32상자');
+  assert.equal(get('dispatch-exclusions').hidden, false);
+  assert.equal(get('dispatch-excluded-count').textContent, '출고 등록에서 제외된 상품주문 1건');
+  assert.match(get('dispatch-excluded-orders').textContent, /가상 수취인 35 · test-order-35.*상세주소에 별표 등 확인이 필요한 문자가 있습니다/);
+  assert.doesNotMatch(get('dispatch-excluded-orders').textContent, /1234/);
+  assert.equal(get('dispatch-excluded-orders').children.length, 1);
+  action(get('dispatch-excluded-orders'), '배송 정보 수정').listeners.click();
+  assert.equal(get('order-delivery').open, true);
+  assert.equal(get('delivery-dispatch-hint').hidden, false);
+  assert.equal(get('delivery-detailed-address').value, '507호 출입 안내 1234*');
+});
+
+test('출고 제외 주문만 있어도 카드에 보류 사유가 남고 취소된 주문은 제외 알림에 넣지 않는다', () => {
+  const held = { ...order(1, 1, 0), dispatchHeld: true, state: 'hold', recipient: '가상 보류' };
+  const canceled = { ...order(2, 1, 0), state: 'canceled', manuallyCanceled: true, recipient: '가상 취소' };
+  const { get } = render([held, canceled], [], { packingOrders: [], scopeOrderIds: [1, 2] });
+  assert.equal(get('dispatch-section').hidden, false);
+  assert.equal(get('dispatch-available').textContent, '등록 가능 0상자');
+  assert.equal(get('open-dispatch').disabled, true);
+  assert.match(get('dispatch-excluded-orders').textContent, /가상 보류.*system0 출고 보류/);
+  assert.doesNotMatch(get('dispatch-excluded-orders').textContent, /가상 취소/);
+});
+
 test('포장계획에서 분리·합포장을 미리 보고 같은 저장 요청을 다시 보낼 수 있다', async () => {
   const orders = [1, 2].map(id => ({ ...order(id, 2, 0), availableQuantity: 2, destinationGroup: 'A',
     cleanedName: id === 1 ? '가상 커버' : '가상 본품' }));

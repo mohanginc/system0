@@ -169,6 +169,7 @@ function renderDispatchTracking(detail, shipment, ready) {
   }
   if (shipment.completedAt) {
     detail.append(element('small', hasSalesChannel ? '판매채널 송장 등록 완료' : '출고 완료', 'dispatch-meta'));
+    if (shipment.outboundReturn) detail.append(element('small', '발송 후 반품', 'dispatch-meta'));
   } else if (ready) {
     const status = addressReview ? '배송지 확인 필요' : shipment.tracking?.registrationRecheck ? '판매채널 송장 재확인 필요'
       : tracking?.number ? '송장 연결'

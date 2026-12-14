@@ -275,15 +275,16 @@ async function resumeSavedMatch() {
 async function loadSourceDate({ discardConfirmed = false, restoreSaved = true } = {}) {
   if (!discardConfirmed && !allowDiscard()) { $('source-date').value = selectedSourceDate; return; }
   clearMatch(); selectedSourceDate = $('source-date').value; showRecentHistory = false; setBusy(true);
+  const history = loadHistory().catch(error => { $('history-message').textContent = error.message; });
   try {
     const data = await api(`/api/batches?date=${encodeURIComponent(selectedSourceDate)}`); dayBatches = data.batches || [];
     selectedBatches.clear(); for (const batch of dayBatches) selectedBatches.set(batch.id, batch);
     $('source-message').textContent = dayBatches.length ? `${selectedSourceDate} · 전체 작업 ${count(dayBatches.length)}개${dayBatches.some(batch => batch.running) ? ' · 상품명 정리 중인 작업이 있어 매칭은 완료 후 가능합니다.' : ''}` : '이 날짜에 확인한 주문 작업이 없습니다.';
     await loadPreview();
-    if (restoreSaved) await resumeSavedMatch();
   } catch (error) { dayBatches = []; selectedBatches.clear(); previewOrders = []; renderPreview(); $('source-message').textContent = error.message; previewReady = false; }
   finally {
-    try { await loadHistory(); } catch (error) { $('history-message').textContent = error.message; }
+    if (restoreSaved) await resumeSavedMatch();
+    await history;
     setBusy(false);
   }
 }
@@ -297,17 +298,24 @@ function renderHistory() {
   for (const run of runs) {
     const button = element('button', undefined, 'run-button'); button.type = 'button'; button.disabled = busy;
     button.setAttribute('aria-pressed', String(current?.run.id === run.id));
-    button.append(element('strong', `파일 생성 ${formatTime(run.fileCreatedAt || run.generatedAt)}`), element('small', run.carrierName || '네이버'));
+    const fileCreatedAt = run.fileCreatedAt || run.generatedAt;
+    button.append(element('strong', `파일 생성 ${formatTime(fileCreatedAt)}`), element('small', run.carrierName || '네이버'));
+    if (run.sourceDate && run.sourceDate !== workDate(fileCreatedAt)) button.append(element('small', `작업일 ${run.sourceDate}`));
     for (const file of run.files || []) button.append(element('small', `파일: ${file.name}`));
-    button.addEventListener('click', () => { if (!busy && current?.run.id !== run.id && allowDiscard()) loadRun(run.id); });
+    button.addEventListener('click', () => {
+      if (!busy && current?.run.id !== run.id && allowDiscard()) {
+        loadRun(run.id, { preserveDate: !showRecentHistory || workDate(fileCreatedAt) === selectedSourceDate });
+      }
+    });
     fragment.append(button);
   }
   $('run-list').replaceChildren(fragment);
   $('history-message').textContent = runs.length ? `${showRecentHistory ? '최근' : selectedSourceDate} 생성 파일 ${count(runs.length)}개 내역` : `${showRecentHistory ? '최근' : selectedSourceDate} 송장 파일 생성 내역이 없습니다.`;
 }
 async function loadHistory() {
-  const query = showRecentHistory ? '' : `?date=${encodeURIComponent(selectedSourceDate)}`;
-  const data = await api(`/api/invoices${query}`); runs = (data.runs || []).filter(run => run.fileCreatedAt || run.generatedAt); renderHistory();
+  const query = new URLSearchParams({ view: 'cards' });
+  if (!showRecentHistory) query.set('date', selectedSourceDate);
+  const data = await api(`/api/invoices?${query}`); runs = data.runs || []; renderHistory();
 }
 function saveItemDraft(item, fields) {
   const key = String(item.id), next = { ...draftItem(item), ...fields };
@@ -933,11 +941,11 @@ function showRun(data, { keepAddressReviewDrafts = false } = {}) {
   renderIssues(); if (unavailable) $('issues-section').hidden = true; renderItems(); renderHistory(); refreshControls();
   loadArchivedFiles(data.run);
 }
-async function loadRun(id) {
+async function loadRun(id, { preserveDate = false } = {}) {
   setBusy(true); message('송장 매칭 결과를 불러오고 있습니다.');
   try {
     const data = await api(`/api/invoices/${encodeURIComponent(id)}`);
-    const date = data.run.sourceDate || workDate(data.batches?.[0]?.createdAt || data.run.createdAt);
+    const date = preserveDate ? selectedSourceDate : data.run.sourceDate || workDate(data.batches?.[0]?.createdAt || data.run.createdAt);
     if (!previewReady || date !== selectedSourceDate) { $('source-date').value = date; await loadSourceDate({ discardConfirmed: true, restoreSaved: false }); setBusy(true); }
     showRun(data); message('');
   }
@@ -1268,17 +1276,31 @@ function renderRegistrationResult() {
 async function checkRegistration() {
   if (busy || isDirty() || (!current && !dateCheckAvailable)) return;
   const runId = current?.run.id;
+  const date = runId ? current.run.sourceDate || workDate(current.run.createdAt) : selectedSourceDate;
   checkingRegistration = true;
   $('registration-result').classList.remove('is-error'); $('registration-result').textContent = '네이버 등록 상태를 조회하고 있습니다…';
   setBusy(true); message('관련 처리 내역의 등록 상태를 조회하고 있습니다.');
   try {
-    const result = await api('/api/invoices/check-date', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({date:selectedSourceDate}) });
+    const result = await api('/api/invoices/check-date', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ date }) });
     await loadPreview();
     if (runId) showRun(await api(`/api/invoices/${runId}`));
     await loadHistory();
-    const failed = result.errors?.length || 0;
-    message(failed ? `일부 등록 상태를 확인하지 못했습니다.\n${[...new Set(result.errors.map(value => value.error))].join('\n')}`
-      : `관련 처리 내역 ${count(result.runIds?.length)}개의 등록 상태를 확인했습니다.`, Boolean(failed));
+    const boxCounts = result.boxSummary;
+    const failures = (result.errors || []).filter(value => !value.boxId).map(value => value.error);
+    const review = (result.boxes || []).filter(box => ['conflict', 'failed'].includes(box.status));
+    const lines = [
+      (result.results?.length || !result.boxes?.length) && `송장 작업 ${count(result.summary.succeeded)}개 조회 완료`,
+      result.boxes?.length && `출고 상자 · 확인 완료 ${count(boxCounts.complete)} · 미등록 ${count(boxCounts.pending)} · 확인 필요 ${count(boxCounts.conflict)} · 조회 실패 ${count(boxCounts.failed)}`,
+      ...new Set(failures),
+      ...review.map(box => `${box.dispatchNumber} · ${box.reason}`),
+    ].filter(Boolean);
+    const hasReview = Boolean(result.errors?.length || review.length);
+    if (runId) {
+      const status = $('registration-result');
+      status.textContent = [status.textContent, ...lines].filter(Boolean).join('\n');
+      status.classList.toggle('is-error', hasReview);
+      message('');
+    } else message(lines.join('\n'), hasReview);
   }
   catch (error) {
     try { await loadPreview(); if (runId) showRun(await api(`/api/invoices/${runId}`)); } catch { /* 기존 표시를 보존합니다. */ }

@@ -53,6 +53,67 @@ async function setup(t, naver) {
   return { db, request, fetchRoute, collect, management };
 }
 
+test('상세주소의 출입 안내를 배송 메모로 옮기면 등록 가능해지고 로젠 엑셀에 구분해 출력한다', async t => {
+  const instruction = '출입 안내 1234*';
+  const address = { ...originalAddress, detailedAddress: `101호 ${instruction}` };
+  const incoming = naverOrder(9, 1, { address });
+  const { db, request, fetchRoute, collect, management } = await setup(t, {
+    listNewOrders: async () => ({ orders: [incoming] }), queryProductOrders: async () => [],
+  });
+  await collect(workDate);
+  const [order] = (await management({ workDate })).orders;
+  const before = await request(packingRoute);
+  assert.equal(before.orders[0].destinationReady, false);
+  const dispatch = packing => request(route + '/dispatch', json('POST', {
+    expectedVersion: packing.version, boxIds: [], orderItemIds: [order.id],
+  }));
+  await request(route + '/dispatch', json('POST', {
+    expectedVersion: before.version, boxIds: [], orderItemIds: [order.id],
+  }), 400);
+  const memo = `기존 배송 메모 / ${instruction}`;
+  await request(`${route}/orders/${order.id}/delivery`, json('PATCH', {
+    expected: order.reviewVersion, shipping: { detailedAddress: '101호', memo },
+  }));
+  const after = await request(packingRoute);
+  assert.equal(after.orders[0].destinationReady, true);
+  assert.equal(after.orders[0].destinationIssue, '');
+  const { date } = await dispatch(after);
+  const response = await fetchRoute('/api/shipping/logen-export?date=' + date);
+  assert.equal(response.status, 200);
+  const workbook = XLSX.read(Buffer.from(await response.arrayBuffer()), { type: 'buffer' });
+  const [, row] = XLSX.utils.sheet_to_json(workbook.Sheets.rus00, { header: 1, raw: true });
+  assert.equal(row[3], `${originalAddress.baseAddress} 101호`);
+  assert.equal(row[6], memo);
+  const firstSnapshot = db.prepare('SELECT source_json FROM order_intake_snapshots WHERE item_id = ? ORDER BY id LIMIT 1').get(order.id);
+  assert.equal(JSON.parse(firstSnapshot.source_json).content.productOrder.shippingAddress.detailedAddress, address.detailedAddress);
+});
+
+test('주소 확인은 온전한 호수 뒤의 출입 안내만 분리하고 가려진 호수는 계속 제외한다', async t => {
+  const detail = '101호 (공동 출입 1234*)';
+  const { request, collect, management } = await setup(t, {
+    listNewOrders: async () => ({ orders: [
+      naverOrder(8, 1, { address: { ...originalAddress, detailedAddress: detail } }),
+      naverOrder(9, 1, { address: { ...originalAddress, detailedAddress: '10*호' } }),
+    ] }), queryProductOrders: async () => [],
+  });
+  await collect(workDate);
+  const allOrders = (await management({ workDate })).orders;
+  const candidate = allOrders.find(order => order.productOrderId.endsWith('8'));
+  const masked = allOrders.find(order => order.productOrderId.endsWith('9'));
+  assert.deepEqual(candidate.doorEntrySuggestion, { detailedAddress: '101호', memo: '기존 배송 메모\n(공동 출입 1234*)' });
+  assert.equal(masked.doorEntrySuggestion, undefined);
+  const patch = (order, fields, status) => request(`${route}/orders/${order.id}/delivery`,
+    json('PATCH', { expected: order.reviewVersion, ...fields }), status);
+  await patch(masked, { confirmDoorEntry: true }, 409);
+  await patch(candidate, { confirmDoorEntry: true, shipping: { detailedAddress: '202호' } }, 400);
+  const { order: confirmed } = await patch(candidate, { confirmDoorEntry: true }, 200);
+  assert.deepEqual({ detailedAddress: confirmed.shipping.detailedAddress, memo: confirmed.shipping.memo }, candidate.doorEntrySuggestion);
+  await patch(candidate, { confirmDoorEntry: true }, 409);
+  const packing = await request(packingRoute);
+  assert.equal(packing.orders.find(order => order.id === candidate.id).destinationReady, true);
+  assert.equal(packing.orders.find(order => order.id === masked.id).destinationReady, false);
+});
+
 test('작업일로 네이버와 쿠팡 주문을 검색하며 재수집은 기존 작업일을 바꾸지 않는다', async t => {
   const original = naverOrder(1), fresh = naverOrder(2);
   let orders = [original], details = [], naverCalls = 0;

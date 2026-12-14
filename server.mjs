@@ -29,7 +29,7 @@ import { createOrderExchange, getOrderExchange, listOrderExchanges, reviseExchan
 import { attachExchangeTracking } from './lib/exchange-tracking.mjs';
 import { CARRIERS, unlockNaverFiles, classifyInvoiceFiles, prepareInvoiceFile, importInvoiceFiles, reviewInvoiceImportAddresses, savedInvoiceInputs, listInvoiceRuns, listInvoiceDrafts, reviseInvoiceItems,
   exportInvoices, downloadInvoices, invoiceFileOrderIds, latestInvoice, refreshInvoiceStatus, refreshOutsideInvoiceStatus,
-  invoiceView, invoiceSourceView, invoiceDateRunIds, checkInvoiceDate, applyInvoiceTrackingReview, confirmInvoiceTracking, lookupInvoiceOrder,
+  invoiceView, invoiceSourceView, invoiceDateCheckScope, checkInvoiceDate, applyInvoiceTrackingReview, confirmInvoiceTracking, lookupInvoiceOrder,
   checkNaverDispatchBox, confirmCoupangDispatchAddress, dispatchBoxTracking, findNaverDispatchRun,
   naverDispatchRecheckCandidateIds, pendingNaverAddressReviewBoxIds, linkManualDispatchTracking, resolveInvoiceAddressReview } from './lib/invoices.mjs';
 import { createInvoiceExportFile, listInvoiceExportFiles, downloadInvoiceExportFile } from './lib/invoice-export-files.mjs';
@@ -206,8 +206,7 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
     includeHistory: request.query.includeHistory === 'true',
   }) }));
   app.get('/api/invoices/latest', (request, response) => {
-    const detail = latestInvoice(db, request.query.date);
-    response.json({ invoice: detail ? invoiceView(db, detail.run.id) : null });
+    response.json({ invoice: latestInvoice(db, request.query.date) });
   });
   app.get('/api/invoices/orders', (request, response) => {
     let batchIds;
@@ -220,15 +219,22 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
   });
   work('post', '/api/invoices/check-date', 'invoice.registration.check_date', async (request, response) => {
     if (!request.body || Object.keys(request.body).some(key => key !== 'date')) throw new Error('등록 상태를 확인할 날짜만 지정해 주세요.');
-    const date = request.body.date, runIds = invoiceDateRunIds(db, date);
-    audit.scope(request, { runIds });
-    if (!runIds.length) throw new Error('이 날짜와 연결된 송장 처리 내역이 없습니다.');
+    const date = request.body.date, scope = invoiceDateCheckScope(db, date), { runIds } = scope;
+    const dispatchBoxIds = scope.targets.map(target => target.boxId);
+    audit.scope(request, { runIds: scope.primaryRunIds, dispatchBoxIds });
+    if (!runIds.length && !dispatchBoxIds.length) throw new Error('이 날짜와 연결된 송장 처리 내역이 없습니다.');
     if (runIds.some(id => invoiceChecking.has(id))) return response.status(409).json({ error: '관련 송장 등록 상태를 확인 중입니다. 완료 후 다시 실행해 주세요.' });
     for (const id of runIds) invoiceChecking.add(id);
-    try { response.json(await checkInvoiceDate(db, date, naver, runIds)); }
+    try {
+      const result = await checkInvoiceDate(db, date, naver, scope);
+      audit.scope(request, { details: { runIds, boxSummary: result.boxSummary } });
+      response.json(result);
+    }
     finally { for (const id of runIds) invoiceChecking.delete(id); }
   });
-  app.get('/api/invoices', (request, response) => response.json({ runs: listInvoiceRuns(db, request.query.date) }));
+  app.get('/api/invoices', (request, response) => response.json({ runs: listInvoiceRuns(db, request.query.date, {
+    cardsOnly: request.query.view === 'cards',
+  }) }));
   work('post', '/api/invoices/import', 'invoice.match', invoiceUpload, async (request, response) => {
     if (invoiceChecking.size) return response.status(409).json({ error: '송장 등록 상태를 확인 중입니다. 완료 후 파일을 올려 주세요.' });
     const carrier = CARRIERS.find(value => value.code === request.body?.deliveryCompanyCode);
@@ -502,7 +508,8 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
     canRun: () => !scheduleStopped && !invoiceChecking.size,
     async runPending(date) {
       const candidateIds = [...new Set([...pendingBoxes(), ...recheckCandidates(), ...pendingNaverAddressReviewBoxIds(db)])];
-      const candidates = [...getDispatchCompletion(db, candidateIds).values()].filter(box => box.naverOnly && !box.blocked);
+      const candidates = [...getDispatchCompletion(db, candidateIds).values()]
+        .filter(box => box.naverOnly && (!box.blocked || box.canCheckReturn));
       const tracking = dispatchBoxTracking(db, candidates.map(box => box.id), { forNaverRegistration: true });
       const eligible = candidates.filter(box => dispatchCompletionActions(box, tracking.get(box.id)).canCheckNaver);
       const summary = { eligible: eligible.length, complete: 0, pending: 0, conflict: 0, skipped: 0, failed: 0 };
@@ -797,6 +804,7 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
   });
   work('patch', '/api/order-intake/orders/:id/delivery', 'order.delivery.edit', (request, response) => {
     if (intakeRunning) return response.status(409).json({ error: '주문 수집·상품명 정리가 진행 중입니다.' });
+    if (request.body?.confirmDoorEntry === true) audit.scope(request, { details: { confirmedDoorEntry: true } });
     try { response.json(audit.write(request, () => ({ order: reviseOrderDelivery(db, idFrom(request), request.body || {}) }))); }
     catch (error) {
       if (error.status === 409 || error.status === 404) response.status(error.status).json({ error: error.message });

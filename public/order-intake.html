@@ -119,6 +119,10 @@
     </div>
     <section id="dispatch-section" class="review-card dispatch-section" aria-labelledby="dispatch-title" hidden>
       <div class="pack-section-heading"><h2 id="dispatch-title">출고 등록</h2><span id="dispatch-available"></span></div>
+      <div id="dispatch-exclusions" class="dispatch-exclusions" aria-live="polite" hidden>
+        <strong id="dispatch-excluded-count"></strong>
+        <ul id="dispatch-excluded-orders"></ul>
+      </div>
       <div id="dispatch-actions" class="pack-actions">
         <button id="open-dispatch" type="button" class="primary" disabled>출고 등록</button>
       </div>
@@ -304,6 +308,7 @@
       <form id="delivery-form">
         <h2 id="delivery-title">배송 정보 수정</h2>
         <p id="delivery-original" class="review-original"></p>
+        <p id="delivery-dispatch-hint" class="review-original" hidden>실제 배송 주소를 확인해 주세요. 출입 안내는 주소에서 빼고 배송 메모에 적어 주세요.</p>
         <div class="intake-delivery-fields">
           <label class="intake-field">수취인 <input id="delivery-recipient" type="text" maxlength="100" autocomplete="off"></label>
           <label class="intake-field">전화번호 <input id="delivery-phone" type="tel" maxlength="40" autocomplete="off"></label>
@@ -313,9 +318,11 @@
           <label class="intake-field intake-field-wide">배송 메모 <textarea id="delivery-memo" maxlength="500" rows="2"></textarea></label>
         </div>
         <label id="delivery-hold-control" class="intake-hold"><input id="delivery-hold" type="checkbox"> system0 출고 보류</label>
+        <p id="delivery-entry-preview" class="review-original" hidden></p>
         <p id="delivery-error" role="alert" hidden></p>
         <div class="intake-actions">
           <button id="close-delivery" type="button">닫기</button>
+          <button id="confirm-door-entry" type="button" hidden>확인하고 출고 대상에 포함</button>
           <button type="submit" class="primary">저장</button>
         </div>
       </form>

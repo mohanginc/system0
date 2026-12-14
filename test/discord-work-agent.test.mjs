@@ -440,7 +440,7 @@ test('봇은 지정 작업일에 넣고 수취인으로 저장 주문을 찾은 
       assert.equal(found.rows[0].workDate, workDate);
       assert.ok(!JSON.stringify(found).includes(formerAddress));
       return tool('save_order_delivery', { rowId: found.rows[0].id, recipient: null, phone: null, baseAddress: address,
-        detailedAddress: null, postalCode: null, memo: null, dispatchHeld: true });
+        detailedAddress: null, postalCode: null, memo: null, dispatchHeld: true, confirmDoorEntry: null });
     },
     saved => {
       assert.equal(saved.dispatchHeld, true);
@@ -452,6 +452,50 @@ test('봇은 지정 작업일에 넣고 수취인으로 저장 주문을 찾은 
   assert.equal(stored.orders[0].dispatchHeld, true);
   assert.match(result.content, /주문 수정 저장/);
   assert.ok(!JSON.stringify(session.modelRequests).includes(formerAddress));
+});
+
+test('봇은 직원이 확인한 주문의 출입 안내만 배송 메모로 옮긴다', async t => {
+  const workDate = '2026-12-14', productOrderId = '202612140100000013';
+  const baseAddress = '서울 가상구 주소검증로 31', entrance = '공동현관 비밀번호 1234*';
+  const naver = { listNewOrders: async () => ({ orders: [{ productOrderId, orderId: '202612140100000014',
+    productName: original[1][0], optionName: original[1][1], quantity: 1,
+    status: 'PAYED', placeOrderStatus: 'NOT_YET',
+    sourcePayload: { content: { productOrder: { shippingAddress: { name: '가상 출입 수취인', tel1: '010-9999-1010',
+      baseAddress, detailedAddress: `202호 (${entrance})` } } } },
+  }] }), confirmProductOrders: async ids => ({ confirmedIds: ids }) };
+  const session = await boot(t, { naver });
+  await session.web('/api/order-intake/collect', json('POST', { workDate, lookbackDays: 7 }));
+  const filters = { workDate, recipient: null, orderNumber: productOrderId, offset: 0 };
+  let rowId;
+  const read = tool('read_order_management', filters);
+  const move = found => {
+    assert.equal(found.rows[0].doorEntryConfirmable, true);
+    assert.ok(!JSON.stringify(found).includes(baseAddress) && !JSON.stringify(found).includes(entrance));
+    rowId = found.rows[0].id;
+    return tool('save_order_delivery', { rowId, recipient: null, phone: null, baseAddress: null, detailedAddress: null,
+      postalCode: null, memo: null, dispatchHeld: null, confirmDoorEntry: true });
+  };
+  await session.run(`${productOrderId} 주문의 배송지는 맞아. 공동현관 안내를 배송 메모로 옮겨도 될까?`, [
+    read, move, blocked => {
+      assert.equal(blocked.ok, false);
+      assert.match(blocked.error, /명시해 주세요/);
+      return '이 주문의 출입 안내 이동 요청을 확인해 주세요.';
+    },
+  ]);
+  const reply = await session.run(`${productOrderId} 주문의 배송지는 맞아. 공동현관 안내는 배송 메모로 옮겨줘.`, [
+    read, move, saved => {
+      assert.equal(saved.doorEntryConfirmed, true);
+      return '확인한 주문의 출입 안내를 배송 메모로 옮겼습니다.';
+    },
+  ]);
+  assert.match(reply.content, /출입 안내 이동 저장/);
+  const { orders: [row] } = await (await session.web('/api/order-intake?' + new URLSearchParams({ view: 'management', orderNumber: productOrderId }))).json();
+  assert.equal(row.shipping.baseAddress, baseAddress);
+  assert.equal(row.shipping.detailedAddress, '202호');
+  assert.match(row.shipping.memo, /1234\*/);
+  assert.deepEqual(session.calls.filter(call => call.route === `/api/order-intake/orders/${rowId}/delivery`)
+    .map(({ method, status }) => [method, status]), [['PATCH', 200]]);
+  assert.ok(!JSON.stringify(session.modelRequests).includes(baseAddress) && !JSON.stringify(session.modelRequests).includes(entrance));
 });
 
 test('봇은 오전·오후 로젠 파일의 요약만 읽고 날짜 전체와 각 작업의 다운로드 링크를 안내합니다', async t => {
