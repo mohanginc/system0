@@ -126,6 +126,7 @@ main.board-layout { max-width: 1920px; margin: 0 auto; padding: 20px 28px; displ
   white-space: nowrap; background: color-mix(in srgb, var(--pink) 18%, white); color: var(--navy);
 }
 .shipment-table .carryover-badge { margin-inline-start: 6px; }
+.shipment-table .long-unconfirmed-badge { background: var(--pink); color: var(--navy); }
 .shipment-table :is(.dispatch-revert, .dispatch-confirm) { padding-inline: 10px; font-size: 12px; white-space: nowrap; }
 .shipment-table .dispatch-detail > button { margin-top: 6px; }
 .shipment-table .dispatch-tracking { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 7px; }

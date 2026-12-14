@@ -27,10 +27,12 @@ const jobTime = (value, hour12 = false, detail = {}) => new Date(value).toLocale
 
 function dispatchStatusLabels(entry, shipments = []) {
   const unpacked = shipments.filter(shipment => shipment.invoiceUnpacked);
+  const longUnconfirmed = shipments.filter(shipment => shipment.longUnconfirmed).length;
   const carriedOverCount = (entry?.carriedOverBoxCount || 0) - unpacked.filter(shipment => shipment.carriedOver).length;
   const completedCount = (entry?.completedBoxCount || 0) - unpacked.filter(shipment => shipment.completedAt).length;
   const labels = [];
   if (carriedOverCount > 0) labels.push(`미출고분 ${count(carriedOverCount)}상자`);
+  if (longUnconfirmed > 0) labels.push(`장기출고미확인 ${count(longUnconfirmed)}상자`);
   if (entry?.invoiceUnpackedBoxCount) labels.push(`송장 입력 · 미포장 ${count(entry.invoiceUnpackedBoxCount)}상자`);
   if (entry?.additionalProduction) labels.push(`추가 생산 ${count(entry.additionalProduction)}개`);
   if (entry?.awaitingConfirmationBoxCount) labels.push(`판매채널 등록 확인 대기 ${count(entry.awaitingConfirmationBoxCount)}상자`);
@@ -155,6 +157,7 @@ function renderPackingEditor(group, editor) {
   return form;
 }
 function renderDispatchTracking(detail, shipment, ready) {
+  if (shipment.longUnconfirmed) detail.append(element('small', '장기출고미확인', 'dispatch-badge long-unconfirmed-badge'));
   const addressReview = shipment.canConfirmAddress ? shipment.tracking?.addressReview : null;
   const tracking = addressReview || shipment.tracking;
   const hasSalesChannel = shipment.channels?.some(channel => channel !== '수동 주문' && channel !== '직접 교환');
@@ -173,9 +176,13 @@ function renderDispatchTracking(detail, shipment, ready) {
     detail.append(element('small', status, 'dispatch-meta'));
   }
   if (shipment.canCheckNaver || shipment.canComplete || addressReview) {
-    const button = element('button', addressReview ? '배송지·등록 확인' : hasSalesChannel ? '등록 확인' : '출고 확인', 'dispatch-confirm');
+    const label = shipment.longUnconfirmed
+      ? (shipment.canCheckNaver ? '네이버 등록 확인' : '출고 확인') : (hasSalesChannel ? '등록 확인' : '출고 확인');
+    const button = element('button', addressReview ? '배송지·등록 확인' : label, 'dispatch-confirm');
     button.type = 'button'; button.disabled = busy;
-    if (hasSalesChannel && !addressReview) button.setAttribute('aria-label', '판매채널 등록 확인');
+    if (hasSalesChannel && !addressReview && (!shipment.longUnconfirmed || shipment.canCheckNaver)) {
+      button.setAttribute('aria-label', '판매채널 등록 확인');
+    }
     const feedback = element('small', undefined, 'dispatch-feedback'); feedback.setAttribute('role', 'status');
     button.addEventListener('click', () => confirmDispatchRegistration(shipment, hasSalesChannel, feedback));
     detail.append(button, feedback);

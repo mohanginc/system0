@@ -221,6 +221,82 @@ test('테스트16 · 브라우저 송장 처리와 봇 보관본, 누락 상자�
   }]);
 });
 
+test('7일 지난 송장 연결 상자는 출고 확인 전까지 이월 목록에 남는다', async t => {
+  const { app, baseUrl, boxes: [naver, noTracking], read, registered } = await prepare(t, 2);
+  const match = await read(invoicePath + '/import', multipart({ sourceDate: days.d2, deliveryCompanyCode: 'KGB' },
+    [['courierFiles', labelsFor([naver])]]), 201);
+  // SQLite의 송장 등록 시각도 가상 업무 시각에 맞춥니다.
+  app.locals.db.prepare('UPDATE invoice_runs SET created_at = ? WHERE id = ?').run(new Date().toISOString(), match.run.id);
+  const { order } = await read('/api/order-intake/manual', json('POST', {
+    requestId: '031a751c-6176-474a-80bf-56009b30ddf3', paymentAmount: 10000,
+    shipping: { recipient: '가상 전화 주문', phone: destination.tel1, baseAddress: destination.baseAddress },
+    product: { name: '가상 전화 상품', quantity: 1 },
+  }));
+  const packing = await read('/api/order-intake/packing');
+  const { dispatchBoxes: [phone] } = await read('/api/order-intake/dispatch', json('POST', {
+    expectedVersion: packing.version, boxIds: [], orderItemIds: [order.id],
+  }));
+  const completionPath = '/api/dispatch-completion';
+  await read(`${completionPath}/${phone.id}/manual-tracking`, json('POST', {
+    carrierCode: 'KGB', trackingNumber: '45689500999', reason: '가상 실물 송장 확인',
+  }));
+
+  const today = '2026-12-10';
+  const threshold = dateAt(today, '00:00:00');
+  const board = () => read(`/api/shipping/board?date=${today}`).then(result => result.fulfillment);
+  t.mock.timers.setTime(threshold - 1);
+  assert.equal((await board()).boxes.filter(box => box.longUnconfirmed).length, 0);
+  t.mock.timers.setTime(threshold);
+  const reuploaded = await read(invoicePath + '/import', multipart({ sourceDate: today, deliveryCompanyCode: 'KGB' },
+    [['courierFiles', labelsFor([naver])]]), 201);
+  assert.notEqual(reuploaded.run.id, match.run.id);
+  app.locals.db.prepare('UPDATE invoice_runs SET created_at = ? WHERE id = ?').run(new Date().toISOString(), reuploaded.run.id);
+  const before = await board();
+  assert.equal(before.boxCount, 3);
+  assert.deepEqual(before.boxes.filter(box => box.longUnconfirmed).map(box => box.id).sort((a, b) => a - b), [naver.id, phone.id]);
+
+  await t.test('출고보드에서 네이버와 전화 주문을 완료한다', {
+    skip: browserModule ? false : 'SYSTEM0_TEST_BROWSER_MODULE에 Playwright 모듈 경로를 지정하면 실행합니다.',
+  }, async browserTest => {
+    const { chromium } = await import(browserModule);
+    const browser = await chromium.launch({ executablePath: process.env.SYSTEM0_TEST_CHROME_PATH || undefined });
+    browserTest.after(() => browser.close());
+    const page = await browser.newPage();
+    await page.clock.setFixedTime(new Date());
+    await page.goto(baseUrl + `/shipping-board.html?date=${today}`);
+    const row = box => page.getByRole('row').filter({ hasText: `출고 상자 ${box.dispatchNumber}` });
+    for (const box of [naver, phone]) {
+      const card = page.locator('#registered-groups .shipment-card').filter({ hasText: `출고 상자 ${box.dispatchNumber}` });
+      await card.locator('summary').click();
+      await row(box).locator('.dispatch-detail').getByText('장기출고미확인', { exact: true }).waitFor();
+    }
+
+    const naverButton = row(naver).getByRole('button', { name: '판매채널 등록 확인', exact: true });
+    const verifyNaver = () => page.waitForResponse(response => response.url().endsWith(`${completionPath}/${naver.id}/naver-check`)
+      && response.request().method() === 'POST');
+    const pending = verifyNaver();
+    await naverButton.click();
+    const notRegistered = await (await pending).json();
+    assert.equal(notRegistered.completed, false);
+    await row(naver).getByText(notRegistered.reason, { exact: true }).waitFor();
+    assert.ok(await row(naver).getByText('장기출고미확인', { exact: true }).isVisible());
+
+    registered.set(naver.productOrderId, naver.trackingNumber);
+    const verified = verifyNaver();
+    await naverButton.click();
+    assert.equal((await verified).status(), 200);
+    await row(naver).waitFor({ state: 'hidden' });
+
+    page.once('dialog', dialog => dialog.accept());
+    const completed = page.waitForResponse(response => response.url().endsWith(completionPath)
+      && response.request().method() === 'PATCH');
+    await row(phone).getByRole('button', { name: '출고 확인', exact: true }).click();
+    assert.equal((await completed).status(), 200);
+    await row(phone).waitFor({ state: 'hidden' });
+    assert.deepEqual((await board()).boxes.map(box => box.id), [noTracking.id]);
+  });
+});
+
 test('당일 송장이 연결되어도 재고를 편집하고 출고 완료 때만 카드가 회색으로 바뀐다', {
   skip: browserModule ? false : 'SYSTEM0_TEST_BROWSER_MODULE에 Playwright 모듈 경로를 지정하면 실행합니다.',
 }, async t => {
