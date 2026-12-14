@@ -23,7 +23,8 @@ import { previewShippingBoard } from './lib/shipping-preview.mjs';
 import { productCatalog, addProduct, linkProductName, productCostHistory, addProductCost, setProductShippingFee } from './lib/products.mjs';
 import { getOrderIntake, getOrderManagement, collectOrderIntake, normalizeOrderIntake, reviseOrderIntake, reviseOrderDelivery,
   reviseManualCancellation, deleteIntakeOrder, importCoupangOrders, importNaverOrderFile, createManualOrder } from './lib/order-intake.mjs';
-import { getOrderPacking, reviseOrderPacking, reviseBoxDelivery, registerOrderDispatch, revertOrderDispatch } from './lib/order-packing.mjs';
+import { getOrderPacking, reviseOrderPacking, reviseBoxDelivery, checkDispatchSelectionAddresses, confirmDispatchSelectionAddress,
+  registerOrderDispatch, revertOrderDispatch } from './lib/order-packing.mjs';
 import { createOrderExchange, getOrderExchange, listOrderExchanges, reviseExchangeRecovery, recordExchangeMovement,
   settleExchangeMovement, exchangeSettlement } from './lib/order-exchanges.mjs';
 import { attachExchangeTracking } from './lib/exchange-tracking.mjs';
@@ -54,7 +55,7 @@ export function defaultDatabasePath() {
 }
 
 export function createApp({ databasePath = process.env.DATABASE_PATH || defaultDatabasePath(),
-  model = process.env.OPENAI_MODEL || 'gpt-6.1-sol', client, naver = createNaverClient(),
+  model = process.env.OPENAI_MODEL || 'gpt-6.1-sol', client, dispatchAddressClient, naver = createNaverClient(),
   apiKey = process.env.OPENAI_API_KEY, publicOrigin = process.env.SYSTEM0_PUBLIC_ORIGIN || '', discordConfig = readDiscordConfig(),
   resolveWebActor, resolveStaffId } = {}) {
   let publicHost = '';
@@ -73,6 +74,11 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
     initializeDiscordConversations(db);
   }
   const ai = client === undefined ? (apiKey ? new OpenAI({ apiKey, timeout: 120000, maxRetries: 0 }) : null) : client;
+  // The approved address-only payload goes directly to OpenAI, independent of proxy settings.
+  const dispatchAddressAi = dispatchAddressClient === undefined
+    ? (client === undefined && apiKey
+      ? new OpenAI({ apiKey, baseURL: 'https://api.openai.com/v1', timeout: 8000, maxRetries: 0 }) : null)
+    : dispatchAddressClient;
   const running = new Set();
   let previewRunning = false;
   let intakeRunning = false;
@@ -710,7 +716,8 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
     audit.scope(request, { committed: true, details: { channelStatus: result.status.code } });
     response.json(result);
   }));
-  app.get('/api/order-intake/packing', (_request, response) => response.json(getOrderPacking(db)));
+  const packingResponse = (packing = getOrderPacking(db)) => ({ ...packing, addressReviewEnabled: Boolean(dispatchAddressAi) });
+  app.get('/api/order-intake/packing', (_request, response) => response.json(packingResponse()));
   work('patch', '/api/order-intake/packing', 'packing.update', (request, response) => {
     if (intakeRunning) return response.status(409).json({ error: '주문 수집·상품명 정리가 진행 중입니다.' });
     try { response.json(audit.write(request, () => reviseOrderPacking(db, request.body || {}, targets => audit.scope(request, targets)))); }
@@ -795,14 +802,45 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
   }));
   work('post', '/api/order-intake/normalize', 'order.name.normalize', runIntake(request => normalizeOrderIntake(db,
     { ...intakeOptions, onNaming: orderItemIds => audit.scope(request, { orderItemIds, unchanged: !orderItemIds.length }) })));
-  work('post', '/api/order-intake/dispatch', 'dispatch.register', (request, response) => {
+  work('post', '/api/order-intake/dispatch/address-check', 'dispatch.address.check', async (request, response) => {
     if (intakeRunning) return response.status(409).json({ error: '주문 수집·상품명 정리가 진행 중입니다.' });
     try {
-      response.json(audit.write(request, () => registerOrderDispatch(db, request.body || {},
+      const targets = await checkDispatchSelectionAddresses(db, request.body || {}, dispatchAddressAi, model);
+      audit.scope(request, targets);
+      response.json(packingResponse());
+    } catch (error) {
+      if (error.status === 409) response.status(409).json({ error: error.message });
+      else throw error;
+    }
+  });
+  work('post', '/api/order-intake/dispatch/address-confirm', 'dispatch.address.confirm', (request, response) => {
+    if (intakeRunning) return response.status(409).json({ error: '주문 수집·상품명 정리가 진행 중입니다.' });
+    try {
+      const packing = audit.write(request, () => confirmDispatchSelectionAddress(db, request.body || {}, targets => audit.scope(request, targets)));
+      response.json(packingResponse(packing));
+    } catch (error) {
+      if (error.status === 409) response.status(409).json({ error: error.message });
+      else throw error;
+    }
+  });
+  work('post', '/api/order-intake/dispatch', 'dispatch.register', async (request, response) => {
+    if (intakeRunning) return response.status(409).json({ error: '주문 수집·상품명 정리가 진행 중입니다.' });
+    const input = request.body || {};
+    try {
+      if (dispatchAddressAi) {
+        const targets = await checkDispatchSelectionAddresses(db, input, dispatchAddressAi, model);
+        audit.scope(request, targets);
+        if (intakeRunning) return response.status(409).json({ error: '주문 수집·상품명 정리가 진행 중입니다.' });
+      }
+      response.json(audit.write(request, () => registerOrderDispatch(db, input,
         dispatchBoxIds => audit.scope(request, { dispatchBoxIds }))));
     }
     catch (error) {
-      if (error.status === 409) response.status(409).json({ error: error.message });
+      if (error.code === 'dispatch_address_review_required') {
+        request.workAudit.errorCode = error.code;
+        audit.scope(request, { orderItemIds: [...new Set(error.addressReviews.flatMap(review => review.orderItemIds))] });
+        response.status(409).json({ error: error.message, code: error.code, addressReviews: error.addressReviews });
+      } else if (error.status === 409) response.status(409).json({ error: error.message });
       else throw error;
     }
   });

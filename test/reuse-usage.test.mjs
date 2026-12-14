@@ -254,7 +254,8 @@ test('한국 자정 경계·목적별 집계·0회 날짜·진행 중 요청을 
     const pending = callLlm(db, { purposeCode: 'packing', itemCount: 1 }, mock(() => new Promise(resolve => { finish = resolve; })), { model: 'mock' });
     db.prepare('UPDATE llm_calls SET started_at = ? WHERE id = ?').run('2026-10-10T14:59:59.999Z', 3);
     const snapshot = llmUsage(db, '2026-10-08', '2026-10-11');
-    assert.equal(snapshot.days.length, 12);
+    assert.equal(snapshot.days.length, 20);
+    assert.ok(snapshot.days.filter(row => row.purposeCode === 'dispatch_addresses').every(row => row.calls === 0));
     assert.deepEqual(snapshot.totals, { calls: 3, succeeded: 1, failed: 1, running: 1 });
     assert.deepEqual(snapshot.days.find(row => row.date === '2026-10-09' && row.purposeCode === 'product_names'),
       { date: '2026-10-09', purposeCode: 'product_names', purposeName: '상품명 정리', calls: 1, succeeded: 1, failed: 0, running: 0 });
@@ -467,7 +468,9 @@ test('API만으로 업로드→정리→상태 판단→검수→다운로드·�
   assert.ok(reused.rows.every(row => row.namingVersion === namingVersion));
   assert.equal(requests, 1);
   const purposes = await (await fetch(`${base}/llm/purposes`)).json();
-  assert.deepEqual(purposes.purposes, [{ code: 'product_names', name: '상품명 정리', active: true },
+  assert.deepEqual(purposes.purposes, [{ code: 'dispatch_addresses', name: '출고 전 배송지 검토', active: true },
+    { code: 'invoice_addresses', name: '송장 배송지 비교', active: true },
+    { code: 'product_names', name: '상품명 정리', active: true },
     { code: 'product_names_preview', name: '신규 주문현황 상품명 정리', active: true }]);
   const date = new Date(Date.now() + 9 * 60 * 60 * 1000).toISOString().slice(0, 10);
   const usage = await (await fetch(`${base}/llm/usage?from=${date}&to=${date}&purpose=product_names`)).json();

@@ -22,7 +22,10 @@ let statusInspection = null;
 const editor = createPackingEditor({ api, isBusy: () => busy, setBusy, message, renderOrders, reloadOrders: () => loadOrders(),
   getOrders: () => ordersData ? [...new Set(orderListEntries(ordersData).map(({ order }) => order))] : [],
   onPlanDelivery: (order, box) => openDelivery(order, box),
-  onExcludedDelivery: order => openDelivery(order, null, { fromDispatchExclusion: true }),
+  onExcludedDelivery: (order, box, addressReview) => openDelivery(order, box, {
+    fromDispatchExclusion: !addressReview && Boolean(order.doorEntrySuggestion || /[*＊●•]/u.test((box?.shipping || order.shipping)?.detailedAddress || '')),
+    addressReview,
+  }),
   onDispatch: () => { dispatchNavigation = true; } });
 const exchangeManager = createExchangeManager({ $, element, api, canUpdateOrders, setBusy, refreshAfterWrite });
 const orderLookup = number => new URLSearchParams({ orderNumber: number }).toString();
@@ -902,34 +905,73 @@ async function saveBarcode(event) {
   finally { setBusy(false); }
 }
 
-function openDelivery(order, box = null, { fromDispatchExclusion = false } = {}) {
-  if (!(box ? box.canEditDelivery : order.canEditDelivery) || !canUpdateOrders()) return;
+function openDelivery(order, box = null, { fromDispatchExclusion = false, addressReview } = {}) {
+  const editingBox = box?.canEditDelivery ? box : null;
+  const canEdit = box ? Boolean(editingBox || (addressReview && !box.hasDeliveryOverride && order.canEditDelivery))
+    : order.canEditDelivery;
+  if ((!canEdit && !addressReview) || !canUpdateOrders()) return;
   const shipping = box?.shipping || order.shipping;
-  editedDelivery = { order, box, shipping, expectedVersion: editor.version() };
-  $('delivery-title').textContent = box ? `${box.title} 배송 정보 수정` : '주문 배송 정보 수정';
+  const reviewTarget = addressReview ? (box ? { boxId: box.id } : { orderItemId: order.id }) : null;
+  editedDelivery = { order, box: editingBox, shipping, expectedVersion: editor.version(), canEdit, addressReview, reviewTarget };
+  $('delivery-title').textContent = box ? `${box.title} 배송 정보 ${addressReview ? '확인' : '수정'}`
+    : `주문 배송 정보 ${addressReview ? '확인' : '수정'}`;
   $('delivery-original').textContent = [orderNumber(order), order.cleanedName || order.productName].join(' · ');
   $('delivery-dispatch-hint').hidden = !fromDispatchExclusion;
-  const suggestion = !box && order.doorEntrySuggestion;
+  $('delivery-address-review').textContent = addressReview?.reason || '';
+  $('delivery-address-review').hidden = !addressReview;
+  $('confirm-dispatch-address').hidden = !addressReview;
+  $('save-delivery').hidden = !canEdit;
+  const suggestion = !addressReview && !box && order.doorEntrySuggestion;
   $('delivery-entry-preview').hidden = !suggestion;
   $('delivery-entry-preview').textContent = suggestion
     ? `확인할 상세 주소는 ‘${suggestion.detailedAddress}’입니다. 나머지 출입 안내는 배송 메모에 보존합니다.` : '';
   $('confirm-door-entry').hidden = !suggestion;
-  for (const [field, id] of Object.entries(deliveryFields)) $(id).value = shipping?.[field] || '';
-  $('delivery-hold-control').hidden = Boolean(box);
+  for (const [field, id] of Object.entries(deliveryFields)) {
+    $(id).value = shipping?.[field] || '';
+    $(id).readOnly = !canEdit;
+  }
+  $('delivery-hold-control').hidden = Boolean(box) || !canEdit;
   $('delivery-hold').checked = Boolean(order.dispatchHeld);
   $('delivery-error').hidden = true;
   $('order-delivery').showModal();
 }
 
-async function saveDelivery(event, { confirmDoorEntry = false } = {}) {
-  event.preventDefault();
-  if (busy || !editedDelivery) return;
-  const { order: selectedOrder, box, shipping: priorShipping, expectedVersion } = editedDelivery;
+function deliveryChanges(priorShipping) {
   const shipping = {};
   for (const [field, id] of Object.entries(deliveryFields)) {
     const value = $(id).value.trim();
     if ((priorShipping?.[field] || '').trim() !== value) shipping[field] = value;
   }
+  return shipping;
+}
+
+async function confirmDispatchAddress() {
+  if (busy || !editedDelivery?.addressReview) return;
+  const { order, shipping, expectedVersion, addressReview, reviewTarget } = editedDelivery;
+  if (Object.keys(deliveryChanges(shipping)).length || $('delivery-hold').checked !== Boolean(order.dispatchHeld)) {
+    $('delivery-error').textContent = '수정한 배송 정보나 보류 상태를 적용하려면 저장을 눌러 주세요.';
+    $('delivery-error').hidden = false;
+    return;
+  }
+  setBusy(true);
+  $('delivery-error').hidden = true;
+  try {
+    const packing = await api('/api/order-intake/dispatch/address-confirm', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ expectedVersion, addressKey: addressReview.addressKey, ...reviewTarget }),
+    });
+    editor.setState(packing);
+    $('order-delivery').close();
+    message('배송지 확인을 저장했습니다.');
+  } catch (error) { $('delivery-error').textContent = error.message; $('delivery-error').hidden = false; }
+  finally { setBusy(false); }
+}
+
+async function saveDelivery(event, { confirmDoorEntry = false } = {}) {
+  event.preventDefault();
+  if (busy || !editedDelivery?.canEdit) return;
+  const { order: selectedOrder, box, shipping: priorShipping, expectedVersion, addressReview } = editedDelivery;
+  const shipping = deliveryChanges(priorShipping);
   const dispatchHeld = $('delivery-hold').checked;
   const shippingChanged = Object.keys(shipping).length > 0;
   const holdChanged = !box && dispatchHeld !== Boolean(selectedOrder.dispatchHeld);
@@ -949,7 +991,7 @@ async function saveDelivery(event, { confirmDoorEntry = false } = {}) {
       });
       editor.setState(packing);
       $('order-delivery').close();
-      message(`${box.title} 배송 정보를 저장했습니다.`);
+      message(`${box.title} 배송 정보를 저장했습니다.${addressReview ? ' 출고 등록할 때 주소를 다시 확인합니다.' : ''}`);
       return;
     }
     const { order } = await api(`/api/order-intake/orders/${selectedOrder.id}/delivery`, {
@@ -965,7 +1007,8 @@ async function saveDelivery(event, { confirmDoorEntry = false } = {}) {
     }
     const error = await refreshAfterWrite(search.toString());
     $('order-delivery').close();
-    message(`주문 변경을 저장했습니다.${error ? ` ${error}` : ''}`, Boolean(error));
+    const result = '주문 변경을 저장했습니다.' + (addressReview && !error ? ' 출고 등록할 때 주소를 다시 확인합니다.' : '');
+    message([result, error].filter(Boolean).join(' '), Boolean(error));
   } catch (error) { $('delivery-error').textContent = error.message; $('delivery-error').hidden = false; }
   finally { setBusy(false); }
 }
@@ -1172,6 +1215,7 @@ $('close-review').addEventListener('click', () => $('order-review').close());
 $('order-review').addEventListener('cancel', event => { if (busy) event.preventDefault(); });
 $('delivery-form').addEventListener('submit', saveDelivery);
 $('confirm-door-entry').addEventListener('click', event => saveDelivery(event, { confirmDoorEntry: true }));
+$('confirm-dispatch-address').addEventListener('click', confirmDispatchAddress);
 $('close-delivery').addEventListener('click', () => $('order-delivery').close());
 $('order-delivery').addEventListener('cancel', event => { if (busy) event.preventDefault(); });
 window.addEventListener('pageshow', event => {

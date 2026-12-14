@@ -498,6 +498,112 @@ test('봇은 직원이 확인한 주문의 출입 안내만 배송 메모로 옮
   assert.ok(!JSON.stringify(session.modelRequests).includes(baseAddress) && !JSON.stringify(session.modelRequests).includes(entrance));
 });
 
+test('봇은 출고 전 배송지 보류 사유만 알리고 담당자가 명시한 확인을 웹과 공유한다', async t => {
+  const dispatch = '/api/order-intake/dispatch';
+  const packing = '/api/order-intake/packing';
+  const addresses = ['서울특별시 강남구 테헤란로 100', '전화 주시면 위치를 알려드립니다'];
+  const entryMemo = '출입 번호 9458#';
+  let addressChecks = 0;
+  const dispatchAddressClient = { responses: { async create(request) {
+    addressChecks++;
+    assert.equal(request.text.format.name, 'dispatch_addresses');
+    assert.equal(request.store, false);
+    for (const value of [...addresses, entryMemo]) assert.ok(!request.input.includes(value));
+    const input = JSON.parse(request.input);
+    return { output_text: JSON.stringify({ items: input.map(({ id, basePattern }) => ({
+      id, verdict: basePattern === 'instructions_only' ? 'not_address' : 'pass',
+    })) }) };
+  } } };
+  const session = await boot(t, { dispatchAddressClient });
+  const orders = [];
+  for (const baseAddress of addresses) {
+    const response = await session.web('/api/order-intake/manual', json('POST', {
+      requestId: randomUUID(), shipping: { recipient: '가상 주소 검토 수취인', phone: '010-0000-9876', baseAddress, memo: entryMemo },
+      product: { name: '가상 배송 검토 상품', quantity: 1 }, paymentAmount: 6800,
+    }));
+    orders.push((await response.json()).order);
+  }
+  const [normal, suspicious] = orders;
+  const packingAll = () => session.web(packing).then(response => response.json());
+  const addressRead = tool('read_order_packing', { offset: 0, query: suspicious.productOrderId });
+  const confirm = tool('confirm_dispatch_address', { boxId: null, orderItemId: suspicious.id });
+  const blocked = await session.run(normal.productOrderId + '와 ' + suspicious.productOrderId + '의 주문을 출고 등록해줘.', [
+    tool('read_order_packing', { offset: 0, query: null }),
+    () => tool('register_order_dispatch', { boxIds: [], orderItemIds: [normal.id, suspicious.id] }),
+    result => {
+      assert.equal(result.ok, false);
+      assert.equal(result.code, 'dispatch_address_review_required');
+      assert.deepEqual(result.addressReviews.map(row => row.orderItemId), [suspicious.id]);
+      assert.match(result.addressReviews[0].reason, /기본주소/);
+      assert.equal('addressKey' in result.addressReviews[0], false);
+      assert.equal('dispatchBoxes' in result, false);
+      return '두 주문은 등록되지 않았고, 배송지 검토가 필요한 주문은 웹 화면에서 확인해 주세요.';
+    },
+  ]);
+  assert.match(blocked.content, /등록하지 않았/);
+  assert.ok(blocked.content.includes(suspicious.productOrderId));
+  assert.match(blocked.content, /기본주소/);
+  assert.match(blocked.content, /system0\.example\/#packing/);
+  assert.ok((await packingAll()).orders.some(order => order.id === normal.id));
+  const review = (await packingAll()).orders.find(order => order.id === suspicious.id).addressReview;
+  assert.equal(review.status, 'review');
+
+  await session.run(suspicious.productOrderId + ' 주문의 배송지가 맞는지 봐줘.', [
+    addressRead,
+    found => {
+      assert.deepEqual(found.orders[0].addressReview, { status: 'review', reason: review.reason });
+      return confirm;
+    },
+    refused => {
+      assert.equal(refused.ok, false);
+      return '웹에서 주소를 확인해 주세요.';
+    },
+  ]);
+  assert.ok(!session.calls.some(call => call.route === dispatch + '/address-confirm'));
+
+  const saved = await session.run(suspicious.productOrderId + ' 주문의 배송지를 웹에서 직접 확인했고 주소가 맞습니다. 배송지 확인 저장해줘.', [
+    addressRead, confirm,
+    result => {
+      assert.equal(result.confirmed, true);
+      return '확인한 배송지를 저장했습니다.';
+    },
+  ]);
+  assert.match(saved.content, /출고 전 배송지 확인 저장/);
+  assert.deepEqual(session.calls.filter(call => call.route === dispatch + '/address-confirm')
+    .map(({ method, status }) => [method, status]), [['POST', 200]]);
+  const reviewedPacking = await packingAll();
+  assert.notEqual(reviewedPacking.orders.find(order => order.id === suspicious.id).addressReview?.status, 'review');
+  const response = await session.web(dispatch, json('POST', {
+    expectedVersion: reviewedPacking.version, boxIds: [], orderItemIds: [normal.id, suspicious.id],
+  }));
+  assert.equal((await response.json()).registeredCount, 2);
+
+  const badPhone = '12000000';
+  const invalid = await (await session.web('/api/order-intake/manual', json('POST', {
+    requestId: randomUUID(), shipping: { recipient: '가상 연락처 검토 수취인', phone: badPhone, baseAddress: addresses[0] },
+    product: { name: '가상 연락처 검토 상품', quantity: 1 }, paymentAmount: 6800,
+  }))).json();
+  const checksBefore = addressChecks;
+  const phoneBlocked = await session.run(invalid.order.productOrderId + ' 주문 출고 등록해줘.', [
+    tool('read_order_packing', { offset: 0, query: invalid.order.productOrderId }),
+    found => {
+      assert.match(found.orders[0].phoneIssue, /전화번호 형식/);
+      return tool('register_order_dispatch', { boxIds: [], orderItemIds: [invalid.order.id] });
+    },
+    result => {
+      assert.equal(result.ok, false);
+      assert.equal(result.phoneIssues[0].productOrderId, invalid.order.productOrderId);
+      assert.match(result.phoneIssues[0].reason, /전화번호 형식/);
+      return '전화번호 형식을 수정해 주세요.';
+    },
+  ]);
+  assert.match(phoneBlocked.content, /전화번호 형식/);
+  assert.ok(phoneBlocked.content.includes(invalid.order.productOrderId));
+  assert.equal(addressChecks, checksBefore);
+  const sent = JSON.stringify(session.modelRequests);
+  for (const value of [...addresses, entryMemo, review.addressKey, badPhone]) assert.ok(!sent.includes(value));
+});
+
 test('봇은 오전·오후 로젠 파일의 요약만 읽고 날짜 전체와 각 작업의 다운로드 링크를 안내합니다', async t => {
   const date = '2026-11-27', morning = date + 'T00:27:00.000Z', afternoon = date + 'T06:02:00.000Z';
   const address = '서울 가상구 비공개로 17';

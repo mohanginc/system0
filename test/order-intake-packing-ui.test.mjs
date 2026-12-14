@@ -44,7 +44,7 @@ class Node {
   querySelector() { return null; }
 }
 
-function render(orders, boxes, { packingOrders = orders, scopeOrderIds, dispatchBoxes = [], plan, version, hash, fetch } = {}) {
+function render(orders, boxes, { packingOrders = orders, scopeOrderIds, dispatchBoxes = [], plan, version, hash, fetch, addressReviewEnabled } = {}) {
   const nodes = new Map();
   const get = id => {
     const rows = nodes.get('intake-rows');
@@ -59,7 +59,7 @@ function render(orders, boxes, { packingOrders = orders, scopeOrderIds, dispatch
     window: { confirm: () => true, location: { hash } }, AbortSignal, URLSearchParams, File, FormData, crypto: { randomUUID },
     Option: class extends Node {
       constructor(text, value) { super('option'); this.textContent = text; this.value = value; }
-    }, fetch, orders, boxes, packingOrders, scopeOrderIds, dispatchBoxes, plan, version });
+    }, fetch, orders, boxes, packingOrders, scopeOrderIds, dispatchBoxes, plan, version, addressReviewEnabled });
   const end = intakeSource.indexOf('\ninitIntakeFreeze();');
   assert.ok(end > 0);
   vm.runInContext(`const { createPackingEditor, orderNumber } = (() => {
@@ -72,7 +72,7 @@ function render(orders, boxes, { packingOrders = orders, scopeOrderIds, dispatch
     })();
     ${intakeSource.slice(0, end)}
     ordersData = { orders, dispatchBoxes, summary: {} };
-    editor.setState({ orders: packingOrders, boxes, plan, version }, scopeOrderIds);`, context);
+    editor.setState({ orders: packingOrders, boxes, plan, version, addressReviewEnabled }, scopeOrderIds);`, context);
   const readOrders = () => get('intake-rows').children.filter(row => !isChannelHeading(row));
   return { rows: readOrders(), count: get('row-count').textContent, get, readOrders, run: code => vm.runInContext(code, context),
     rerender(nextOrders) {
@@ -130,6 +130,56 @@ test('출고 제외 주문만 있어도 카드에 보류 사유가 남고 취소
   assert.equal(get('open-dispatch').disabled, true);
   assert.match(get('dispatch-excluded-orders').textContent, /가상 보류.*system0 출고 보류/);
   assert.doesNotMatch(get('dispatch-excluded-orders').textContent, /가상 취소/);
+});
+
+test('출고 전 주소 검토는 정상 상자를 남기고 선택한 주문과 상자의 배송지를 따로 확인한다', async () => {
+  const orders = [1, 2, 3].map(id => ({ ...order(id, 1, id === 3 ? 1 : 0), recipient: `수취인 ${id}`,
+    canEditDelivery: true, availableQuantity: id === 3 ? 0 : 1,
+    shipping: { baseAddress: `원래 주소 ${id}`, detailedAddress: '', memo: '' } }));
+  const boxes = [{ ...box(8, [3, 1]), canEditDelivery: true, hasDeliveryOverride: true,
+    shipping: { baseAddress: '상자 배송지', detailedAddress: '202호' } }];
+  const orderReview = { status: 'review', reason: '배송지 주소가 아닌 문장이 있습니다.', addressKey: 'order-address' };
+  const boxReview = { status: 'review', reason: '우편번호 형식을 확인해 주세요.', addressKey: 'box-address' };
+  const calls = [];
+  const confirmed = new Set();
+  const { get, run } = render(orders, boxes, { version: 'current', addressReviewEnabled: true, fetch: async (url, options) => {
+    const fields = JSON.parse(options.body);
+    calls.push([url, fields]);
+    if (url.endsWith('/address-confirm')) confirmed.add(fields.addressKey);
+    return { ok: true, json: async () => ({ version: 'current', addressReviewEnabled: true,
+      orders: [orders[0], { ...orders[1], addressReview: confirmed.has('order-address') ? null : orderReview }, orders[2]],
+      boxes: [{ ...boxes[0], addressReview: confirmed.has('box-address') ? null : boxReview }],
+    }) };
+  } });
+
+  await get('open-dispatch').listeners.click();
+  assert.deepEqual(calls, [['/api/order-intake/dispatch/address-check', { expectedVersion: 'current', boxIds: [8], orderItemIds: [1, 2] }]]);
+  assert.equal(get('dispatch-available').textContent, '등록 가능 1상자');
+  assert.equal(get('dispatch-choices').children.length, 1);
+  assert.match(get('dispatch-choices').textContent, /상품 1/);
+  assert.match(get('dispatch-excluded-orders').textContent, /수취인 2.*주소가 아닌 문장.*상자 8.*우편번호/);
+
+  action(get('dispatch-excluded-orders'), '배송지 확인').listeners.click();
+  assert.equal(get('order-delivery').open, true);
+  assert.equal(get('delivery-base-address').value, '원래 주소 2');
+  assert.equal(get('delivery-address-review').textContent, orderReview.reason);
+  get('delivery-base-address').value = '직원이 입력한 새 주소';
+  await run('confirmDispatchAddress()');
+  assert.equal(calls.length, 1);
+  assert.match(get('delivery-error').textContent, /저장/);
+  get('delivery-base-address').value = '원래 주소 2';
+  await run('confirmDispatchAddress()');
+  assert.deepEqual(calls.at(-1), ['/api/order-intake/dispatch/address-confirm',
+    { expectedVersion: 'current', addressKey: 'order-address', orderItemId: 2 }]);
+
+  action(get('dispatch-excluded-orders'), '상자 8 배송지 확인').listeners.click();
+  assert.equal(get('delivery-base-address').value, '상자 배송지');
+  assert.equal(get('delivery-detailed-address').value, '202호');
+  await run('confirmDispatchAddress()');
+  assert.deepEqual(calls.at(-1), ['/api/order-intake/dispatch/address-confirm',
+    { expectedVersion: 'current', addressKey: 'box-address', boxId: 8 }]);
+  assert.equal(get('dispatch-available').textContent, '등록 가능 3상자');
+  assert.equal(get('dispatch-exclusions').hidden, true);
 });
 
 test('포장계획에서 분리·합포장을 미리 보고 같은 저장 요청을 다시 보낼 수 있다', async () => {

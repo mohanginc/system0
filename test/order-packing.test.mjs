@@ -4,7 +4,8 @@ import { openDatabase } from '../lib/database.mjs';
 import { collectOrderIntake } from '../lib/order-intake.mjs';
 import { getOrderPacking, registerOrderDispatch, revertOrderDispatch, reviseBoxDelivery, reviseOrderPacking } from '../lib/order-packing.mjs';
 
-const defaultAddress = { name: '가상 수취인', baseAddress: '가상시 가상로 10', detailedAddress: '101호', zipCode: '12345' };
+const defaultAddress = { name: '가상 수취인', tel1: '010-0000-1723', baseAddress: '가상시 가상로 10',
+  detailedAddress: '101호', zipCode: '12345' };
 
 function item(number, { shippingAddress = defaultAddress, quantity = 2, status = 'PAYED', claimStatus = '' } = {}) {
   const productOrderId = `20261129000000${number}`, orderId = `20261129000001${number}`;

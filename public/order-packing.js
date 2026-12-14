@@ -25,6 +25,7 @@ const boxQuantity = box => box.items.reduce((sum, item) => sum + item.quantity, 
 const planPreference = 'system0.packing-plan';
 const planLabels = new Intl.Collator('ko', { numeric: true });
 const boxTitle = box => '상자 ' + (box.displayNumber ?? box.id);
+const dispatchAddressReview = record => record?.addressReview?.status === 'review' ? record.addressReview : null;
 
 function projectedPlan(packing, operations, orders) {
   const boxes = new Map(packing.boxes.filter(box => box.displayNumber != null).map(box => [String(box.displayNumber), box]));
@@ -92,6 +93,7 @@ function projectedPlan(packing, operations, orders) {
 
 export function createPackingEditor({ api, isBusy, setBusy, message, renderOrders, reloadOrders, getOrders, onPlanDelivery, onExcludedDelivery, onDispatch }) {
   let packing = null, draftBoxes = [], orderById = new Map(), remaining = new Map(), dispatchChoices = [];
+  let addressReviewEnabled = false;
   let planMode = false, planOps = [], planBoxes = [], splitPlanBox = null, splitQuantities = [];
   try { planMode = window.sessionStorage?.getItem(planPreference) === 'on'; } catch { /* 브라우저 저장 금지 환경 */ }
   let initialPlanLink = ['#packing', '#packing-plan'].includes(window.location?.hash);
@@ -134,18 +136,19 @@ export function createPackingEditor({ api, isBusy, setBusy, message, renderOrder
     }));
   }
 
-  function eligibleDispatch() {
+  function eligibleDispatch(includeAddressReview = false) {
     if (!packing) return [];
     const planOrder = new Map(visiblePlanBoxes().map((box, index) => [box.id, index]));
     const afterPlan = planOrder.size;
-    const boxes = packing.boxes.filter(box => !box.needsReview && boxInScope(box))
+    const boxes = packing.boxes.filter(box => !box.needsReview && !box.phoneIssue && boxInScope(box) && (includeAddressReview || !dispatchAddressReview(box)))
       .sort((a, b) => (planOrder.get(a.id) ?? afterPlan) - (planOrder.get(b.id) ?? afterPlan)).map(box => ({
       boxId: box.id, quantity: boxQuantity(box), title: boxTitle(box),
       detail: [...box.items.map(item => `${productLabel(orderById.get(item.orderItemId))} ${count(item.quantity)}개`),
         ...(box.hasDeliveryOverride ? [box.shipping.recipient, box.shipping.baseAddress, box.shipping.detailedAddress] : [])]
         .filter(Boolean).join(' · '),
     }));
-    const units = packing.orders.filter(order => inScope(order.id) && order.state === 'pending' && order.destinationReady && order.availableQuantity > 0)
+    const units = packing.orders.filter(order => inScope(order.id) && order.state === 'pending' && order.destinationReady && !order.phoneIssue
+      && order.availableQuantity > 0 && (includeAddressReview || !dispatchAddressReview(order)))
       .map(order => ({ orderItemId: order.id, quantity: order.availableQuantity, title: productLabel(order),
         detail: [order.recipient, orderNumber(order)].filter(Boolean).join(' · ') }));
     return [...boxes, ...units];
@@ -153,13 +156,28 @@ export function createPackingEditor({ api, isBusy, setBusy, message, renderOrder
 
   function renderDispatchExclusions(orders) {
     const blockedBoxes = new Map();
+    const boxReviewsByOrder = new Map();
+    const renderedBoxReviews = new Set();
+    const phoneErrorsByOrder = new Map();
     for (const box of packing?.boxes || []) {
-      const reason = box.needsReview ? '저장한 상자의 주문 상태·배송지·수량을 확인해 주세요.'
-        : !boxInScope(box) ? '합포장된 주문을 모두 조회해야 출고할 수 있습니다.' : '';
+      const inFullScope = boxInScope(box);
+      const review = !box.needsReview && inFullScope ? dispatchAddressReview(box) : null;
+      const reason = !inFullScope ? '합포장된 주문을 모두 조회해야 출고할 수 있습니다.'
+        : box.phoneIssue ? `${boxTitle(box)} · ${box.phoneIssue}`
+          : box.needsReview ? '저장한 상자의 주문 상태·배송지·수량을 확인해 주세요.' : review ? `${boxTitle(box)} · ${review.reason}` : '';
       if (!reason) continue;
       for (const item of box.items) {
         if (!blockedBoxes.has(item.orderItemId)) blockedBoxes.set(item.orderItemId, new Set());
         blockedBoxes.get(item.orderItemId).add(reason);
+        if (review) {
+          if (!boxReviewsByOrder.has(item.orderItemId)) boxReviewsByOrder.set(item.orderItemId, []);
+          boxReviewsByOrder.get(item.orderItemId).push({ box, review });
+        }
+      }
+      if (box.phoneIssue && inFullScope) {
+        const orderItemId = box.items[0].orderItemId;
+        if (!phoneErrorsByOrder.has(orderItemId)) phoneErrorsByOrder.set(orderItemId, []);
+        phoneErrorsByOrder.get(orderItemId).push(box);
       }
     }
 
@@ -178,15 +196,39 @@ export function createPackingEditor({ api, isBusy, setBusy, message, renderOrder
       if (packedOrder && !packedOrder.destinationReady && (packedOrder.availableQuantity > 0 || reasons.size)) {
         reasons.add(packedOrder.destinationIssue || '수취인과 배송지를 확인해 주세요.');
       }
+      if (packedOrder?.phoneIssue && packedOrder.availableQuantity > 0) reasons.add(packedOrder.phoneIssue);
+      const orderReview = packedOrder?.availableQuantity > 0 ? dispatchAddressReview(packedOrder) : null;
+      if (orderReview) reasons.add(orderReview.reason);
       if (!reasons.size) continue;
       const identity = [order.recipient || order.shipping?.recipient || packedOrder?.recipient || '수취인 미확인', orderNumber(order)].filter(Boolean);
       const row = element('li');
       row.append(element('strong', identity.join(' · ')), element('span', [...reasons].join(' ')));
-      if (order.canEditDelivery && packedOrder && !packedOrder.destinationReady) {
+      const blockedPhones = phoneErrorsByOrder.get(order.id) || [];
+      if (order.canEditDelivery && packedOrder && (!packedOrder.destinationReady || packedOrder.phoneIssue || blockedPhones.some(box => !box.hasDeliveryOverride))) {
         const edit = element('button', order.doorEntrySuggestion ? '배송지 확인' : '배송 정보 수정');
         edit.type = 'button';
         edit.addEventListener('click', () => onExcludedDelivery(order));
         row.append(edit);
+      }
+      for (const box of blockedPhones.filter(box => box.canEditDelivery && (box.hasDeliveryOverride || !order.canEditDelivery))) {
+        const edit = element('button', `${boxTitle(box)} 배송 정보 수정`);
+        edit.type = 'button';
+        edit.addEventListener('click', () => onExcludedDelivery(order, { ...box, title: boxTitle(box) }));
+        row.append(edit);
+      }
+      if (orderReview) {
+        const reviewButton = element('button', '배송지 확인');
+        reviewButton.type = 'button';
+        reviewButton.addEventListener('click', () => onExcludedDelivery(order, null, orderReview));
+        row.append(reviewButton);
+      }
+      for (const { box, review } of boxReviewsByOrder.get(order.id) || []) {
+        if (renderedBoxReviews.has(box.id)) continue;
+        renderedBoxReviews.add(box.id);
+        const title = boxTitle(box), reviewButton = element('button', `${title} 배송지 확인`);
+        reviewButton.type = 'button';
+        reviewButton.addEventListener('click', () => onExcludedDelivery(order, { ...box, title }, review));
+        row.append(reviewButton);
       }
       rows.append(row);
       excluded++;
@@ -657,6 +699,7 @@ export function createPackingEditor({ api, isBusy, setBusy, message, renderOrder
 
   function setState(data, orderIds, keepSelection = false) {
     if (orderIds !== undefined) scopeOrderIds = new Set(orderIds);
+    addressReviewEnabled = data ? data.addressReviewEnabled ?? addressReviewEnabled : false;
     packing = data; orderById = new Map((data?.orders || []).map(order => [order.id, order]));
     discardChanges(keepSelection); clearPlan(); seedPlan(); render();
   }
@@ -680,9 +723,29 @@ export function createPackingEditor({ api, isBusy, setBusy, message, renderOrder
     syncControls();
   }
 
-  function openDispatch() {
+  function dispatchRequest(choices) {
+    return { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({
+      expectedVersion: packing.version, boxIds: choices.flatMap(item => item.boxId ? [item.boxId] : []),
+      orderItemIds: choices.flatMap(item => item.orderItemId ? [item.orderItemId] : []),
+    }) };
+  }
+
+  async function openDispatch() {
     if (isBusy() || !packing) return;
     if (hasChanges()) { message('포장 변경을 먼저 저장하거나 취소해 주세요.', true); return; }
+    if (addressReviewEnabled) {
+      const candidates = eligibleDispatch(true);
+      if (!candidates.length) return;
+      setBusy(true); message('출고할 상자의 배송지를 확인하고 있습니다.');
+      try {
+        const checked = await api('/api/order-intake/dispatch/address-check', dispatchRequest(candidates));
+        setState(checked);
+        message(eligibleDispatch().length ? '' : '배송지를 확인한 뒤 출고 등록해 주세요.');
+      } catch (error) {
+        message(error.message, true);
+        return;
+      } finally { setBusy(false); }
+    }
     dispatchChoices = eligibleDispatch().map(item => ({ ...item, checked: true }));
     if (!dispatchChoices.length) return;
     const fragment = document.createDocumentFragment();
@@ -705,14 +768,14 @@ export function createPackingEditor({ api, isBusy, setBusy, message, renderOrder
     if (isBusy() || hasChanges() || !selected.length) return;
     setBusy(true); message('출고 등록 중…');
     try {
-      const data = await api('/api/order-intake/dispatch', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ expectedVersion: packing.version, boxIds: selected.flatMap(item => item.boxId ? [item.boxId] : []),
-          orderItemIds: selected.flatMap(item => item.orderItemId ? [item.orderItemId] : []) }) });
+      const data = await api('/api/order-intake/dispatch', dispatchRequest(selected));
       onDispatch?.();
       window.location.assign(`/shipping-board.html?${new URLSearchParams({ date: data.date })}`);
     } catch (error) {
-      message(error.status === 409 ? `${error.message} 목록을 새로고침해 주세요.` : error.message, true);
       setBusy(false);
+      if (error.code === 'dispatch_address_review_required') await reloadOrders();
+      message(error.status === 409 && error.code !== 'dispatch_address_review_required'
+        ? `${error.message} 목록을 새로고침해 주세요.` : error.message, true);
     }
   }
 
