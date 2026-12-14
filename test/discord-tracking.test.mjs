@@ -27,7 +27,8 @@ function fixture({ laterOnly = false, reference = false } = {}) {
   }
   const view = () => ({ run: { id: 7, sourceDate: event.date, savedFileAvailable: false },
     viewVersion: String(revision).repeat(64), currentSummary: { total: 2, ready: group.needsSelection ? 0 : 2, attention: group.needsSelection ? 2 : 0 },
-    fileActions: { create: !group.needsSelection, rebuild: false, saved: false, reviewRequired: group.needsSelection },
+    fileActions: { create: !group.needsSelection, rebuild: false, saved: false, pendingCount: Number(!group.needsSelection),
+      reviewRequired: group.needsSelection },
     items: [], trackingReview: { groups: [group], pendingCount: Number(group.needsSelection), replacementCount: Number(group.replacementEligible) } });
   const fetcher = async (url, options = {}) => {
     const route = String(url).startsWith(config.baseUrl) ? String(url).slice(config.baseUrl.length) : String(url);

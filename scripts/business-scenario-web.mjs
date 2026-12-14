@@ -11,6 +11,7 @@ import { shippingBoard } from '../lib/shipping.mjs';
 
 const port = Number(process.argv[2] ?? 4173);
 if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('포트는 1~65535 사이여야 합니다.');
+const invoicePrecheck = process.argv.includes('--invoice-precheck');
 const date = new Date(Date.now() + 9 * 60 * 60 * 1000).toISOString().slice(0, 10);
 const previousDate = new Date(Date.parse(date) - 86_400_000).toISOString().slice(0, 10);
 const dateDigits = date.replaceAll('-', '');
@@ -52,17 +53,30 @@ const orders = [
   naverOrder(9, 8, pillow, makeShipping('가상 오늘 출고', 9)),
 ];
 const [combinedOrder, , , , lateCancelOrder, , , conflictingOrder] = orders;
+const precheckCases = [
+  ['미등록', 'PAYED', ''],
+  ['동일 송장 등록 완료', 'DELIVERING', ''],
+  ['취소 요청', 'PAYED', 'CANCEL_REQUEST'],
+  ['취소 완료', 'CANCELED', 'CANCEL_DONE'],
+  ['반품 요청', 'DELIVERING', 'RETURN_REQUEST'],
+  ['반품 완료', 'RETURNED', 'RETURN_DONE'],
+  ['다른 송장 등록', 'DELIVERING', ''],
+].map(([label, status, claimStatus], index) => ({ label, status, claimStatus,
+  order: naverOrder(101 + index, 101 + index, pillow, makeShipping('가상 ' + label, 101 + index)) }));
+const precheckResults = new Map();
+const precheckFiles = new Map();
 const previousOrders = Array.from({ length: 19 }, (_, index) => naverOrder(21 + index, 21 + index, pillow,
   makeShipping(index === 18 ? '가상 네이버 이월' : `가상 출고 완료 ${index + 1}`, 21 + index), 1, previousDate));
-const knownOrders = new Map([...orders, ...previousOrders].map(order => [order.productOrderId, order]));
+const knownOrders = new Map([...orders, ...previousOrders, ...precheckCases.map(({ order }) => order)].map(order => [order.productOrderId, order]));
 const registeredTracking = new Map();
 let collectingPrevious = false;
 const naver = {
-  listNewOrders: async () => ({ orders: collectingPrevious ? previousOrders : orders }),
+  listNewOrders: async () => ({ orders: invoicePrecheck ? precheckCases.map(({ order }) => order) : collectingPrevious ? previousOrders : orders }),
   getProductOrderIds: async orderId => [...knownOrders.values()].filter(order => order.orderId === orderId).map(order => order.productOrderId),
   queryProductOrders: async (ids, options) => ids.map(id => knownOrders.get(id)).filter(Boolean).map(order => {
     if (order === lateCancelOrder) return { ...order, status: 'CANCELED', remainQuantity: 0 };
     if (options?.includeIntake) return order;
+    if (precheckResults.has(order.productOrderId)) return precheckResults.get(order.productOrderId);
     if (registeredTracking.has(order.productOrderId)) return { ...order, status: 'DELIVERING', deliveryCompanyCode: 'KGB',
       trackingNumber: registeredTracking.get(order.productOrderId) };
     if (order === conflictingOrder) return { ...order, status: 'DELIVERING', deliveryCompanyCode: 'KGB', trackingNumber: '45680099999' };
@@ -91,6 +105,7 @@ function workbook(rows) {
   return XLSX.write(book, { type: 'buffer', bookType: 'xlsx' });
 }
 
+const logenHeaders = ['운송장번호', '주문번호', '차수', '원송장번호', '발행횟수', '출력시간', '이름', '전화', '주소'];
 const naverHeaders = ['상품주문번호', '주문번호', '상품명', '수량', '수취인명', '수취인연락처1', '통합배송지', '주문상태',
   '우편번호', '배송메시지', '최종 상품별 총 주문금액'];
 function naverRow(order, shipping, quantity) {
@@ -109,6 +124,30 @@ const collectionFile = workbook([naverHeaders, naverRow(combinedOrder, together,
 function sendWorkbook(response, name, bytes) {
   response.set('Cache-Control', 'no-store');
   response.attachment(name).send(bytes);
+}
+
+if (invoicePrecheck) {
+  app.get('/invoice-precheck', (_request, response) => response.set('Cache-Control', 'no-store').type('html').send(`<!doctype html>
+<html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>네이버 송장 등록 확인 실습</title>
+<main>
+  <h1>네이버 송장 등록 확인 실습</h1>
+  <p>${date} 작업에 가상 주문 ${precheckCases.length}건이 출고 등록되어 있습니다.</p>
+  <ol>
+    <li><a href="/invoice-precheck/logen-printed.xlsx">가상 로젠 출력완료 엑셀 받기</a></li>
+    <li><a href="/invoices.html?date=${date}">송장 처리</a>에서 로젠 파일을 올리고 <strong>파일 매칭하기</strong>를 누릅니다.</li>
+    <li><strong>등록 상태 확인</strong>을 누르면 아래 결과가 각 주문 행에 표시됩니다.</li>
+    <li><strong>네이버 등록용 엑셀</strong>을 내려받아 ‘가상 미등록’ 주문만 들어 있는지 확인합니다.</li>
+  </ol>
+  <ul>${precheckCases.map(({ label, order }) => `<li>${order.recipient} · ${order.productOrderId}</li>`).join('')}</ul>
+  <p>두 파일 방식은 로젠 파일과 <a href="/invoice-precheck/naver-target.xlsx">가상 네이버 발송 대상 엑셀</a>을 함께 올리면 됩니다.</p>
+  <p><a href="/shipping-board.html?date=${date}">출고 보드</a></p>
+</main></html>`));
+  app.get('/invoice-precheck/:file', (request, response) => {
+    const file = precheckFiles.get(request.params.file);
+    if (!file) return response.sendStatus(404);
+    sendWorkbook(response, file.name, file.bytes);
+  });
 }
 
 app.get('/testbed', (_request, response) => response.set('Cache-Control', 'no-store').type('html').send(`<!doctype html>
@@ -172,7 +211,7 @@ app.get('/testbed/logen-printed.xlsx', (_request, response) => {
     return [[number, ...fields, '', 1, '09:00:00', ...delivery]];
   });
   sendWorkbook(response, '가상 로젠 출력완료.xlsx', workbook([
-    ['운송장번호', '주문번호', '차수', '원송장번호', '발행횟수', '출력시간', '이름', '전화', '주소'], ...labels,
+    logenHeaders, ...labels,
   ]));
 });
 
@@ -189,6 +228,27 @@ async function registerOrders(productOrderIds, extraItems = []) {
   const items = packing.orders.filter(order => productOrderIds.includes(order.productOrderId)).map(order => order.id);
   if (items.length !== productOrderIds.length) throw new Error('출고 실습 대상 주문을 확인할 수 없습니다.');
   return seed('/api/order-intake/dispatch', asJson({ expectedVersion: packing.version, boxIds: [], orderItemIds: [...items, ...extraItems] }));
+}
+
+async function prepareInvoicePrecheck() {
+  await seed('/api/order-intake/collect', asJson({ workDate: date }));
+  await registerOrders(precheckCases.map(({ order }) => order.productOrderId));
+  const book = XLSX.read(logenExport(db, date).buffer, { type: 'buffer' });
+  const exported = XLSX.utils.sheet_to_json(book.Sheets[book.SheetNames[0]], { raw: true });
+  if (exported.length !== precheckCases.length) throw new Error('실습 출고 상자 수가 가상 주문과 다릅니다.');
+  const labels = precheckCases.map(({ label, status, claimStatus, order }, index) => {
+    const row = exported.find(row => row.송화주 === order.recipient);
+    if (!row) throw new Error('실습 출고 상자를 찾을 수 없습니다. ' + label);
+    const number = String(45691000001 + index);
+    const trackingNumber = status === 'DELIVERING' || status === 'RETURNED' ? label === '다른 송장 등록' ? '45691999999' : number : '';
+    precheckResults.set(order.productOrderId, { ...order, status, claimStatus,
+      claimType: claimStatus.split('_')[0], remainQuantity: ['CANCELED', 'RETURNED'].includes(status) ? 0 : 1,
+      deliveryCompanyCode: trackingNumber ? 'KGB' : '', trackingNumber });
+    return [number, row.주문번호, 1, '', 1, '10:00:00', row.송화주, row.전화번호, row.주소];
+  });
+  precheckFiles.set('logen-printed.xlsx', { name: '가상 송장확인 로젠 출력완료.xlsx', bytes: workbook([logenHeaders, ...labels]) });
+  precheckFiles.set('naver-target.xlsx', { name: '가상 송장확인 네이버 발송 대상.xlsx', bytes: workbook([naverHeaders, ...precheckCases.map(({ order }) =>
+    naverRow(order, { recipient: order.recipient, phone: order.phone, baseAddress: order.address, detailedAddress: order.detailAddress, postalCode: '01234' }, 1))]) });
 }
 
 async function prepareCarryover() {
@@ -238,17 +298,20 @@ async function prepareCarryover() {
 const server = app.listen(port, '127.0.0.1');
 try {
   await once(server, 'listening');
-  await prepareCarryover();
-  await seed('/api/order-intake/collect', asJson({ workDate: date }));
-  await registerOrders([orders.at(-1).productOrderId]);
-  const form = new FormData();
-  form.append('file', new Blob([coupangFile]), '가상 쿠팡 주문.xlsx');
-  form.append('workDate', date);
-  await seed('/api/order-intake/coupang', { method: 'POST', body: form });
-  await seed('/api/order-intake/manual', asJson({ requestId: randomUUID(), workDate: date, shipping: makeShipping('가상 수동 주문', 9),
-    product: { name: '가상 쿠션과 손수건 세트', quantity: 1 }, paymentAmount: 15000 }));
-  app.locals.startNaverDispatchSchedule();
-  console.log('system0 가상 업무 실습: ' + baseUrl + '/testbed');
+  if (invoicePrecheck) await prepareInvoicePrecheck();
+  else {
+    await prepareCarryover();
+    await seed('/api/order-intake/collect', asJson({ workDate: date }));
+    await registerOrders([orders.at(-1).productOrderId]);
+    const form = new FormData();
+    form.append('file', new Blob([coupangFile]), '가상 쿠팡 주문.xlsx');
+    form.append('workDate', date);
+    await seed('/api/order-intake/coupang', { method: 'POST', body: form });
+    await seed('/api/order-intake/manual', asJson({ requestId: randomUUID(), workDate: date, shipping: makeShipping('가상 수동 주문', 9),
+      product: { name: '가상 쿠션과 손수건 세트', quantity: 1 }, paymentAmount: 15000 }));
+    app.locals.startNaverDispatchSchedule();
+  }
+  console.log('system0 가상 업무 실습: ' + baseUrl + (invoicePrecheck ? '/invoice-precheck' : '/testbed'));
   console.log('주문 수집 및 관리: ' + baseUrl + '/');
   console.log('가상 주문 DB: ' + databasePath);
 } catch (error) {

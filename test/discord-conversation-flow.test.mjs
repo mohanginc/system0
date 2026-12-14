@@ -490,7 +490,11 @@ async function showReprints(s, runId) {
 
 test('보여준 재출력 네 건에서 원송장을 무시하는 말만으로 새 번호를 일괄 저장하고 엑셀을 받습니다', async t => {
   const extraOrders = [order(3), order(4)];
-  const s = await boot(t, { extraOrders });
+  const s = await boot(t, { extraOrders, naver: { queryProductOrders: async ids => ids.flatMap(productOrderId => {
+    const order = orders.find(item => item.productOrderId === productOrderId);
+    return order ? [{ productOrderId, orderId: order.orderId, status: 'PAYED', remainQuantity: order.quantity,
+      recipient: order.recipient, phone: order.phone, address: order.address, detailAddress: '', trackingNumber: '', deliveryCompanyCode: '' }] : [];
+  }) } });
   const orders = [s.first, s.other, ...extraOrders];
   const { view, reprints } = await s.startReprints(orders), runId = view.run.id;
   const preview = await showReprints(s, runId);
@@ -500,13 +504,14 @@ test('보여준 재출력 네 건에서 원송장을 무시하는 말만으로 �
   }
   assert.equal(trackingWrites(s.workerCalls).length, 0);
 
-  const done = await s.invoke('그냥 원송장 번호 무시하고 송장번호로 적용해줘. 네이버 업로드용 엑셀도 만들어줘.', [
+  const done = await s.invoke('그냥 원송장 번호 무시하고 송장번호로 적용해줘. 네이버 등록을 확인하고 미등록분 엑셀도 만들어줘.', [
     (_result, transcript) => {
       assert.deepEqual(suppliedConversation(transcript).pending.trackingGroupKeys, view.trackingReview.groups.map(group => group.key));
       return ['read_invoice', { runId }];
     },
     ['apply_invoice_tracking', { runId, selections: [], all: 'reprint' }],
-    result => { assert.equal(result.changed, 4); return ['get_invoice_file', { runId, mode: 'export' }]; },
+    result => { assert.equal(result.changed, 4); return ['check_invoice_registration', { runId, date: view.run.sourceDate }]; },
+    result => { assert.equal(result.fileActions.pendingCount, 4); return ['get_invoice_file', { runId, mode: 'export' }]; },
     result => { assert.equal(result.ok, true); return '이번 파일 송장 네 건을 저장하고 엑셀을 만들었습니다.'; },
   ], { ...plain, userId: otherUser });
   assert.match(done.output.content, /엑셀을 만들었습니다/);

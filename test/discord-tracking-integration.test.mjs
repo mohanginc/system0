@@ -5,7 +5,7 @@ import os from 'node:os';
 import { randomUUID } from 'node:crypto';
 import * as XLSX from 'xlsx';
 import { createDiscordHandler } from '../lib/discord-bot.mjs';
-import { sourceFile, naverFile, courierFile } from './fixtures/weekend-invoices.mjs';
+import { sourceFile, naverFile, courierFile, registeredOrder } from './fixtures/weekend-invoices.mjs';
 
 process.env.SYSTEM0_ENV_FILE = path.join(os.tmpdir(), `absent-${randomUUID()}.env`);
 process.env.DISCORD_ENV_FILE = path.join(os.tmpdir(), `absent-${randomUUID()}.env`);
@@ -31,7 +31,11 @@ const rows = bytes => { const b = XLSX.read(bytes, { type: 'buffer' }); return X
 test('채팅 첨부→직원 분할선택→실제 엑셀→정정파일 일괄교체가 공통 HTTP API와 웹 상태에 이어진다', async t => {
   let outsideCalls = 0;
   const app = createApp({ databasePath: ':memory:', apiKey: '', client: null, discordConfig: config,
-    naver: { queryProductOrders: async () => { outsideCalls++; throw Error('No live Naver'); } } });
+    naver: { queryProductOrders: async ids => {
+      outsideCalls++;
+      return ids.map(productOrderId => ({ productOrderId, orderId, status: 'PAYED', remainQuantity: 1,
+        recipient: customer[0], phone: customer[1], address: customer[2], detailAddress: '', trackingNumber: '', deliveryCompanyCode: '' }));
+    } } });
   const server = await new Promise(resolve => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
   t.after(async () => { await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }); app.locals.db.close(); });
   const baseUrl = `http://127.0.0.1:${server.address().port}`;
@@ -61,7 +65,10 @@ test('채팅 첨부→직원 분할선택→실제 엑셀→정정파일 일괄�
   const apply = components(selected).find(c => c.label === '선택 적용'); assert.ok(apply, selected.content);
   const applied = await handle(event({ sourceMessageId, buttonId: apply.custom_id }));
   assert.equal(applied.files, undefined);
-  const build = components(applied).find(c => c.label === '선택 완료 · 엑셀 만들기'); assert.ok(build, applied.content);
+  const firstCheck = components(applied).find(c => c.label === '네이버 등록 확인'); assert.ok(firstCheck, applied.content);
+  assert.equal(outsideCalls, 0);
+  const firstChecked = await handle(event({ sourceMessageId, buttonId: firstCheck.custom_id }));
+  const build = components(firstChecked).find(c => c.label === '엑셀 만들기'); assert.ok(build, firstChecked.content);
   const generated = await handle(event({ sourceMessageId, buttonId: build.custom_id })); assert.ok(generated.files, generated.content);
   const originalBytes = generated.files[0].attachment;
   assert.deepEqual(rows(originalBytes).slice(1).map(row => [row[0], row[3]]), productIds.map(id => [id, second]));
@@ -73,7 +80,13 @@ test('채팅 첨부→직원 분할선택→실제 엑셀→정정파일 일괄�
   const correction = await handle(event({ action: 'replace_invoice', date, attachments }));
   assert.equal(correction.files, undefined);
   const confirm = components(correction).find(c => c.label === '이번 파일의 송장으로 교체'); assert.ok(confirm, correction.content);
-  const corrected = await handle(event({ sourceMessageId: '900000000000000002', buttonId: confirm.custom_id })); assert.ok(corrected.files, corrected.content);
+  const correctedSelection = await handle(event({ sourceMessageId: '900000000000000002', buttonId: confirm.custom_id }));
+  assert.equal(correctedSelection.files, undefined);
+  assert.equal(outsideCalls, 1);
+  const secondCheck = components(correctedSelection).find(c => c.label === '네이버 등록 확인'); assert.ok(secondCheck, correctedSelection.content);
+  const secondChecked = await handle(event({ buttonId: secondCheck.custom_id }));
+  const secondBuild = components(secondChecked).find(c => c.label === '엑셀 만들기'); assert.ok(secondBuild, secondChecked.content);
+  const corrected = await handle(event({ buttonId: secondBuild.custom_id })); assert.ok(corrected.files, corrected.content);
   assert.deepEqual(rows(corrected.files[0].attachment).slice(1).map(row => row[3]), [second, second]);
   const after = await (await fetch(baseUrl + '/api/invoices/2')).json();
   assert.equal(after.trackingReview.pendingCount, 0);
@@ -84,7 +97,7 @@ test('채팅 첨부→직원 분할선택→실제 엑셀→정정파일 일괄�
   const stale = await fetch(baseUrl + '/api/invoices/2/tracking', { method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ expectedVersion: before.viewVersion, choices: [{ key: after.trackingReview.groups[0].key, mode: 'replace', trackingNumber: second }] }) });
   assert.equal(stale.status, 409);
-  assert.equal(outsideCalls, 0);
+  assert.equal(outsideCalls, 2);
 });
 
 test('11월 23일 재출력 네 건의 원송장·새 송장을 같은 메시지에서 고른 뒤 일괄 적용해 엑셀로 받는다', async t => {
@@ -97,7 +110,11 @@ test('11월 23일 재출력 네 건의 원송장·새 송장을 같은 메시지
   }));
   let outsideCalls = 0;
   const app = createApp({ databasePath: ':memory:', apiKey: '', client: null, discordConfig: config,
-    naver: { queryProductOrders: async () => { outsideCalls++; throw Error('No live Naver'); } } });
+    naver: { queryProductOrders: async ids => {
+      outsideCalls++;
+      return orders.filter(order => ids.includes(order.productOrderId)).map(order => registeredOrder(order,
+        { status: 'PAYED', trackingNumber: '', deliveryCompanyCode: '', deliveryStatus: '' }));
+    } } });
   const server = await new Promise(resolve => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
   t.after(async () => { await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }); app.locals.db.close(); });
   const baseUrl = `http://127.0.0.1:${server.address().port}`;
@@ -144,10 +161,13 @@ test('11월 23일 재출력 네 건의 원송장·새 송장을 같은 메시지
   assert.equal(applied.trackingReview.pendingCount, 0); assert.equal(applied.run.generatedAt, null);
   assert.deepEqual(applied.items.map(item => item.trackingNumber), numbers);
   assert.ok(applied.items.every(item => item.decision === 'include'));
-  const build = components(output).find(component => component.label === '선택 완료 · 엑셀 만들기');
+  assert.equal(outsideCalls, 0);
+  const check = components(output).find(component => component.label === '네이버 등록 확인'); assert.ok(check, output.content);
+  output = await interact(check.custom_id);
+  const build = components(output).find(component => component.label === '엑셀 만들기');
   assert.ok(build, output.content); output = await interact(build.custom_id);
   assert.ok(output.files, output.content);
   assert.deepEqual(rows(output.files[0].attachment).slice(1).map(row => [row[0], row[3]]),
     orders.map((order, index) => [order.productOrderId, numbers[index]]));
-  assert.equal(writes.length, 1); assert.equal(outsideCalls, 0);
+  assert.equal(writes.length, 1); assert.equal(outsideCalls, 1);
 });

@@ -5,6 +5,7 @@ import { importFiles } from '../lib/excel.mjs';
 import { CARRIERS, confirmInvoiceTracking, downloadInvoices, exportInvoices, importInvoiceFiles, invoiceView,
   refreshInvoiceStatus, reviseInvoiceItems } from '../lib/invoices.mjs';
 import { sourceFile, naverFile, courierFile, registeredOrder } from './fixtures/weekend-invoices.mjs';
+import { checkPendingInvoiceOrders } from './fixtures/invoice-precheck.mjs';
 
 const date = '2026-11-25';
 const base = { recipient: '가상 고객', phone: '010-0000-0000', address: '서울 검증로 1 101호', quantity: 1, orderId: '2026112400000099',
@@ -46,6 +47,7 @@ test('출고번호 2개·송장 3개의 상품별 확정은 원본·보관 엑�
   reviseInvoiceItems(db, id, { expectedVersion: before.viewVersion, changes: before.items.filter(item => item.decision === 'hold')
     .map(item => ({ id: item.id, decision: 'hold', note: '가상 정상 항목부터 파일 생성' })),
   issueResolutions: before.issues.filter(issue => issue.blocking).map(issue => ({ key: issue.key, note: '실물 확인 대기' })) });
+  await checkPendingInvoiceOrders(db, id);
   const archive = exportInvoices(db, id).buffer, files = attach(), snapshot = rows();
   const revisions = db.prepare('SELECT * FROM invoice_revisions ORDER BY id').all();
   before = view();

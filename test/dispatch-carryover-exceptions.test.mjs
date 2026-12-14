@@ -80,7 +80,7 @@ async function match(session, source, file, verify = () => {}) {
       assert.equal(result.targetSource, 'collected_orders');
       assert.equal(result.sourceDate, days.d);
       runId = result.runId;
-      return ['check_invoice_registration', { date: days.d }];
+      return ['check_invoice_registration', { runId: null, date: days.d }];
     }, result => {
       assert.ok(result.runIds.includes(runId));
       return ['read_invoice', { runId }];
@@ -130,7 +130,7 @@ test('테스트11 네이버 등록 전·동일·불일치·취소·응답 누락
     const expectedStates = ['pending', 'complete', 'conflict', 'conflict', 'unchecked', 'conflict', 'conflict'];
     const runId = await match(session, source, file, result => {
       assert.deepEqual(result.items.map(item => item.registrationState), expectedStates);
-      assert.equal(result.fileActions.pendingCount, 2);
+      assert.equal(result.fileActions.pendingCount, 1);
       const notes = result.items.map(item => item.registrationNote || '');
       assert.match(notes[2], /다른 송장/);
       assert.match(notes[3], /취소/);
@@ -140,14 +140,14 @@ test('테스트11 네이버 등록 전·동일·불일치·취소·응답 누락
     });
     assert.deepEqual(session.queried, [orders.map(order => order.productOrderId)]);
     const rows = formatNumbers(await download(session, source, runId));
-    assert.deepEqual(rows, [[ready.productOrderId, labels[0]], [missing.productOrderId, labels[4]]]);
+    assert.deepEqual(rows, [[ready.productOrderId, labels[0]]]);
     assert.deepEqual(session.queried, [orders.map(order => order.productOrderId)]);
     outputs.push(rows);
   }
   assert.deepEqual(outputs[0], outputs[1]);
 });
 
-test('테스트12 네이버 전체 조회 실패에도 웹·봇에서 엑셀을 만들고 명시적 재조회 결과를 저장한다', async t => {
+test('테스트12 네이버 전체 조회 실패는 웹·봇에서 엑셀을 막고 재조회 성공 후 생성한다', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: atMorning(days.d2) });
   const orders = newTestOrders(2);
   const productOrderIds = orders.map(order => order.productOrderId);
@@ -159,12 +159,23 @@ test('테스트12 네이버 전체 조회 실패에도 웹·봇에서 엑셀을 
     const runId = await match(session, source, file, result => {
       assert.match(result.targetStatusError || result.run.targetStatusError, /조회하지 못했습니다/);
       assert.ok(result.items.every(item => item.registrationState === 'unchecked'));
-      assert.equal(result.fileActions.create, true);
-      assert.equal(result.fileActions.pendingCount, 2);
+      assert.equal(result.fileActions.create, false);
+      assert.equal(result.fileActions.pendingCount, 0);
       assert.equal(result.fileActions.saved, false);
     });
-    const archived = await download(session, source, runId);
-    assert.deepEqual(formatNumbers(archived), expected);
+    if (source === 'web') {
+      const { viewVersion } = await session.read(`${invoices}/${runId}`);
+      await session.web(`${invoices}/${runId}/file`, json('POST', { mode: 'export', expectedVersion: viewVersion }), 400);
+    } else {
+      const reply = await session.bot('네이버 등록용 엑셀을 줘.', [
+        ['read_invoice', { runId }], ['get_invoice_file', { runId, mode: 'export' }], result => {
+          assert.equal(result.ok, false);
+          assert.equal(result.attached, undefined);
+          return '네이버 등록 상태를 다시 확인해 주세요.';
+        },
+      ]);
+      assert.equal(reply.files?.length || 0, 0);
+    }
     assert.deepEqual(session.queried, [productOrderIds]);
     fail = false;
     if (source === 'web') {
@@ -173,7 +184,7 @@ test('테스트12 네이버 전체 조회 실패에도 웹·봇에서 엑셀을 
       assert.equal(result.summary.succeeded, 1);
     } else {
       await session.bot('오늘 로젠 송장 작업의 네이버 조회를 다시 해줘.', [
-        ['check_invoice_registration', { date: days.d }], result => {
+        ['check_invoice_registration', { runId: null, date: days.d }], result => {
           assert.equal(result.ok, true);
           assert.deepEqual(result.runIds, [runId]);
           assert.equal(result.summary.succeeded, 1);
@@ -183,7 +194,8 @@ test('테스트12 네이버 전체 조회 실패에도 웹·봇에서 엑셀을 
     }
     const verified = await session.read(`${invoices}/${runId}`);
     assert.ok(verified.items.every(item => item.registrationState === 'pending' && item.statusFresh));
-    assert.deepEqual(formatNumbers(await download(session, source, runId)), expected);
+    const archived = await download(session, source, runId);
+    assert.deepEqual(formatNumbers(archived), expected);
     assert.deepEqual(await download(session, source, runId, { mode: 'saved' }), archived);
     assert.deepEqual(session.queried, [productOrderIds, productOrderIds]);
   }

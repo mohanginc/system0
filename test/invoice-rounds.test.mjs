@@ -105,7 +105,13 @@ async function boot(t, orders, { persistent = false } = {}) {
     const response = await request(`/api/invoices/${detail.run.id}/items`, json('PATCH', { issueResolutions: issues.map(value => ({ key: value.key, note: '가상 담당자 확인' })) }));
     const result = await response.json(); assert.equal(response.status, 200, result.error); return result;
   };
-  const exportFile = async id => { const response = await request(`/api/invoices/${id}/export`); assert.equal(response.status, 200, await response.clone().text()); return Buffer.from(await response.arrayBuffer()); };
+  const exportFile = async id => {
+    const checked = await request(`/api/invoices/${id}/check`, { method: 'POST' });
+    assert.equal(checked.status, 200, await checked.clone().text());
+    const response = await request(`/api/invoices/${id}/export`);
+    assert.equal(response.status, 200, await response.clone().text());
+    return Buffer.from(await response.arrayBuffer());
+  };
   const day = async batchId => (await read(`/api/invoices/orders?batchIds=${encodeURIComponent(JSON.stringify([batchId]))}`)).orders;
   const sourceSnapshot = () => Object.fromEntries(['batches', 'sheets', 'source_files', 'rows', 'row_revisions'].map(table => [table,
     running.app.locals.db.prepare(`SELECT * FROM ${table} ORDER BY id`).all()]));
@@ -197,6 +203,7 @@ test('같은 출고의 원문 상품명만 다르고 검수명이 같으면 충�
     const first = { ...order('2026-11-07', 0), productName: '가상 원문 A', cleanedName: '가상 검수명' };
     const second = { ...first, productName: '가상 원문 B', cleanedName: conflicting ? '가상 다른 검수명' : first.cleanedName };
     const h = await boot(t, [first]);
+    h.state.detail = ids => ids.map(id => registeredOrder(h.all.get(id), { status: 'PAYED', trackingNumber: '', deliveryCompanyCode: '' }));
     await h.addSource([first], '가상_원문A.xlsx', '2026-11-07T00:00:00Z');
     await h.addSource([second], '가상_원문B.xlsx', '2026-11-09T00:00:00Z');
     const detail = await h.importInvoice([first], [first], '중복원문');
@@ -260,6 +267,7 @@ test('진짜 동일 출고 수취 정보 변경·원본 삭제는 이전 완료�
 test('구버전에서 검토 저장한 전체 근거 변경 경고도 현재 주문별로 다시 판단한다', async t => {
   const saturday = [order('2026-11-07', 0), order('2026-11-07', 1)], monday = order('2026-11-09', 0);
   const h = await boot(t, [...saturday, monday]);
+  h.state.detail = ids => ids.map(id => registeredOrder(h.all.get(id), { status: 'PAYED', trackingNumber: '', deliveryCompanyCode: '' }));
   const source = await h.addSource(saturday, '가상_토요일_저장본.xlsx', '2026-11-07T00:00:00Z');
   const run = await h.importInvoice([...saturday, monday], [...saturday, monday], '구버전', '2026-11-09T01:00:00Z');
   useLegacyContract(h.running.app.locals.db, run.run.id);

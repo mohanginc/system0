@@ -5,6 +5,7 @@ import { openDatabase } from '../lib/database.mjs';
 import { importFiles } from '../lib/excel.mjs';
 import * as invoices from '../lib/invoices.mjs';
 import { sourceFile, naverFile, courierFile, registeredOrder } from './fixtures/weekend-invoices.mjs';
+import { checkPendingInvoiceOrders } from './fixtures/invoice-precheck.mjs';
 
 const date = '2026-11-14', first = '001234567001', second = '001234567002';
 const order = (changes = {}) => ({ productOrderId: '202611140000000001', orderId: '202611140000000099',
@@ -24,9 +25,11 @@ function setup(t, count = 2, fields = {}) {
   return { db, base, products, start };
 }
 
-test('이전 첨부에만 있는 실물 송장도 수취정보를 복원해 재업로드의 거짓 courier_conflict를 만들지 않는다', t => {
+test('이전 첨부에만 있는 실물 송장도 수취정보를 복원해 재업로드의 거짓 courier_conflict를 만들지 않는다', async t => {
   const { db, base, start } = setup(t);
-  const previous = start([base]), original = invoices.exportInvoices(db, previous.run.id);
+  const previous = start([base]);
+  await checkPendingInvoiceOrders(db, previous.run.id);
+  const original = invoices.exportInvoices(db, previous.run.id);
   const next = start([order({ trackingNumber: second, round: 2, printedAt: '2026-11-14T15:00:00+09:00' })], '오후.xlsx');
   assert.equal(next.items[0].physicalShipments.length, 2);
   assert.ok(!next.issues.some(issue => issue.kind === 'courier_conflict'), '같은 수취정보의 과거 송장을 빈 문자열로 비교하지 않습니다.');
@@ -64,9 +67,11 @@ test('차수가 다르더라도 여러 유효 송장은 명시 검토 전 첫 �
   assert.deepEqual(view.trackingReview.groups[0].itemIds, detail.items.map(item => item.id));
 });
 
-test('직원 교체 선택은 연결된 모든 상품주문에 반영하고 옛 송장과 생성 파일을 보존한다', t => {
+test('직원 교체 선택은 연결된 모든 상품주문에 반영하고 옛 송장과 생성 파일을 보존한다', async t => {
   const { db, base, start } = setup(t);
-  const old = start([base]), bytes = invoices.exportInvoices(db, old.run.id).buffer;
+  const old = start([base]);
+  await checkPendingInvoiceOrders(db, old.run.id);
+  const bytes = invoices.exportInvoices(db, old.run.id).buffer;
   const next = start([order({ trackingNumber: second, round: 2, printedAt: '2026-11-14T15:00:00+09:00' })], '나중 송장.xlsx');
   const view = invoices.invoiceView(db, next.run.id), group = view.trackingReview.groups[0];
   assert.equal(group.replacementTrackingNumber, second); assert.equal(group.replacementEligible, true);
@@ -76,6 +81,7 @@ test('직원 교체 선택은 연결된 모든 상품주문에 반영하고 옛 
   assert.ok(updated.items.every(item => item.physicalShipments.find(parcel => parcel.trackingNumber === first).valid === false));
   assert.ok(updated.items.every(item => item.physicalShipments.find(parcel => parcel.trackingNumber === first).replacedBy === second));
   assert.equal(updated.trackingReview.pendingCount, 0);
+  await checkPendingInvoiceOrders(db, next.run.id);
   assert.deepEqual(readRows(invoices.exportInvoices(db, next.run.id).buffer).map(row => row[3]), [second, second]);
   assert.deepEqual(invoices.downloadInvoices(db, old.run.id).buffer, bytes);
 });
@@ -125,7 +131,7 @@ test('직원 교체 후 네이버 파일만 바뀌면 B-only 송장의 과거 �
   }
 });
 
-test('택배 두 원본의 동일한 마스킹 수취정보는 확정된 주문ID 근거와 함께 사용하며 네이버 원문과 같다고 단정하지 않는다', t => {
+test('택배 두 원본의 동일한 마스킹 수취정보는 확정된 주문ID 근거와 함께 사용하며 네이버 원문과 같다고 단정하지 않는다', async t => {
   const { db, start } = setup(t), masked = { phone: '010-****-0000', address: '가상시 테스트로 ** (축약건물, ***)' };
   start([order({ ...masked, printedAt: '15:00:00' })]);
   const next = start([order({ ...masked, trackingNumber: second, round: 2, printedAt: '10:00:00' })], '마스킹 정정.xlsx');
@@ -135,6 +141,7 @@ test('택배 두 원본의 동일한 마스킹 수취정보는 확정된 주문I
   const result = invoices.applyInvoiceTrackingReview(db, next.run.id, { expectedVersion: view.viewVersion,
     choices: [{ key: group.key, trackingNumber: second, mode: 'replace' }], actor: 'web' });
   assert.ok(result.items.every(item => item.trackingNumber === second && item.decision === 'include'));
+  await checkPendingInvoiceOrders(db, next.run.id);
   assert.ok(readRows(invoices.exportInvoices(db, next.run.id).buffer).every(row => row[3] === second));
   assert.equal(result.items[0].phone, order().phone);
   assert.equal(result.items[0].physicalShipments[0].phone, masked.phone);
@@ -168,7 +175,7 @@ test('안심번호 마스킹과 도 축약 기본주소는 공개부분을 대�
   assert.equal(result.items[0].trackingSelection.recipientCheck, 'unchanged_masked_courier');
 });
 
-test('분할 확인은 모든 상자를 유지하고 대표 선택을 전체 상품에 적용하며 기존 생성본을 덮어쓰지 않는다', t => {
+test('분할 확인은 모든 상자를 유지하고 대표 선택을 전체 상품에 적용하며 기존 생성본을 덮어쓰지 않는다', async t => {
   const { db, base, start } = setup(t);
   const next = start([base, order({ trackingNumber: second, round: 2 })]);
   let view = invoices.invoiceView(db, next.run.id), group = view.trackingReview.groups[0];
@@ -177,11 +184,13 @@ test('분할 확인은 모든 상자를 유지하고 대표 선택을 전체 상
     choices: [{ key: group.key, trackingNumber: first, mode: 'split' }], actor: 'web' });
   assert.equal(view.trackingReview.pendingCount, 0);
   assert.ok(view.items.every(item => item.physicalShipments.every(parcel => parcel.valid === true)));
+  await checkPendingInvoiceOrders(db, next.run.id);
   const bytes = invoices.exportInvoices(db, next.run.id).buffer;
   group = view.trackingReview.groups[0]; view = invoices.invoiceView(db, next.run.id);
   const updated = invoices.applyInvoiceTrackingReview(db, next.run.id, { expectedVersion: view.viewVersion,
     choices: [{ key: group.key, trackingNumber: second, mode: 'replace' }] });
   assert.deepEqual(invoices.downloadInvoices(db, next.run.id).buffer, bytes);
+  await checkPendingInvoiceOrders(db, next.run.id);
   const rebuild = invoices.downloadInvoices(db, next.run.id, { rebuild: true });
   assert.ok(readRows(rebuild.buffer).every(row => row[3] === second));
   assert.deepEqual(invoices.downloadInvoices(db, next.run.id).buffer, bytes);
@@ -223,7 +232,9 @@ test('같은 출고의 등록 완료 후 대표 송장을 정정하면 여러 �
   const { db, base, products, start } = setup(t), next = start([base, order({ trackingNumber: second, round: 2 })]);
   const choose = (view, trackingNumber) => invoices.applyInvoiceTrackingReview(db, view.run.id, { expectedVersion: view.viewVersion,
     choices: [{ key: view.trackingReview.groups[0].key, trackingNumber, mode: 'split' }], actor: 'web' });
-  const selected = choose(invoices.invoiceView(db, next.run.id), first), file = invoices.exportInvoices(db, selected.run.id).buffer;
+  const selected = choose(invoices.invoiceView(db, next.run.id), first);
+  await checkPendingInvoiceOrders(db, selected.run.id);
+  const file = invoices.exportInvoices(db, selected.run.id).buffer;
   await invoices.refreshInvoiceStatus(db, next.run.id, { queryProductOrders: async () => products.map(product => registeredOrder(product)) });
   const before = invoices.invoiceView(db, next.run.id);
   assert.ok(before.items.every(item => item.registrationState === 'complete'));
@@ -231,7 +242,10 @@ test('같은 출고의 등록 완료 후 대표 송장을 정정하면 여러 �
   assert.ok(corrected.items.every(item => item.trackingNumber === second && item.registrationRecheck && !item.statusFresh));
   assert.ok(corrected.items.every(item => item.naverRegistration.trackingNumber === first && !item.naverRegistration.fresh));
   assert.ok(corrected.items.every(item => item.physicalShipments.every(parcel => parcel.valid === true)));
-  assert.equal(corrected.fileActions.create, false); assert.equal(corrected.fileActions.rebuild, false);
+  assert.equal(corrected.fileActions.saved, true);
+  assert.equal(corrected.fileActions.pendingCount, 0);
+  assert.equal(corrected.fileActions.rebuild, false);
+  assert.throws(() => invoices.exportInvoices(db, next.run.id), /확인|경고/);
   assert.deepEqual(invoices.downloadInvoices(db, next.run.id).buffer, file);
   assert.equal(choose(corrected, second).viewVersion, corrected.viewVersion, '동일 선택을 재전송하면 조회나 이력을 초기화하지 않습니다.');
   await invoices.refreshInvoiceStatus(db, next.run.id, { queryProductOrders: async () => products.map(product => registeredOrder(product, { trackingNumber: second })) });
@@ -240,7 +254,7 @@ test('같은 출고의 등록 완료 후 대표 송장을 정정하면 여러 �
   assert.deepEqual(invoices.downloadInvoices(db, next.run.id).buffer, file);
 });
 
-test('여러 안전한 출고 묶음의 일괄 교체는 각 주문의 상품과 번호만 함께 변경한다', t => {
+test('여러 안전한 출고 묶음의 일괄 교체는 각 주문의 상품과 번호만 함께 변경한다', async t => {
   const db = openDatabase(':memory:'); t.after(() => db.close());
   const originals = [order(), order({ internalId: 'mock-shipment-2', orderId: '202611140000000199',
     productOrderId: '202611140000000101', trackingNumber: '001234567101' })];
@@ -254,6 +268,7 @@ test('여러 안전한 출고 묶음의 일괄 교체는 각 주문의 상품과
   const result = invoices.applyInvoiceTrackingReview(db, view.run.id, { expectedVersion: view.viewVersion,
     choices: view.trackingReview.groups.map(group => ({ key: group.key, trackingNumber: group.replacementTrackingNumber, mode: 'replace' })), actor: 'web' });
   assert.equal(result.trackingReview.pendingCount, 0);
+  await checkPendingInvoiceOrders(db, view.run.id);
   assert.deepEqual(readRows(invoices.exportInvoices(db, view.run.id).buffer).map(row => [row[0], row[3]]),
     corrected.map(row => [row.productOrderId, row.trackingNumber]));
   assert.equal(db.prepare('SELECT count(*) AS n FROM invoice_revisions WHERE item_id IN (?, ?)').get(...result.items.map(item => item.id)).n, 2);

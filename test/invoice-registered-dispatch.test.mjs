@@ -41,6 +41,18 @@ const order = (suffix, productName, parent = orderId) => ({
   sourcePayload: { content: { order: { orderId: parent }, productOrder: { shippingAddress } } },
 });
 
+function pendingNaverOrders(products) {
+  return async ids => products.filter(item => ids.includes(item.productOrderId)).map(item => ({
+    productOrderId: item.productOrderId, orderId: item.orderId, recipient, phone,
+    address: baseAddress, detailAddress: item.sourcePayload?.content?.productOrder?.shippingAddress?.detailedAddress ?? '',
+    status: 'PAYED', remainQuantity: item.quantity, deliveryCompanyCode: '', trackingNumber: '',
+  }));
+}
+
+async function checkNaver(request, route) {
+  return JSON.parse(await responseBytes(await request(route + '/check', { method: 'POST' }), 200));
+}
+
 function naverWorkbook(products) {
   return file('네이버 발송대기.xlsx', [
     ['상품주문번호', '주문번호', '상품명', '수량', '수취인명', '수취인연락처1', '통합배송지', '주문상태'],
@@ -74,11 +86,11 @@ async function uploadFiles(request, date, naverFile, courierFile, naverPassword 
   return JSON.parse(await responseBytes(await request('/api/invoices/import', { method: 'POST', body }), 201));
 }
 
-test('로젠 파일만으로 네이버 조회 없이 엑셀을 만들고 확인된 등록·취소는 후속 파일에서 뺀다', async t => {
+test('로젠 단독 매칭은 확인된 네이버 미등록만 새 엑셀에 담고 조회 실패에도 보관본을 보존한다', async t => {
   const firstDay = '2026-12-03', nextDay = '2026-12-04', sourceDate = '2026-12-05';
   const timeOn = day => Date.parse(day + 'T02:00:00.000Z');
   t.mock.timers.enable({ apis: ['Date'], now: timeOn(firstDay) });
-  const products = Array.from({ length: 5 }, (_, index) => order(index + 1, '가상 이월 상품 ' + (index + 1), String(2026120300001000 + index)));
+  const products = Array.from({ length: 10 }, (_, index) => order(index + 1, '가상 이월 상품 ' + (index + 1), String(2026120300001000 + index)));
   const issued = [], queried = [];
   let incoming = [], explicitLookup = false, failLookup = false;
   const naver = { listNewOrders: async () => ({ orders: incoming }), async queryProductOrders(ids, options) {
@@ -86,9 +98,12 @@ test('로젠 파일만으로 네이버 조회 없이 엑셀을 만들고 확인�
     if (failLookup) throw new Error('가상 네이버 조회 실패');
     return products.flatMap((product, index) => !ids.includes(product.productOrderId) || explicitLookup && index === 3 ? [] : [{
       productOrderId: product.productOrderId, orderId: product.orderId, recipient, phone, address: baseAddress, detailAddress: detailedAddress,
-      status: explicitLookup ? ['PAYED', 'DELIVERING', 'CANCELED', '', 'PAYED'][index] : 'PAYED',
+      status: explicitLookup ? ['PAYED', 'DELIVERING', 'CANCELED', '', 'PAYED', 'DELIVERING', 'DELIVERING', 'RETURNED', 'DELIVERING', 'PAYED'][index] : 'PAYED',
       remainQuantity: explicitLookup && index === 2 ? 0 : 1,
-      deliveryCompanyCode: explicitLookup && index === 1 ? 'KGB' : '', trackingNumber: explicitLookup && index === 1 ? issued[1][0] : '',
+      deliveryCompanyCode: explicitLookup ? ({ 1: 'KGB', 5: 'KGB', 6: 'CJGLS' }[index] || '') : '',
+      trackingNumber: explicitLookup ? ({ 1: issued[1][0], 5: '45687500998', 6: issued[6][0] }[index] || '') : '',
+      ...(explicitLookup && index === 8 ? { claimType: 'RETURN', claimStatus: 'RETURN_REQUEST', address: '', recipient: '' } : {}),
+      ...(explicitLookup && index === 9 ? { claimType: 'CANCEL', claimStatus: 'CANCEL_REQUEST' } : {}),
     }]);
   } };
   const { request } = await boot(t, naver);
@@ -109,10 +124,10 @@ test('로젠 파일만으로 네이버 조회 없이 엑셀을 만들고 확인�
   const matched = await uploadFiles(request, sourceDate, null, courier);
   assert.equal(matched.run.targetSource, 'collected_orders');
   assert.deepEqual(matched.files.map(({ kind }) => kind), ['courier']);
-  assert.deepEqual(matched.items.map(item => item.sourceDate), [...Array(4).fill(firstDay), nextDay]);
+  assert.deepEqual(matched.items.map(item => item.sourceDate), [...Array(4).fill(firstDay), ...Array(6).fill(nextDay)]);
   assert.ok(matched.items.every(item => item.registrationState === 'unchecked' && !item.statusFresh));
-  assert.equal(matched.fileActions.create, true);
-  assert.equal(matched.fileActions.pendingCount, products.length);
+  assert.equal(matched.fileActions.create, false);
+  assert.equal(matched.fileActions.pendingCount, 0);
   assert.deepEqual(queried, []);
   assert.equal(matched.unmatchedCouriers.length, 1);
   assert.ok(matched.run.rematchAvailable);
@@ -121,48 +136,50 @@ test('로젠 파일만으로 네이버 조회 없이 엑셀을 만들고 확인�
   const savedOriginal = await read(url + '/rematch', json('POST', {}), 201);
   assert.equal(savedOriginal.run.id, matched.run.id);
   assert.ok(savedOriginal.items.every(item => item.registrationState === 'unchecked'));
-  const download = async view => responseBytes(await request(url + '/file',
-    json('POST', { mode: 'export', expectedVersion: view.viewVersion })), 200);
+  const download = async (view, status = 200, mode = 'export') => responseBytes(await request(url + '/file',
+    json('POST', { mode, expectedVersion: view.viewVersion })), status);
   const expectedRows = indexes => indexes.map(index => [products[index].productOrderId, issued[index][0]]);
   const productRows = bytes => workbookRows(Buffer.from(bytes)).slice(1).map(row => [row[0], row[3]]);
-  const firstWorkbook = await download(savedOriginal);
-  assert.deepEqual(productRows(firstWorkbook), expectedRows([0, 1, 2, 3, 4]));
-  const afterDownload = await read(url);
-  assert.ok(afterDownload.items.every(item => item.registrationState === 'unchecked' && !item.statusFresh));
-  const selected = await read(url + '/additional-files', json('POST', { expectedVersion: afterDownload.viewVersion,
+  await download(savedOriginal, 400);
+  const unchecked = await read(url + '/additional-files', json('POST', { expectedVersion: savedOriginal.viewVersion,
     productOrderIds: [products[3].productOrderId], mode: 'pending' }));
-  assert.deepEqual(productRows(await responseBytes(await request(url + '/additional-files/' + selected.file.id), 200)), expectedRows([3]));
+  assert.equal(unchecked.file, null);
+  assert.deepEqual(unchecked.included, []);
+  const preview = await read(url + '/additional-files', json('POST', { expectedVersion: savedOriginal.viewVersion,
+    productOrderIds: null, mode: 'all', validateOnly: true }));
+  assert.deepEqual(preview.included.map(item => item.productOrderId), products.map(item => item.productOrderId));
   assert.deepEqual(queried, []);
+  const allPending = await read(url + '/check', json('POST', {}));
+  assert.ok(allPending.items.every(item => item.registrationPrecheck === 'pending'));
+  const firstWorkbook = await download(allPending);
+  assert.deepEqual(productRows(firstWorkbook), expectedRows(products.map((_, index) => index)));
 
   explicitLookup = true;
   const result = await read(url + '/check', json('POST', {}));
-  assert.deepEqual(result.items.map(item => item.registrationState), ['pending', 'complete', 'conflict', 'unchecked', 'pending']);
+  assert.deepEqual(result.items.map(item => item.registrationPrecheck),
+    ['pending', 'complete', 'conflict', 'failed', 'pending', 'conflict', 'conflict', 'conflict', 'conflict', 'conflict']);
   assert.ok(result.items[2].registrationProblems.includes('claim'));
+  assert.deepEqual([2, 7, 8, 9].map(index => result.items[index].naverRegistration.channelStatus.label),
+    ['취소 완료', '반품 완료', '반품 요청', '취소 요청']);
   assert.match(result.items[3].registrationNote, /응답/);
-  assert.deepEqual(queried, [{ ids: products.map(item => item.productOrderId), options: { allowMissing: true } }]);
-  assert.equal(result.fileActions.pendingCount, 3);
-  const managed = await read('/api/order-intake?view=management&workDate=' + nextDay);
-  const lastOrder = managed.orders.find(item => item.productOrderId === products.at(-1).productOrderId);
-  const cancellation = `/api/order-intake/orders/${lastOrder.id}/cancellation`;
-  const { order: canceledOrder } = await read(cancellation, json('PATCH', { expected: lastOrder.reviewVersion, canceled: true }));
-  const held = await read(url);
-  assert.equal(held.fileActions.pendingCount, 2);
-  assert.ok(held.issues.some(issue => issue.kind === 'dispatch_on_hold' && issue.productOrderId === lastOrder.productOrderId));
-  await read(cancellation, json('PATCH', { expected: canceledOrder.reviewVersion, canceled: false }));
+  assert.deepEqual(queried.at(-1), { ids: products.map(item => item.productOrderId), options: { allowMissing: true } });
+  assert.equal(result.fileActions.pendingCount, 2);
+  await download(allPending, 409);
+  const selected = await read(url + '/additional-files', json('POST', { expectedVersion: result.viewVersion,
+    productOrderIds: [products[3].productOrderId, products[4].productOrderId], mode: 'pending' }));
+  assert.deepEqual(productRows(await responseBytes(await request(url + '/additional-files/' + selected.file.id), 200)), expectedRows([4]));
   const [header, ...rows] = workbookRows(await download(await read(url)));
   assert.deepEqual(header, ['상품주문번호', '배송방법', '택배사', '송장번호']);
-  assert.deepEqual(rows.map(row => [row[0], row[3]]), expectedRows([0, 3, 4]));
+  assert.deepEqual(rows.map(row => [row[0], row[3]]), expectedRows([0, 4]));
 
   failLookup = true;
   await read(url + '/check', json('POST', {}), 400);
   const failed = await read(url);
   assert.match(failed.run.targetStatusError, /조회하지 못했습니다/);
-  assert.equal(failed.fileActions.create, true);
   assert.equal(failed.fileActions.saved, true);
-  assert.deepEqual(productRows(await download(failed)), expectedRows([0, 3, 4]));
-  const preview = await read(url + '/additional-files', json('POST', { expectedVersion: failed.viewVersion, productOrderIds: null, mode: 'all', validateOnly: true }));
-  assert.deepEqual(preview.included.map(item => item.productOrderId), [0, 1, 3, 4].map(index => products[index].productOrderId));
-  assert.equal(queried.length, 2);
+  assert.equal(failed.fileActions.pendingCount, 0);
+  await download(failed, 400);
+  assert.equal(queried.length, 3);
   assert.deepEqual(await responseBytes(await request(url + '/download'), 200), firstWorkbook);
 });
 
@@ -256,6 +273,10 @@ test('배송지 확인은 엑셀에 반영하고 네이버 송장 일치는 주�
   assert.match(reply.content, /배송지.*확인/);
   view = await read(url);
   assert.equal(itemFor(discord).decision, 'include');
+  assert.equal(itemFor(discord).registrationPrecheck, 'unchecked');
+  assert.equal(itemFor(web).registrationPrecheck, 'unchecked');
+  assert.equal(view.fileActions.pendingCount, 1);
+  view = await read(url + '/check', json('POST', {}));
   const additional = await read(url + '/additional-files', json('POST', {
     expectedVersion: view.viewVersion, mode: 'pending',
     productOrderIds: [web, discord, manual, scheduled].map(item => item.productOrderId),
@@ -421,7 +442,7 @@ async function prepare(t, { sameParent = true, priorFailure = false, checkCancel
     order(2, '방수커버', sameParent ? orderId : '2026112712347000'), order(3, '예비커버')];
   const naver = {
     listNewOrders: async () => ({ orders: [pillow, cover, extra] }),
-    queryProductOrders: async () => [],
+    queryProductOrders: pendingNaverOrders([pillow, cover, extra]),
   };
   const { db, request } = await boot(t, naver);
 
@@ -439,6 +460,7 @@ async function prepare(t, { sameParent = true, priorFailure = false, checkCancel
     orderItemIds: [byProduct.get(extra.productOrderId), coupangUpload.orders.find(item => item.provider === 'coupang').id] });
 
   const legacy = order(4, '기존 출고 쿠션', legacyOrderId);
+  naver.queryProductOrders = pendingNaverOrders([pillow, cover, extra, legacy]);
   const saved = importFiles(db, [file('상품명 정리 주문.xlsx', [
     ['원상품명', '주문번호', '체결번호', '송화주', '전화번호', '주소', '수량', '쇼핑몰'],
     [legacy.productName, legacyRef, legacyOrderId, recipient, phone, address, 1, '네이버'],
@@ -485,9 +507,11 @@ async function prepare(t, { sameParent = true, priorFailure = false, checkCancel
   const preserved = ['order_intake_snapshots', 'order_dispatch_boxes', 'order_dispatch_items', 'order_dispatch_cancellations', 'rows', 'source_files'];
   const snapshot = () => preserved.map(table => db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all());
   const beforeImport = snapshot();
-  const imported = await upload(), route = '/api/invoices/' + imported.run.id;
+  let imported = await upload();
+  const route = '/api/invoices/' + imported.run.id;
   assert.deepEqual(snapshot(), beforeImport);
   if (checkCancellation) {
+    imported = await checkNaver(request, route);
     // The printed carrier file and matched draft already exist when confirmation arrives.
     const [from, to] = shippingDayRange(date);
     const result = await checkDispatchCancellations(db, from, to, { queryProductOrders: async () =>
@@ -512,7 +536,7 @@ test('같은 날 출고 등록 상자와 상품명 정리 작업을 함께 매�
   assert.deepEqual(products.map(product => imported.items.find(item => item.productOrderId === product.productOrderId).trackingNumber), expected);
   assert.deepEqual(imported.unmatchedCouriers.map(parcel => [parcel.trackingNumber, parcel.state, parcel.providers]),
     [[coupangTracking, 'unsupported_mall', ['coupang']]]);
-  const view = JSON.parse(await responseBytes(await request(route), 200));
+  const view = await checkNaver(request, route);
   const download = await request(route + '/file', { method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ mode: 'auto', expectedVersion: view.viewVersion }) });
   const excel = workbookRows(await responseBytes(download, 200));
@@ -543,14 +567,14 @@ test('매칭 뒤 취소 확인된 출고 상자는 이미 연결한 송장 엑�
   const canceled = view.items.find(item => item.productOrderId === products[2].productOrderId);
   assert.ok(view.issues.some(issue => issue.blocking && /취소/.test(issue.message)
     && (issue.productOrderId === canceled.productOrderId || issue.internalId === canceled.internalId)));
-  const download = await downloadFrom(view);
-  assert.equal(download.status, 400);
+  const remaining = workbookRows(await responseBytes(await downloadFrom(view), 200)).slice(1).map(row => row[0]);
+  assert.deepEqual(remaining.sort(), products.filter(item => item !== products[2]).map(item => item.productOrderId).sort());
   unchanged();
 });
 
 test('한 상품주문의 등록 상자 두 개는 첫 송장을 대표로 쓰고 실물 송장을 모두 보존한다', async t => {
   const product = { ...order(5, '두 개 주문한 쿠션'), quantity: 2 };
-  const naver = { listNewOrders: async () => ({ orders: [product] }), queryProductOrders: async () => [] };
+  const naver = { listNewOrders: async () => ({ orders: [product] }), queryProductOrders: pendingNaverOrders([product]) };
   const { db, request } = await boot(t, naver);
   await collectOrderIntake(db, { naver });
   const initial = getOrderPacking(db);
@@ -575,11 +599,12 @@ test('한 상품주문의 등록 상자 두 개는 첫 송장을 대표로 쓰�
 
   const imported = await upload(issued);
   assert.equal(imported.trackingReview.pendingCount, 0);
-  assert.equal(imported.fileActions.create, true);
+  assert.equal(imported.fileActions.create, false);
   assert.equal(imported.items[0].trackingNumber, trackingNumbers[0]);
   assert.deepEqual(imported.items[0].physicalShipments.map(parcel => [parcel.trackingNumber, parcel.valid]).sort(),
     trackingNumbers.map(number => [number, true]));
-  const excel = workbookRows(await responseBytes(await action(imported, '/file', { mode: 'auto' }), 200));
+  const ready = await checkNaver(request, '/api/invoices/' + imported.run.id);
+  const excel = workbookRows(await responseBytes(await action(ready, '/file', { mode: 'auto' }), 200));
   assert.deepEqual(excel.slice(1).map(row => [row[0], row[3]]), [[product.productOrderId, trackingNumbers[0]]]);
 
   naver.queryProductOrders = async () => [{ productOrderId: product.productOrderId, orderId: product.orderId,
@@ -643,10 +668,11 @@ test('혼합 포장은 합포장 상자와 단독 상자의 실물 송장 및 �
     assert.deepEqual(matched.items.find(item => item.productOrderId === cover.productOrderId).physicalShipments
       .map(parcel => [parcel.trackingNumber, parcel.valid]).sort(), [[aNumber, true], [bNumber, true]]);
     assert.deepEqual(queries, []);
-    const archive = await responseBytes(await request(route + '/file', json('POST', { mode: 'auto', expectedVersion: matched.viewVersion })), 200);
+    const ready = await checkNaver(request, route);
+    const archive = await responseBytes(await request(route + '/file', json('POST', { mode: 'auto', expectedVersion: ready.viewVersion })), 200);
     assert.deepEqual(workbookRows(archive).slice(1).map(row => [row[0], row[3]]),
       [[pillow.productOrderId, aNumber], [cover.productOrderId, bNumber]]);
-    assert.deepEqual(queries, []);
+    assert.deepEqual(queries, [products.map(item => item.productOrderId).sort()]);
 
     remote.set(pillow.productOrderId, aNumber);
     remote.set(cover.productOrderId, aNumber);
@@ -711,6 +737,11 @@ test('이미 완료한 상자의 새 로젠 송장은 다시 확인하며 기존
     [reprint, ref, 1, original, 2, '16:05:00', recipient, phone, address],
   ]));
   assert.equal(updated.items[0].trackingNumber, reprint);
+  assert.equal(updated.items[0].registrationPrecheck, 'unchecked');
+  assert.equal(updated.fileActions.pendingCount, 0);
+  await responseBytes(await request(`/api/invoices/${updated.run.id}/file`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ mode: 'export', expectedVersion: updated.viewVersion }),
+  }), 400);
   assert.deepEqual(updated.items[0].physicalShipments.map(parcel => [parcel.trackingNumber, parcel.valid, parcel.replacedBy]).sort(),
     [[original, false, reprint], [reprint, true, null]]);
   assert.deepEqual(await checkBox().then(value => [value.status, value.completed]), ['conflict', false]);
@@ -1006,7 +1037,9 @@ test('20상자 중 등록 일치 18상자를 완료하고 남은 네이버·쿠�
   assert.deepEqual(done.fulfillment.groups, []);
   assert.equal((await board(workDate)).fulfillment.completedBoxCount, 20);
   naver.queryProductOrders = async () => [];
-  await read(`/api/invoices/${run.run.id}/check`, 400, 'POST', {});
+  const missing = await read(`/api/invoices/${run.run.id}/check`, 200, 'POST', {});
+  assert.equal(missing.fileActions.pendingCount, 0);
+  assert.ok(missing.items.every(item => item.registrationPrecheck === 'failed'));
   assert.equal((await board(later)).fulfillment.totalBoxCount, 0);
   assert.equal((await board(workDate)).fulfillment.completedBoxCount, 20);
   const [, reference, receiver] = issued[19];
@@ -1018,7 +1051,7 @@ test('20상자 중 등록 일치 18상자를 완료하고 남은 네이버·쿠�
 test('배송지가 다른 분리 상자는 각 송장을 검증하고 파일에서 먼저 나온 송장을 대표로 쓴다', async t => {
   const product = { ...order(9, '가상 네이버 09'), quantity: 2 };
   Object.assign(product.sourcePayload.content.productOrder, { remainQuantity: 2, remainProductAmount: 18000 });
-  const naver = { listNewOrders: async () => ({ orders: [product] }), queryProductOrders: async () => [] };
+  const naver = { listNewOrders: async () => ({ orders: [product] }), queryProductOrders: pendingNaverOrders([product]) };
   const { request } = await boot(t, naver);
   const json = (method, data) => ({ method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) });
   const read = async (path, options, status = 200) => JSON.parse(await responseBytes(await request(path, options), status));
@@ -1075,13 +1108,14 @@ test('배송지가 다른 분리 상자는 각 송장을 검증하고 파일에�
   const imported = await upload(labels);
   const [representative] = labels[0];
   assert.equal(imported.trackingReview.pendingCount, 0);
-  assert.equal(imported.fileActions.create, true);
+  assert.equal(imported.fileActions.create, false);
   assert.equal(imported.items[0].trackingNumber, representative);
   const invoicePath = '/api/invoices/' + imported.run.id;
   assert.deepEqual(imported.items[0].physicalShipments.map(parcel => [parcel.trackingNumber, parcel.valid]).sort(),
     trackingNumbers.map(number => [number, true]));
+  const ready = await checkNaver(request, invoicePath);
   const excel = workbookRows(await responseBytes(await request(invoicePath + '/file',
-    json('POST', { expectedVersion: imported.viewVersion, mode: 'auto' })), 200));
+    json('POST', { expectedVersion: ready.viewVersion, mode: 'auto' })), 200));
   assert.deepEqual(excel.slice(1).map(row => [row[0], row[3]]), [[product.productOrderId, representative]]);
 
   const mismatch = await upload(labels.map((label, index) => [...label.slice(0, 2), ...labels[1 - index].slice(2)]));
@@ -1097,7 +1131,7 @@ test('가상 주문 수집부터 네이버 송장 엑셀까지 합배송·분리
   const extra = order(33, '가상 취소 주문', '2026112712345033');
   extra.sourcePayload.content.productOrder.shippingAddress = { name: recipient, tel1: phone, baseAddress, zipCode: '01234' };
   const products = [...combined, split, extra];
-  const naver = { listNewOrders: async () => ({ orders: products }), queryProductOrders: async () => [] };
+  const naver = { listNewOrders: async () => ({ orders: products }), queryProductOrders: pendingNaverOrders(products) };
   const { request } = await boot(t, naver);
   const base = '/api/order-intake', packingPath = base + '/packing';
   const json = (method, value) => ({ method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(value) });
@@ -1158,8 +1192,11 @@ test('가상 주문 수집부터 네이버 송장 엑셀까지 합배송·분리
     [[splitRows[0]['주문번호'], laterNumber, true], [splitRows[1]['주문번호'], firstNumber, true]]);
   assert.equal(splitItem.trackingNumber, firstNumber);
   const rows = bytes => workbookRows(bytes).slice(1).map(row => [row[0], row[3]]);
-  const create = async view => responseBytes(await request(`/api/invoices/${view.run.id}/file`,
-    json('POST', { expectedVersion: view.viewVersion, mode: 'auto' })), 200);
+  const create = async view => {
+    const route = '/api/invoices/' + view.run.id;
+    const ready = await checkNaver(request, route);
+    return responseBytes(await request(route + '/file', json('POST', { expectedVersion: ready.viewVersion, mode: 'auto' })), 200);
+  };
   const expected = [...combined.map(item => [item.productOrderId, sharedNumber]), [split.productOrderId, firstNumber]];
   const archived = await create(imported);
   assert.deepEqual(rows(archived), expected);
@@ -1179,7 +1216,7 @@ test('가상 주문 수집부터 네이버 송장 엑셀까지 합배송·분리
 
 test('디스코드에서 27일 실패 작업을 다시 요청하면 보관 원본으로만 26건 엑셀을 만들고 기존 파일과 검토를 보존한다', async t => {
   const date = '2026-11-27', password = 'synthetic-naver-excel-password';
-  const requestText = '27일 실패한 송장 작업 다시 매칭해서 네이버 등록용 엑셀 만들어줘';
+  const requestText = '27일 실패한 송장 작업 다시 매칭하고 네이버 등록 상태를 확인해서 미등록 엑셀 만들어줘';
   const scope = { guildId: '111111111111111111', channelId: '222222222222222222', userId: '333333333333333333' };
   const config = { secret: 'registered-dispatch-test-key', guildId: scope.guildId, channelIds: [scope.channelId],
     userIds: [scope.userId], plainMessageChannelIds: [scope.channelId], publicOrigin: 'https://system0.example' };
@@ -1188,7 +1225,8 @@ test('디스코드에서 27일 실패 작업을 다시 요청하면 보관 원�
     return order(suffix, '가상 배송 상품 ' + suffix, '20261127123460' + suffix);
   });
   const labels = products.map((_, index) => [String(45670001001 + index), dispatchReference(date, index + 1)]);
-  const naver = { listNewOrders: async () => ({ orders: products }), queryProductOrders: async () => [] };
+  const archiveOrder = order(98, '보존할 기존 작업 상품', legacyOrderId);
+  const naver = { listNewOrders: async () => ({ orders: products }), queryProductOrders: pendingNaverOrders([...products, archiveOrder]) };
   let failedId, rematchedId, modelCalls = 0;
   const client = { responses: { create: async request => {
     modelCalls++;
@@ -1209,13 +1247,17 @@ test('디스코드에서 27일 실패 작업을 다시 요청하면 보관 원�
       const result = outputs[1];
       assert.equal(result.ok, true);
       assert.equal(result.sourceRunId, failedId);
-      assert.equal(result.fileActions.create, true);
+      assert.equal(result.fileActions.create, false);
       assert.notEqual(result.runId, failedId);
       rematchedId = result.runId;
+      name = 'check_invoice_registration'; args = { runId: rematchedId, date };
+    } else if (outputs.length === 3) {
+      assert.equal(outputs[2].ok, true);
+      assert.equal(outputs[2].fileActions.pendingCount, products.length);
       name = 'get_invoice_file'; args = { runId: rematchedId, mode: 'export' };
     } else {
-      assert.equal(outputs.length, 3);
-      assert.equal(outputs[2].attached, true);
+      assert.equal(outputs.length, 4);
+      assert.equal(outputs[3].attached, true);
       return { output: [], output_text: '저장된 두 원본으로 네이버 엑셀을 만들었습니다.' };
     }
     assert.ok(request.tools.some(tool => tool.name === name), '공용 업무 도구를 모델에 제공해야 합니다.');
@@ -1224,7 +1266,6 @@ test('디스코드에서 27일 실패 작업을 다시 요청하면 보관 원�
   } } };
   const { db, request, baseUrl } = await boot(t, naver, { client, discordConfig: config });
   const json = (method, data) => ({ method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) });
-  const archiveOrder = order(98, '보존할 기존 작업 상품', legacyOrderId);
   const legacy = importFiles(db, [file('상품명 정리 주문.xlsx', [
     ['원상품명', '주문번호', '체결번호', '송화주', '전화번호', '주소', '수량', '쇼핑몰'],
     [archiveOrder.productName, legacyRef, archiveOrder.orderId, recipient, phone, address, 1, '네이버'],
@@ -1232,7 +1273,8 @@ test('디스코드에서 27일 실패 작업을 다시 요청하면 보관 원�
   db.prepare('UPDATE batches SET created_at = ? WHERE id = ?').run('2026-11-26T01:00:00.000Z', legacy.batch.id);
   const archived = await uploadFiles(request, '2026-11-26', naverWorkbook([archiveOrder]), courierWorkbook([[legacyTracking, legacyRef]]));
   const archiveRoute = '/api/invoices/' + archived.run.id;
-  const archive = await responseBytes(await request(archiveRoute + '/file', json('POST', { mode: 'auto', expectedVersion: archived.viewVersion })), 200);
+  const archiveReady = await checkNaver(request, archiveRoute);
+  const archive = await responseBytes(await request(archiveRoute + '/file', json('POST', { mode: 'auto', expectedVersion: archiveReady.viewVersion })), 200);
   const beforeUpload = naverWorkbook(products);
   const encrypted = { ...beforeUpload, buffer: officeCrypto.encrypt(beforeUpload.buffer, { password }) };
   const failed = await uploadFiles(request, date, encrypted, courierWorkbook(labels), password);
@@ -1270,9 +1312,10 @@ test('디스코드에서 27일 실패 작업을 다시 요청하면 보관 원�
     return fetch(url, options);
   } });
   const result = await handle({ ...scope, id: '555555555555555555', botMessageId: '666666666666666666', kind: 'message', text: requestText });
-  assert.equal(modelCalls, 4, result.content);
+  assert.equal(modelCalls, 5, result.content);
   assert.equal(result.files?.length, 1, result.content);
   assert.ok(calls.some(call => call[0] === 'POST' && call[1] === failureRoute + '/rematch'));
+  assert.ok(calls.some(call => call[0] === 'POST' && call[1] === '/api/invoices/' + rematchedId + '/check'));
   assert.ok(!calls.some(call => call[1] === '/api/invoices/import'));
   const output = result.files[0].attachment;
   const excel = workbookRows(Buffer.from(output));

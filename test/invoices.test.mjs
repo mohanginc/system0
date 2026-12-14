@@ -10,6 +10,7 @@ import { importFiles } from '../lib/excel.mjs';
 import { CARRIERS, importInvoiceFiles, invoiceDetail, listInvoiceRuns, reviseInvoiceItems,
   exportInvoices, downloadInvoices, latestInvoice, refreshInvoiceStatus, shipmentInvoiceStates, invoiceOrderSources, listInvoiceDrafts, unlockNaverFiles,
   invoiceView, applyInvoiceTrackingReview } from '../lib/invoices.mjs';
+import { checkPendingInvoiceOrders } from './fixtures/invoice-precheck.mjs';
 
 const carrier = CARRIERS[0], pid = '202610210000000001', oid = '202610210000000099', internal = '000001', tracking = '45333933352';
 const recipient = '모의 수취인', telephone = '010-1111-2222', address = '서울 강남구 테헤란로 123 (역삼동) 101호';
@@ -56,7 +57,7 @@ function remote(item, overrides = {}) {
 }
 const query = rows => ({ queryProductOrders: async ids => { assert.deepEqual(ids, rows.map(row => row.productOrderId)); return rows; } });
 
-test('모든 날짜의 저장 출고와 여러 네이버 파일을 ID로 연결하고 합배송 상품ID·원본·기존 이력을 보존한다', t => {
+test('모든 날짜의 저장 출고와 여러 네이버 파일을 ID로 연결하고 합배송 상품ID·원본·기존 이력을 보존한다', async t => {
   const db = database(t), saved = seed(db, { batchDate: '2000-01-01T00:00:00Z' }), before = snapshot(db);
   const products = [product(), product({ productOrderId: '202610210000000002', name: '전용 방수 커버', quantity: 1 })];
   const detail = importInvoiceFiles(db, { naverFiles: [naverFile([products[0]], '첫 주문.xlsx'), naverFile([products[1]], '둘째 주문.xlsx')],
@@ -73,6 +74,7 @@ test('모든 날짜의 저장 출고와 여러 네이버 파일을 ID로 연결�
   assert.equal(detail.orders[0].source.batchCreatedAt, '2000-01-01T00:00:00Z');
   assert.ok(detail.items.every(item => item.registrationState === 'unchecked'));
   assert.equal(detail.files.length, 3);
+  await checkPendingInvoiceOrders(db, detail.run.id);
   const output = exportInvoices(db, detail.run.id);
   assert.deepEqual(workbookRows(output.buffer), [['상품주문번호', '배송방법', '택배사', '송장번호'],
     [pid, '택배,등기,소포', carrier.name, tracking], ['202610210000000002', '택배,등기,소포', carrier.name, tracking]]);
@@ -102,14 +104,17 @@ test('동일 파일 재업로드는 작업을 추가하지 않고 검토를 이�
   assert.equal(db.prepare('SELECT count(*) n FROM invoice_files').get().n, 4);
 });
 
-test('한국 등록일 범위·실제 날짜·명시적 택배사와 스토어 구분을 검증한다', t => {
+test('한국 등록일 범위·실제 날짜·명시적 택배사와 스토어 구분을 검증한다', async t => {
   const db = database(t); seed(db);
   assert.throws(() => start(db, undefined, undefined, { carrier: undefined }), /택배사/);
   assert.throws(() => start(db, undefined, undefined, { carrier: { code: 'KGB', name: '추측한 택배사' } }), /택배사/);
   assert.throws(() => start(db, undefined, undefined, { mall: 'unknown' }), /몰/);
   const first = start(db, undefined, undefined, { sourceDate: '2026-10-20' }), second = start(db, undefined, undefined, { store: '다른 스토어', sourceDate: '2026-10-21' });
   assert.notEqual(first.run.id, second.run.id);
-  exportInvoices(db, first.run.id); exportInvoices(db, second.run.id);
+  await checkPendingInvoiceOrders(db, first.run.id);
+  exportInvoices(db, first.run.id);
+  await checkPendingInvoiceOrders(db, second.run.id);
+  exportInvoices(db, second.run.id);
   db.prepare('UPDATE invoice_runs SET generated_at = ? WHERE id = ?').run('2026-10-20T14:59:59.999Z', first.run.id);
   db.prepare('UPDATE invoice_runs SET generated_at = ? WHERE id = ?').run('2026-10-20T15:00:00.000Z', second.run.id);
   assert.deepEqual(listInvoiceRuns(db, '2026-10-20').map(run => run.id), [first.run.id]);
@@ -122,9 +127,10 @@ test('한국 등록일 범위·실제 날짜·명시적 택배사와 스토어 �
   assert.equal(listInvoiceRuns(db, '2026-10-21').length, 52);
 });
 
-test('오늘 생성한 다른 처리일의 송장 작업을 날짜 이력과 최근 이력에서 한 번씩 열 수 있다', t => {
+test('오늘 생성한 다른 처리일의 송장 작업을 날짜 이력과 최근 이력에서 한 번씩 열 수 있다', async t => {
   const db = database(t); seed(db);
   const sunday = start(db, undefined, undefined, { sourceDate: '2026-12-13' });
+  await checkPendingInvoiceOrders(db, sunday.run.id);
   const file = exportInvoices(db, sunday.run.id);
   db.prepare('UPDATE invoice_runs SET generated_at = ? WHERE id = ?').run('2026-12-13T14:59:59.999Z', sunday.run.id);
   const archive = db.prepare(`INSERT INTO invoice_export_files (run_id, mode, product_order_ids_json, sha256, content, created_at)
@@ -149,7 +155,7 @@ test('오늘 생성한 다른 처리일의 송장 작업을 날짜 이력과 최
   assert.deepEqual(cards('2026-12-14').map(run => run.id), [sunday.run.id]);
 });
 
-test('빈·unsafe 번호는 연결하지 않고 미매칭을 취소로 단정하지 않으며 경고 확인 후 정상 항목만 내보낸다', t => {
+test('빈·unsafe 번호는 연결하지 않고 미매칭을 취소로 단정하지 않으며 경고 확인 후 정상 항목만 내보낸다', async t => {
   const db = database(t); seed(db);
   const detail = start(db, [product(), product({ productOrderId: Number.MAX_SAFE_INTEGER + 1 })],
     [parcel(), parcel({ internalId: '', trackingNumber: '45333933363' }), parcel({ internalId: 'unknown', trackingNumber: '45333933374' })]);
@@ -158,6 +164,7 @@ test('빈·unsafe 번호는 연결하지 않고 미매칭을 취소로 단정하
   assert.ok(detail.issues.some(issue => issue.kind === 'unmatched_courier'));
   assert.throws(() => exportInvoices(db, detail.run.id), /경고/);
   reviseInvoiceItems(db, detail.run.id, { issueResolutions: acknowledge(detail) });
+  await checkPendingInvoiceOrders(db, detail.run.id);
   assert.equal(workbookRows(exportInvoices(db, detail.run.id).buffer).length, 2);
 });
 
@@ -174,7 +181,7 @@ test('네이버 동일 상품ID 충돌·동일 내부번호 충돌은 보류하�
   assert.ok(badNaver.issues.some(issue => issue.kind === 'naver_conflict'));
 });
 
-test('직원이 분할 출고와 대표 번호를 확정하면 모든 실물 송장과 선택 이력을 보존한다', t => {
+test('직원이 분할 출고와 대표 번호를 확정하면 모든 실물 송장과 선택 이력을 보존한다', async t => {
   const db = database(t); seed(db);
   const detail = start(db, undefined, [parcel({ round: 2, trackingNumber: '45333933363' }), parcel({ round: 1 })]);
   assert.equal(detail.items[0].trackingNumber, tracking);
@@ -187,6 +194,7 @@ test('직원이 분할 출고와 대표 번호를 확정하면 모든 실물 송
     choices: [{ key: view.trackingReview.groups[0].key, trackingNumber: '45333933363', mode: 'split' }], actor: '담당자' });
   assert.equal(changed.items[0].trackingNumber, '45333933363');
   assert.equal(db.prepare('SELECT count(*) n FROM invoice_revisions').get().n, 1);
+  await checkPendingInvoiceOrders(db, detail.run.id);
   assert.equal(workbookRows(exportInvoices(db, detail.run.id).buffer)[1][3], '45333933363');
 });
 
@@ -203,6 +211,7 @@ test('단일 상품주문의 두 내부 출고가 수취 정보·서로 다른 �
   assert.equal(detail.items[0].trackingNumber, tracking);
   assert.equal(detail.items[0].sourceRows.length, 2);
   assert.deepEqual(new Set(detail.items[0].physicalShipments.map(item => item.internalId)), new Set([internal, '000002']));
+  await checkPendingInvoiceOrders(db, detail.run.id);
   assert.deepEqual(workbookRows(exportInvoices(db, detail.run.id).buffer), [
     ['상품주문번호', '배송방법', '택배사', '송장번호'], [pid, '택배,등기,소포', carrier.name, tracking],
   ]);
@@ -260,7 +269,7 @@ test('재발급은 원송장·출력 순서로 판단하고 과거 완료보다 
   assert.equal(workbookRows(exportInvoices(db, next.run.id).buffer)[1][3], '45333933363');
 });
 
-test('분할·재발급이 모호한 송장은 메모로 강제 포함하지 않고 보류 확인 후 정상 항목만 내보낸다', t => {
+test('분할·재발급이 모호한 송장은 메모로 강제 포함하지 않고 보류 확인 후 정상 항목만 내보낸다', async t => {
   const db = database(t); seed(db); seed(db, { id: '000002', orderId: '202610210000000088' });
   let detail = start(db, [product(), product({ productOrderId: '202610210000000002', orderId: '202610210000000088' })],
     [parcel(), parcel({ trackingNumber: '45333933363' }), parcel({ internalId: '000002', trackingNumber: '45333933374' })]);
@@ -270,6 +279,7 @@ test('분할·재발급이 모호한 송장은 메모로 강제 포함하지 않
   assert.throws(() => reviseInvoiceItems(db, detail.run.id, { changes: [change(ambiguous, 'include', '강제 확정')], issueResolutions: acknowledge(detail) }), /보류|확인/);
   detail = reviseInvoiceItems(db, detail.run.id, { changes: [change(ambiguous, 'hold', '이 출고는 별도 확인하고 정상건 진행')] });
   assert.ok(detail.issues.every(issue => issue.resolved));
+  await checkPendingInvoiceOrders(db, detail.run.id);
   const output = workbookRows(exportInvoices(db, detail.run.id).buffer);
   assert.equal(output.length, 2); assert.equal(output[1][0], '202610210000000002');
 });
@@ -297,7 +307,7 @@ test('원본에 이미 같은 송장이 등록된 건은 중복 엑셀에서 제
   assert.equal(detail.items[0].sourceRegistered, true);
   assert.equal(detail.items[0].registrationState, 'unchecked');
   assert.equal(detail.summary.complete, 0);
-  assert.throws(() => exportInvoices(db, detail.run.id), /이미 등록/);
+  assert.throws(() => exportInvoices(db, detail.run.id), /등록 상태를 확인/);
   assert.equal(shipmentInvoiceStates(db, [internal])[internal], 'pending');
 });
 
@@ -411,7 +421,7 @@ test('검토 저장은 잘못된 ID·중복을 전체 취소하고 조회 중 �
 const reference = new URL('../reference-data/orders/', import.meta.url);
 test('실제 세 단계 예제는 합배송 상품ID를 유지하고 번호 없는 행은 경고로 남기며 기존 원본을 바꾸지 않는다', {
   skip: !existsSync(new URL('(1)-네이버다운로드.xls', reference)),
-}, t => {
+}, async t => {
   const db = database(t), source = name => ({ originalname: name, buffer: readFileSync(new URL(name, reference)) });
   const saved = importFiles(db, [source('(2)-우리시스템다운로드.xls')]);
   const before = snapshot(db);
@@ -431,6 +441,7 @@ test('실제 세 단계 예제는 합배송 상품ID를 유지하고 번호 없�
   const reviewed = reviseInvoiceItems(db, detail.run.id, { issueResolutions: acknowledge(detail),
     changes: detail.items.map(item => change(item, 'include', '모의 검토')) });
   assert.equal(reviewed.summary.included, 28);
+  await checkPendingInvoiceOrders(db, detail.run.id);
   assert.equal(workbookRows(exportInvoices(db, detail.run.id).buffer).length, 29);
   const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
   assert.ok(digest(snapshot(db)) === digest(before), '실제 원본과 작업·직원 이력이 변경되지 않았습니다.');
@@ -532,7 +543,7 @@ test('번호 오류만 있는 ①·③파일도 출고 목록과 원본 행 경�
   assert.equal(detail.unmatchedCouriers.length, 1);
   assert.ok(detail.issues.some(issue => issue.kind === 'invalid_naver_id'));
   assert.ok(detail.issues.some(issue => issue.kind === 'invalid_courier_id'));
-  assert.throws(() => exportInvoices(db, detail.run.id), /포함 항목/);
+  assert.throws(() => exportInvoices(db, detail.run.id), /연결할 출고 상자가 없습니다/);
   detail = start(db);
   assert.equal(detail.orders[0].state, 'ready');
   assert.equal(detail.items[0].batchIds[0], saved.batch.id);
@@ -540,7 +551,7 @@ test('번호 오류만 있는 ①·③파일도 출고 목록과 원본 행 경�
   assert.equal(invoiceOrderSources(db, [noHeaders.batch.id]).orders[0].state, 'invalid_id');
 });
 
-test('선택②에 없는①상품도 보류 대상으로 남고 삭제된 선택 근거는 과거 화면에 보존한다', t => {
+test('선택②에 없는①상품도 보류 대상으로 남고 삭제된 선택 근거는 과거 화면에 보존한다', async t => {
   const db = database(t), saved = seed(db);
   const detail = start(db, [product(), product({ productOrderId: 'other-product', orderId: 'not-selected-order' })]);
   assert.equal(detail.items.length, 2);
@@ -551,6 +562,7 @@ test('선택②에 없는①상품도 보류 대상으로 남고 삭제된 선�
   assert.throws(() => exportInvoices(db, detail.run.id), /경고/);
   reviseInvoiceItems(db, detail.run.id, { issueResolutions: acknowledge(detail) });
   assert.throws(() => reviseInvoiceItems(db, detail.run.id, { changes: [change(missing, 'include', '이름이 같아도 연결 금지')] }), /불명확/);
+  await checkPendingInvoiceOrders(db, detail.run.id);
   assert.equal(workbookRows(exportInvoices(db, detail.run.id).buffer).length, 2);
   deleteRows(db, saved.batch.id, [saved.rows[0].id]);
   const changed = invoiceDetail(db, detail.run.id);
@@ -583,6 +595,7 @@ test('구버전 매칭은 재매칭을 요구하고 같은 파일의 새 전체 
     db.prepare('DELETE FROM invoice_items WHERE id = ?').run(missing.id);
     db.prepare('UPDATE invoice_runs SET issues_json = ? WHERE id = ?').run(JSON.stringify(detail.issues.filter(issue => issue.productOrderId !== missing.productOrderId)), detail.run.id);
     reviseInvoiceItems(db, detail.run.id, { changes: [change(detail.items[0], 'include', '이미 확인한 정상 주문')] });
+    if (generated) await checkPendingInvoiceOrders(db, detail.run.id);
     const bytes = generated ? exportInvoices(db, detail.run.id).buffer : null;
     await refreshInvoiceStatus(db, detail.run.id, query([remote(detail.items[0])]));
     const record = db.prepare('SELECT scope_json FROM invoice_runs WHERE id = ?').get(detail.run.id);
@@ -655,6 +668,7 @@ test('10월27일 실제 파일의 누락 네 명을 보류 경고로 표시하�
   assert.throws(() => exportInvoices(db, detail.run.id), /경고/);
   const reviewed = reviseInvoiceItems(db, detail.run.id, { issueResolutions: acknowledge(detail) });
   assert.equal(reviewed.summary.held, 4);
+  await checkPendingInvoiceOrders(db, detail.run.id);
   const output = workbookRows(exportInvoices(db, detail.run.id).buffer);
   assert.equal(output.length, 44);
   assert.ok(!output.slice(1).some(row => missing.some(order => order.productOrderId === row[0])));
@@ -751,7 +765,7 @@ test('같은 한국 작업 날짜의 추가 업로드·재매칭은 최신 초�
   assert.equal(invoiceDetail(db, next.run.id).items.find(item => item.productOrderId === pid).note, '직원이 확인 중인 항목');
 });
 
-test('미생성 A→B→A 재매칭은 새 현재 초안으로 갱신하며 동일 최신 입력과 생성된 입력은 그대로 재개한다', t => {
+test('미생성 A→B→A 재매칭은 새 현재 초안으로 갱신하며 동일 최신 입력과 생성된 입력은 그대로 재개한다', async t => {
   const db = database(t); seed(db);
   const a = start(db);
   reviseInvoiceItems(db, a.run.id, { changes: [change(a.items[0], 'hold', '검수 메모')] });
@@ -765,6 +779,7 @@ test('미생성 A→B→A 재매칭은 새 현재 초안으로 갱신하며 동�
   assert.equal(start(db).run.id, again.run.id);
   assert.equal(db.prepare('SELECT count(*) n FROM invoice_runs').get().n, 3);
   reviseInvoiceItems(db, again.run.id, { changes: [change(again.items[0], 'include', '검토 완료')] });
+  await checkPendingInvoiceOrders(db, again.run.id);
   exportInvoices(db, again.run.id);
   const generatedAt = invoiceDetail(db, again.run.id).run.generatedAt;
   assert.deepEqual(listInvoiceDrafts(db), []);
@@ -776,8 +791,10 @@ test('미생성 A→B→A 재매칭은 새 현재 초안으로 갱신하며 동�
 
 test('생성 내역의 실제 등록 상태는 새 송장·보류·조회 충돌과 분리하며 초안 날짜는 출고 작업의 한국 날짜로 찾는다', async t => {
   const db = database(t); seed(db, { batchDate: '2026-10-19T14:59:59.999Z' });
-  const first = start(db); exportInvoices(db, first.run.id);
-  assert.equal(listInvoiceRuns(db)[0].registrationState, 'unchecked');
+  const first = start(db);
+  await checkPendingInvoiceOrders(db, first.run.id);
+  exportInvoices(db, first.run.id);
+  assert.equal(listInvoiceRuns(db)[0].registrationState, 'pending');
   await refreshInvoiceStatus(db, first.run.id, query(first.items.map(item => remote(item))));
   assert.equal(listInvoiceRuns(db)[0].registrationState, 'complete');
   const next = start(db, undefined, [parcel({ round: 2, original: tracking, count: 2, trackingNumber: '000222', printedAt: '2026-10-21T11:00:00+09:00' })]);
@@ -818,7 +835,7 @@ test('기존 범위 지정 이력은 생성 사실을 추정하지 않고 날짜
   } finally { db?.close(); rmSync(directory, { recursive: true, force: true }); }
 });
 
-test('하단 송장 행의 번호·재발급·상자·수취정보 경고는 조회만 하고 미확인 상태 그대로 정상 주문을 내보낸다', t => {
+test('하단 송장 행의 번호·재발급·상자·수취정보 경고는 유지하고 확인된 정상 주문만 내보낸다', async t => {
   const db = database(t), saved = seed(db);
   const row = (number, id, round = 1, original = '', issued = 1, recipientName = recipient) =>
     [number, id, round, original, issued, '12:00:00', '쿠션', recipientName, telephone, address];
@@ -836,6 +853,7 @@ test('하단 송장 행의 번호·재발급·상자·수취정보 경고는 조
   assert.equal(detail.summary.issues, 0);
   assert.equal(detail.orders[0].state, 'ready');
   const originalWarnings = db.prepare('SELECT issues_json FROM invoice_runs WHERE id = ?').get(detail.run.id).issues_json;
+  await checkPendingInvoiceOrders(db, detail.run.id);
   assert.equal(workbookRows(exportInvoices(db, detail.run.id).buffer).length, 2);
   const reopened = invoiceDetail(db, detail.run.id);
   assert.ok(reopened.issues.every(warning => !warning.reviewRequired && !warning.resolved && warning.note === ''));
@@ -843,7 +861,7 @@ test('하단 송장 행의 번호·재발급·상자·수취정보 경고는 조
     '기존 경고의 확인 여부와 기록을 자동으로 변경하지 않습니다.');
 });
 
-test('선택 주문의 미매칭은 메모 없이 체크만 저장하며 생략한 기존 메모를 보존하고 잘못된 확인 요청은 취소한다', t => {
+test('선택 주문의 미매칭은 메모 없이 체크만 저장하며 생략한 기존 메모를 보존하고 잘못된 확인 요청은 취소한다', async t => {
   const db = database(t); seed(db); seed(db, { id: '000002', orderId: 'missing-naver-order' });
   const detail = start(db, [product({ recipient: '확인이 필요한 모의 수취인' })]);
   assert.ok(detail.issues.length && detail.issues.every(warning => warning.reviewRequired));
@@ -860,6 +878,7 @@ test('선택 주문의 미매칭은 메모 없이 체크만 저장하며 생략�
   assert.equal(reviewed.summary.issues, 0);
   assert.ok(reviewed.issues.every(warning => warning.resolved && warning.note === ''));
   reviseInvoiceItems(db, detail.run.id, { changes: [change(reviewed.items[0], 'include')] });
+  await checkPendingInvoiceOrders(db, detail.run.id);
   assert.equal(workbookRows(exportInvoices(db, detail.run.id).buffer).length, 2);
   reviseInvoiceItems(db, detail.run.id, { issueResolutions: [{ key, note: '기존 선택 메모' }] });
   reviewed = reviseInvoiceItems(db, detail.run.id, { issueResolutions: [{ key }] });
@@ -868,7 +887,7 @@ test('선택 주문의 미매칭은 메모 없이 체크만 저장하며 생략�
   assert.equal(reviewed.issues.find(warning => warning.key === key).note, '');
 });
 
-test('선택 주문의 실제 송장 충돌은 체크만 해도 강제 포함하지 않고 보류한 채 정상 주문만 내보낸다', t => {
+test('선택 주문의 실제 송장 충돌은 체크만 해도 강제 포함하지 않고 보류한 채 정상 주문만 내보낸다', async t => {
   const db = database(t); seed(db); seed(db, { id: '000002', orderId: 'second-order' });
   const detail = start(db, [product(), product({ productOrderId: 'second-product', orderId: 'second-order' })],
     [parcel(), parcel({ trackingNumber: '000333' }), parcel({ internalId: '000002', trackingNumber: '000222' })]);
@@ -881,14 +900,16 @@ test('선택 주문의 실제 송장 충돌은 체크만 해도 강제 포함하
   assert.equal(reviewed.items.find(item => item.id === ambiguous.id).decision, 'hold');
   assert.equal(reviewed.issues.find(issue => issue.key === warning.key).resolved, true);
   assert.throws(() => reviseInvoiceItems(db, detail.run.id, { changes: [change(ambiguous, 'include')] }), /보류|확인/);
+  await checkPendingInvoiceOrders(db, detail.run.id);
   const rows = workbookRows(exportInvoices(db, detail.run.id).buffer);
   assert.equal(rows.length, 2); assert.equal(rows[1][0], 'second-product');
 });
 
-test('날짜 재개는 생성일 대신 ②작업의 한국 날짜로 생성 전후 최신 scoped 결과를 읽는다', t => {
+test('날짜 재개는 생성일 대신 ②작업의 한국 날짜로 생성 전후 최신 scoped 결과를 읽는다', async t => {
   const db = database(t), older = seed(db, { batchDate: '2026-10-20T14:59:59.999Z' });
   assert.equal(latestInvoice(db, '2026-10-20'), null);
   const first = start(db, undefined, undefined, { batchIds: [older.batch.id] });
+  await checkPendingInvoiceOrders(db, first.run.id);
   exportInvoices(db, first.run.id);
   db.prepare('UPDATE invoice_runs SET created_at = ?, generated_at = ? WHERE id = ?')
     .run('2026-10-25T00:00:00Z', '2026-10-26T00:00:00Z', first.run.id);
@@ -901,6 +922,7 @@ test('날짜 재개는 생성일 대신 ②작업의 한국 날짜로 생성 전
   assert.equal(latestInvoice(db, '2026-10-20').run.id, first.run.id);
   assert.equal(latestInvoice(db, '2026-10-21').run.id, next.run.id);
   assert.equal(latestInvoice(db, '2026-10-21').run.generatedAt, null);
+  await checkPendingInvoiceOrders(db, next.run.id);
   exportInvoices(db, next.run.id);
   assert.equal(latestInvoice(db, '2026-10-21').run.id, next.run.id);
   assert.deepEqual(listInvoiceDrafts(db), []);
@@ -914,6 +936,7 @@ test('실제 생성 파일은 등록 완료·근거 변경 뒤에도 동일 바�
   const db = database(t), saved = seed(db), detail = start(db);
   assert.throws(() => downloadInvoices(db, detail.run.id), /처음 생성/);
   assert.throws(() => downloadInvoices(db, detail.run.id, { rebuild: true }), /처음 생성/);
+  await checkPendingInvoiceOrders(db, detail.run.id);
   const output = exportInvoices(db, detail.run.id), generatedAt = invoiceDetail(db, detail.run.id).run.generatedAt;
   assert.equal(invoiceDetail(db, detail.run.id).run.savedFileAvailable, true);
   assert.ok(Buffer.from(db.prepare('SELECT generated_file FROM invoice_runs WHERE id = ?').get(detail.run.id).generated_file).equals(output.buffer));
@@ -930,30 +953,36 @@ test('실제 생성 파일은 등록 완료·근거 변경 뒤에도 동일 바�
   assert.ok(!Object.hasOwn(invoiceDetail(db, detail.run.id).run, 'generated_file'), '파일 바이트는 JSON 응답에 노출하지 않습니다.');
 });
 
-test('같은 내역에서 다시 성공 생성한 파일을 마지막 저장본으로 받고 최초 생성 시각은 유지한다', t => {
+test('같은 내역에서 엑셀을 새로 생성해도 최초 생성 파일과 생성 시각을 보존한다', async t => {
   const db = database(t); seed(db);
   const detail = start(db, [product(), product({ productOrderId: 'second-product' })]);
   reviseInvoiceItems(db, detail.run.id, { changes: [change(detail.items[1], 'hold', '두 번째 상품 보류')] });
+  await checkPendingInvoiceOrders(db, detail.run.id);
   const first = exportInvoices(db, detail.run.id), generatedAt = invoiceDetail(db, detail.run.id).run.generatedAt;
   assert.equal(workbookRows(first.buffer).length, 2);
   reviseInvoiceItems(db, detail.run.id, { changes: [change(detail.items[1], 'include', '두 번째 상품 확인')] });
+  await checkPendingInvoiceOrders(db, detail.run.id);
   const last = exportInvoices(db, detail.run.id);
   assert.equal(workbookRows(last.buffer).length, 3);
   assert.ok(!last.buffer.equals(first.buffer));
-  assert.ok(downloadInvoices(db, detail.run.id).buffer.equals(last.buffer));
+  assert.ok(downloadInvoices(db, detail.run.id).buffer.equals(first.buffer));
   assert.equal(invoiceDetail(db, detail.run.id).run.generatedAt, generatedAt);
 });
 
-test('보관본 없는 생성 내역은 명시적 현재 매칭 재생성만 허용하고 등록 완료도 포함한 새 파일임을 구분한다', async t => {
+test('보관본이 사라진 내역도 등록이 확인된 주문을 재생성 엑셀에 담지 않는다', async t => {
   const db = database(t); seed(db); const detail = start(db);
+  await checkPendingInvoiceOrders(db, detail.run.id);
   exportInvoices(db, detail.run.id);
   const generatedAt = invoiceDetail(db, detail.run.id).run.generatedAt;
   db.prepare('UPDATE invoice_runs SET generated_file = NULL, generated_filename = NULL WHERE id = ?').run(detail.run.id);
   await refreshInvoiceStatus(db, detail.run.id, query(detail.items.map(item => remote(item))));
-  const beforeItems = db.prepare('SELECT * FROM invoice_items').all(), beforeChecks = db.prepare('SELECT * FROM invoice_checks').all();
   assert.equal(invoiceDetail(db, detail.run.id).run.savedFileAvailable, false);
   assert.throws(() => downloadInvoices(db, detail.run.id), error => error.code === 'saved_file_missing');
   assert.throws(() => exportInvoices(db, detail.run.id), /이미 등록/);
+  assert.throws(() => downloadInvoices(db, detail.run.id, { rebuild: true }), /이미 등록/);
+  assert.equal(invoiceDetail(db, detail.run.id).run.savedFileAvailable, false);
+  await checkPendingInvoiceOrders(db, detail.run.id);
+  const beforeItems = db.prepare('SELECT * FROM invoice_items').all(), beforeChecks = db.prepare('SELECT * FROM invoice_checks').all();
   const rebuilt = downloadInvoices(db, detail.run.id, { rebuild: true });
   assert.match(rebuilt.filename, /_현재매칭재생성\.xlsx$/);
   assert.equal(workbookRows(rebuilt.buffer).length, 2);
@@ -971,6 +1000,7 @@ test('현재 매칭 재생성도 충돌·미해결 경고·삭제된 근거를 �
     const db = database(t), saved = seed(db);
     const detail = start(db, [product({ recipient: failure === 'unresolved' ? '다른 모의 수취인' : recipient })]);
     if (failure === 'unresolved') reviseInvoiceItems(db, detail.run.id, { issueResolutions: acknowledge(detail), changes: [change(detail.items[0], 'include')] });
+    await checkPendingInvoiceOrders(db, detail.run.id);
     exportInvoices(db, detail.run.id);
     db.prepare('UPDATE invoice_runs SET generated_file = NULL, generated_filename = NULL WHERE id = ?').run(detail.run.id);
     if (failure === 'conflict') await refreshInvoiceStatus(db, detail.run.id, query(detail.items.map(item => remote(item, { isWrongTrackingNumber: true }))));
@@ -990,6 +1020,7 @@ test('생성 파일 저장 컬럼이 없던 DB는 원본·완료 이력을 보�
   let db;
   try {
     db = openDatabase(filename); seed(db, { batchDate: '2026-10-21T00:00:00Z' }); const detail = start(db);
+    await checkPendingInvoiceOrders(db, detail.run.id);
     exportInvoices(db, detail.run.id);
     await refreshInvoiceStatus(db, detail.run.id, query(detail.items.map(item => remote(item))));
     const original = snapshot(db), generatedAt = invoiceDetail(db, detail.run.id).run.generatedAt;
@@ -1003,6 +1034,7 @@ test('생성 파일 저장 컬럼이 없던 DB는 원본·완료 이력을 보�
     assert.deepEqual(snapshot(db), original);
     assert.deepEqual(db.prepare('SELECT * FROM invoice_items').all(), beforeItems);
     assert.deepEqual(db.prepare('SELECT * FROM invoice_checks').all(), beforeChecks);
+    await checkPendingInvoiceOrders(db, detail.run.id);
     const rebuilt = downloadInvoices(db, detail.run.id, { rebuild: true });
     db.close(); db = openDatabase(filename);
     assert.ok(downloadInvoices(db, detail.run.id).buffer.equals(rebuilt.buffer));
@@ -1041,16 +1073,18 @@ test('등록 재확인 보류는 파일을 연달아 바꿔도 유지하고 실�
   assert.throws(() => reviseInvoiceItems(db, third.run.id, { issueResolutions: acknowledge(third) }), /조회/);
   const checked = await refreshInvoiceStatus(db, third.run.id, query(third.items.map(item => remote(item, { status: 'PAYED', trackingNumber: '', deliveryCompanyCode: '' }))));
   assert.equal(checked.items[0].decision, 'include'); assert.equal(checked.items[0].registrationState, 'pending');
+  await checkPendingInvoiceOrders(db, third.run.id);
   assert.equal(workbookRows(exportInvoices(db, third.run.id).buffer).length, 2);
 });
 
-test('내부번호 충돌 원본을 제거한 뒤 재매칭하면 새 근거로 보류를 해제하고 과거 결과는 보존한다', t => {
+test('내부번호 충돌 원본을 제거한 뒤 재매칭하면 새 근거로 보류를 해제하고 과거 결과는 보존한다', async t => {
   const db = database(t); seed(db);
   const collision = seed(db, { orderId: 'different-order' });
   const first = start(db); assert.equal(first.items[0].decision, 'hold');
   deleteBatch(db, collision.batch.id);
   const second = start(db);
   assert.notEqual(first.run.id, second.run.id); assert.equal(second.items[0].decision, 'include');
+  await checkPendingInvoiceOrders(db, second.run.id);
   assert.equal(workbookRows(exportInvoices(db, second.run.id).buffer).length, 2);
   assert.equal(invoiceDetail(db, first.run.id).items.length, 1);
 });

@@ -9,7 +9,7 @@ import { CARRIERS, importInvoiceFiles, exportInvoices, downloadInvoices, invoice
 import { createInvoiceExportFile, downloadInvoiceExportFile, listInvoiceExportFiles } from '../lib/invoice-export-files.mjs';
 import { courierFile, naverFile, registeredOrder, sourceFile } from './fixtures/weekend-invoices.mjs';
 
-function fixture(t, { saveOriginal = true } = {}) {
+async function fixture(t, { saveOriginal = true } = {}) {
   const db = openDatabase(':memory:');
   t.after(() => db.close());
   const orders = Array.from({ length: 5 }, (_, index) => ({
@@ -24,10 +24,15 @@ function fixture(t, { saveOriginal = true } = {}) {
   const { run } = importInvoiceFiles(db, { naverFiles: [naverFile(orders)], courierFiles: [courierFile(orders)],
     carrier: CARRIERS[0], batchIds: [batch.id] });
   const id = run.id;
+  if (saveOriginal) await refreshInvoiceStatus(db, id, { queryProductOrders: async () => orders.map(pendingOrder) });
   const original = saveOriginal ? exportInvoices(db, id).buffer : null;
   const hold = invoiceView(db, id).items.find(item => item.productOrderId === orders[4].productOrderId);
   reviseInvoiceItems(db, id, { changes: [{ id: hold.id, decision: 'hold', note: '담당자 확인 필요' }] });
   return { db, id, orders, original };
+}
+
+function pendingOrder(order) {
+  return registeredOrder(order, { status: 'PAYED', trackingNumber: '', deliveryCompanyCode: '', deliveryStatus: '' });
 }
 
 function workbookOrders(buffer) {
@@ -36,7 +41,7 @@ function workbookOrders(buffer) {
 }
 
 test('추가 엑셀은 요청한 미등록 상품만 보관하고 전체본과 기존 엑셀을 각각 다시 받는다', async t => {
-  const { db, id, orders, original } = fixture(t);
+  const { db, id, orders, original } = await fixture(t);
   const remote = orders.map((order, index) => registeredOrder(order, index === 1 ? {} : index === 2
     ? { trackingNumber: '49999999999' } : { status: 'PAYED', trackingNumber: '', deliveryCompanyCode: '', deliveryStatus: '' }));
   await refreshInvoiceStatus(db, id, { queryProductOrders: async () => remote });
@@ -77,26 +82,27 @@ test('추가 엑셀은 요청한 미등록 상품만 보관하고 전체본과 �
   assert.equal(invoiceView(db, id).viewVersion, before.viewVersion);
 });
 
-test('미조회 상품의 추가 엑셀을 바로 만들며 상태가 바뀐 뒤에는 이전 버전을 차단한다', async t => {
-  const { db, id, orders } = fixture(t);
+test('미조회 상품의 추가 엑셀을 만들지 않고 조회 뒤에는 이전 버전을 차단한다', async t => {
+  const { db, id, orders } = await fixture(t, { saveOriginal: false });
   const request = { expectedVersion: invoiceView(db, id).viewVersion, mode: 'pending', productOrderIds: [orders[0].productOrderId] };
   const unknown = createInvoiceExportFile(db, id, request);
-  assert.deepEqual(unknown.file.productOrderIds, [orders[0].productOrderId]);
-  assert.deepEqual(unknown.skipped, []);
-  assert.deepEqual(workbookOrders(downloadInvoiceExportFile(db, id, unknown.file.id).buffer),
-    [[orders[0].productOrderId, orders[0].trackingNumber]]);
+  assert.equal(unknown.file, null);
+  assert.deepEqual(unknown.included, []);
+  assert.deepEqual(unknown.skipped.map(item => item.productOrderId), [orders[0].productOrderId]);
+  assert.match(unknown.skipped[0].reason, /확인|조회/);
   assert.ok(invoiceView(db, id).items.every(item => item.registrationState === 'unchecked'));
-  await refreshInvoiceStatus(db, id, { queryProductOrders: async () => orders.map(order => registeredOrder(order,
-    { status: 'PAYED', trackingNumber: '', deliveryCompanyCode: '', deliveryStatus: '' })) });
+  await refreshInvoiceStatus(db, id, { queryProductOrders: async () => orders.map(pendingOrder) });
   assert.throws(() => createInvoiceExportFile(db, id, request), { code: 'stale_invoice_version' });
   assert.throws(() => createInvoiceExportFile(db, id, { ...request, productOrderIds: Array(2).fill(orders[0].productOrderId) }), /중복 없는/);
-  assert.deepEqual(listInvoiceExportFiles(db, id), [unknown.file]);
+  assert.deepEqual(listInvoiceExportFiles(db, id), []);
   const file = createInvoiceExportFile(db, id, { ...request, expectedVersion: invoiceView(db, id).viewVersion }).file;
   assert.deepEqual(file.productOrderIds, [orders[0].productOrderId]);
+  assert.deepEqual(workbookOrders(downloadInvoiceExportFile(db, id, file.id).buffer),
+    [[orders[0].productOrderId, orders[0].trackingNumber]]);
 });
 
-test('독립 엑셀만 생성한 작업도 날짜 이력에서 열고 보관 원본 상태를 변경하지 않는다', t => {
-  const { db, id } = fixture(t, { saveOriginal: false });
+test('독립 엑셀만 생성한 작업도 날짜 이력에서 열고 보관 원본 상태를 변경하지 않는다', async t => {
+  const { db, id } = await fixture(t, { saveOriginal: false });
   const before = invoiceView(db, id);
   assert.deepEqual(listInvoiceRuns(db, before.run.sourceDate), []);
   assert.equal(listInvoiceDrafts(db, before.run.sourceDate)[0].id, id);

@@ -4,6 +4,7 @@ import * as XLSX from 'xlsx';
 import { openDatabase } from '../lib/database.mjs';
 import { importFiles } from '../lib/excel.mjs';
 import { CARRIERS, importInvoiceFiles, invoiceDetail, reviseInvoiceItems, exportInvoices, downloadInvoices, refreshInvoiceStatus } from '../lib/invoices.mjs';
+import { checkPendingInvoiceOrders } from './fixtures/invoice-precheck.mjs';
 
 const identity = { product: '2026010100000001', order: '2026010100000002', internal: 'mock-internal', first: 'mock-first', second: 'mock-second' };
 const recipient = '가상 수취인', contact = '010-0000-0101', oldAddress = '가상시 처음로 1 101호', newAddress = '가상시 변경로 2 202호';
@@ -60,7 +61,7 @@ test('로젠 2단 수하인 헤더를 읽되 송하인과 하위 제목을 주�
   assert.ok(!JSON.stringify(detail).includes(newAddress));
 });
 
-test('주소변경 송장은 확인 후 직원이 선택하고 구주소·두 원본·실물 이력을 보존한다', t => {
+test('주소변경 송장은 확인 후 직원이 선택하고 구주소·두 원본·실물 이력을 보존한다', async t => {
   const { db, detail } = setup(t), original = sourceSnapshot(db);
   assert.equal(detail.items[0].decision, 'hold'); assert.equal(detail.items[0].trackingNumber, identity.first);
   assert.throws(() => select(db, detail, identity.second, 'include', []), /보류|확인/);
@@ -72,12 +73,13 @@ test('주소변경 송장은 확인 후 직원이 선택하고 구주소·두 �
   assert.ok(selected.issues.some(warning => warning.kind === 'legacy_conflict' && warning.blocking));
   assert.deepEqual(item.blockingIssueKeys, []); assert.equal(item.reviewedIssueKeys.length, 2);
   assert.ok(selected.orders.every(order => order.state === 'ready'));
+  await checkPendingInvoiceOrders(db, detail.run.id);
   assert.equal(rows(exportInvoices(db, detail.run.id).buffer)[1][3], identity.second);
   assert.equal(db.prepare('SELECT COUNT(*) AS n FROM invoice_revisions').get().n, 1);
   assert.deepEqual(sourceSnapshot(db), original);
 });
 
-test('명시 현재 매칭 다운로드는 선택 송장을 쓰고 생성 당시 보관본은 바이트 그대로 유지한다', t => {
+test('명시 현재 매칭 다운로드는 선택 송장을 쓰고 생성 당시 보관본은 바이트 그대로 유지한다', async t => {
   const { db, detail } = setup(t, { products: 2 });
   const unrelated = detail.items[1];
   reviseInvoiceItems(db, detail.run.id, { issueResolutions: acknowledged(detail), changes: [{ id: unrelated.id, decision: 'hold', note: '가상 검토' }] });
@@ -86,6 +88,7 @@ test('명시 현재 매칭 다운로드는 선택 송장을 쓰고 생성 당시
   db.prepare('UPDATE invoice_runs SET generated_at = ?, generated_file = ?, generated_filename = ? WHERE id = ?')
     .run('2026-01-01T08:00:00Z', book.buffer, book.originalname, detail.run.id);
   const cached = downloadInvoices(db, detail.run.id), selected = select(db, invoiceDetail(db, detail.run.id));
+  await checkPendingInvoiceOrders(db, detail.run.id);
   const fresh = downloadInvoices(db, detail.run.id, { rebuild: true });
   assert.equal(rows(fresh.buffer)[1][0], identity.product); assert.equal(rows(fresh.buffer)[1][3], identity.second);
   assert.ok(!rows(fresh.buffer).slice(1).some(row => row[0] === unrelated.productOrderId));
@@ -185,7 +188,7 @@ test('조회로 확인된 취소·수량·수취인·주문 충돌은 송장 선
     current = invoiceDetail(db, current.run.id);
     assert.equal(current.items[0].registrationState, 'conflict');
     assert.throws(() => select(db, current), /충돌/);
-    assert.throws(() => exportInvoices(db, current.run.id), /없습니다|경고|충돌/);
+    assert.throws(() => exportInvoices(db, current.run.id), /조회하지 못했습니다/);
   });
 });
 
@@ -205,6 +208,7 @@ test('다른 등록 송장의 대표를 바꿔도 충돌을 유지하고 성공�
   assert.equal(current.items[0].registrationState, 'pending');
   current = reviseInvoiceItems(db, current.run.id, { changes: [{ id: current.items[0].id, decision: 'include', note: '' }] });
   assert.equal(current.items[0].decision, 'include');
+  await checkPendingInvoiceOrders(db, current.run.id);
   assert.equal(rows(exportInvoices(db, current.run.id).buffer)[1][3], identity.second);
 });
 
@@ -223,6 +227,7 @@ test('원본에 이미 등록된 첫 송장을 다른 송장으로 선택하면 
   assert.throws(() => select(db, current), /등록 상태 조회/);
   current = await refreshInvoiceStatus(db, current.run.id, query(current.items.map(item => remote(item))));
   current = reviseInvoiceItems(db, current.run.id, { changes: [{ id: current.items[0].id, decision: 'include', note: '' }] });
+  await checkPendingInvoiceOrders(db, current.run.id);
   assert.equal(rows(exportInvoices(db, current.run.id).buffer)[1][3], identity.second);
 });
 

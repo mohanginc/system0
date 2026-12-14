@@ -13,7 +13,7 @@ const scope = { guildId: '111111111111111111', channelId: '222222222222222222', 
 const config = { secret: 'a'.repeat(64), guildId: scope.guildId, channelIds: [scope.channelId], userIds: [scope.userId],
   baseUrl: 'http://127.0.0.1:3000', publicOrigin: 'https://system0.example.com', naverPassword: 'private-file-password' };
 const detail = { run: { id: 7, sourceDate: '2026-11-13' }, viewVersion: 'version-1', currentSummary: { total: 2, complete: 0, ready: 2 },
-  items: [{ decision: 'include', registrationState: 'unchecked' }], fileActions: { create: true, rebuild: false, saved: false, reviewRequired: false } };
+  items: [{ decision: 'include', registrationState: 'unchecked' }], fileActions: { create: true, rebuild: false, pendingCount: 2, saved: false, reviewRequired: false } };
 const event = { ...scope, id: '444444444444444444', action: 'create_invoice', date: '2026-11-13', attachments: [
   { name: 'naver.xlsx', size: 4, url: 'https://cdn.discordapp.com/attachments/123/456/naver.xlsx?ex=example' },
   { name: 'courier.xls', size: 4, url: 'https://media.discordapp.net/attachments/123/789/courier.xls?ex=example' },
@@ -101,9 +101,9 @@ test('파일 첨부 요청은 기존 매칭·파일 API를 사용하고 내부 �
     'X-System0-Discord-Guild': scope.guildId, 'X-System0-Discord-Channel': scope.channelId, 'X-System0-Discord-Trace': event.id });
 });
 
-test('로젠 출력완료 엑셀 한 개를 매칭하고 네이버 등록 조회 없이 업로드 파일을 첨부한다', async () => {
+test('로젠 출력완료 엑셀 요청은 별도 조회 없이 공용 API가 미등록으로 확인한 건만 첨부한다', async () => {
   const invoice = { ...detail, run: { ...detail.run, targetSource: 'collected_orders', targetStatusError: '일부 주문 응답 누락' },
-    items: [{ decision: 'include', registrationState: 'unchecked' }, { decision: 'hold', registrationState: 'unchecked', registrationNote: '조회 미확인' }],
+    items: [{ decision: 'include', registrationState: 'pending', registrationPrecheck: 'pending' }, { decision: 'hold', registrationState: 'unchecked', registrationNote: '조회 미확인' }],
     issues: [], currentOutsideOrders: [], unmatchedCouriers: [], trackingReview: { groups: [], pendingCount: 1 },
     fileActions: { ...detail.fileActions, pendingCount: 1 } };
   for (const interpretation of [null, 'work_agent', 'check_registration']) {
@@ -120,7 +120,7 @@ test('로젠 출력완료 엑셀 한 개를 매칭하고 네이버 등록 조회
           const matched = JSON.parse(last.output);
           assert.equal(matched.targetSource, 'collected_orders');
           assert.equal(matched.targetStatusError, '일부 주문 응답 누락');
-          assert.equal(matched.items[0].registrationState, 'unchecked');
+          assert.equal(matched.items[0].registrationPrecheck, 'pending');
           assert.equal(matched.items[1].registrationNote, '조회 미확인');
           assert.equal(matched.fileActions.pendingCount, 1);
         }
@@ -137,7 +137,6 @@ test('로젠 출력완료 엑셀 한 개를 매칭하고 네이버 등록 조회
       text: '이 송장으로 네이버에 올릴 파일을 만들어줘', attachments: [event.attachments[1]] });
     assert.ok(output.files?.length, output.content);
     assert.match(output.content, /엑셀에 상품주문 1건/);
-    assert.doesNotMatch(output.content, /미등록 확인/);
     assert.deepEqual(mock.calls.filter(call => call.route.startsWith('https:')).map(call => call.route), [event.attachments[1].url]);
     assert.equal(mock.calls.filter(call => call.route === '/api/invoices/import').length, 1);
     assert.equal(mock.calls.filter(call => call.route === '/api/invoices/7/file').length, 1);
@@ -254,14 +253,20 @@ test('봇 요청부터 실제 업무 HTTP API·엑셀 생성·저장본 재다�
   process.env.SYSTEM0_ENV_FILE = path.join(os.tmpdir(), `discord-test-absent-${randomUUID()}.env`);
   process.env.DISCORD_ENV_FILE = path.join(os.tmpdir(), `discord-test-absent-${randomUUID()}.env`);
   const { createApp } = await import('../server.mjs');
+  const productId = '202611130000000001', orderId = '202611130000000099', internal = '000001', tracking = '001234567890';
+  const customer = ['검증 수취인', '010-0000-0000', '서울 검증로 1'];
+  let remoteChecks = 0;
   const app = createApp({ databasePath: ':memory:', apiKey: '', client: null, discordConfig: config,
-    naver: { queryProductOrders: async () => { throw new Error('No live Naver calls allowed'); } } });
+    naver: { queryProductOrders: async ids => {
+      remoteChecks++;
+      assert.deepEqual(ids, [productId]);
+      return [{ productOrderId: productId, orderId, status: 'PAYED', remainQuantity: 1,
+        recipient: customer[0], phone: customer[1], address: customer[2], detailAddress: '', trackingNumber: '', deliveryCompanyCode: '' }];
+    } } });
   const server = await new Promise(resolve => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
   t.after(async () => { await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }); app.locals.db.close(); });
   const baseUrl = `http://127.0.0.1:${server.address().port}`;
   const workbook = rows => { const book = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet(rows), '주문'); return XLSX.write(book, { type: 'buffer', bookType: 'xlsx' }); };
-  const productId = '202611130000000001', orderId = '202611130000000099', internal = '000001', tracking = '001234567890';
-  const customer = ['검증 수취인', '010-0000-0000', '서울 검증로 1'];
   const source = workbook([['원상품명', '주문번호', '체결번호', '송화주', '전화번호', '주소', '수량', '쇼핑몰'],
     ['검증 쿠션', internal, orderId, ...customer, 1, '네이버']]);
   const form = new FormData(); form.append('files', new Blob([source]), 'source.xlsx');
@@ -273,15 +278,25 @@ test('봇 요청부터 실제 업무 HTTP API·엑셀 생성·저장본 재다�
     if (String(url).startsWith(baseUrl)) return fetch(url, options);
     return Promise.resolve(new Response(String(url).includes('naver.xlsx') ? naver : courier));
   } });
-  const created = await handle(event);
+  const matched = await handle(event);
+  assert.equal(matched.files, undefined);
+  assert.equal(remoteChecks, 0);
+  const button = (result, label) => result.components.flatMap(row => row.components).find(item => item.label === label)?.custom_id;
+  const checkButton = button(matched, '네이버 등록 확인');
+  assert.ok(checkButton, matched.content);
+  const checked = await handle({ ...scope, id: '555555555555555555', buttonId: checkButton });
+  const fileButton = button(checked, '엑셀 만들기');
+  assert.ok(fileButton, checked.content);
+  const created = await handle({ ...scope, id: '555555555555555556', buttonId: fileButton });
   assert.ok(created.files, created.content);
   const bytes = created.files[0].attachment, parsed = XLSX.read(bytes, { type: 'buffer' });
   assert.deepEqual(XLSX.utils.sheet_to_json(parsed.Sheets['발송처리'], { header: 1 }),
     [['상품주문번호', '배송방법', '택배사', '송장번호'], [productId, '택배,등기,소포', '로젠택배', tracking]]);
   const stored = await handle({ ...event, id: '666666666666666666', action: 'download_file', attachments: [] });
   assert.ok(bytes.equals(stored.files[0].attachment));
+  assert.equal(remoteChecks, 1);
   assert.equal(app.locals.db.prepare('SELECT count(*) AS n FROM invoice_runs').get().n, 1);
-  assert.equal(app.locals.db.prepare("SELECT count(*) AS n FROM discord_requests WHERE status = 'succeeded'").get().n, 2);
+  assert.equal(app.locals.db.prepare("SELECT count(*) AS n FROM discord_requests WHERE status = 'succeeded'").get().n, 4);
 });
 
 function assignmentServer(count = 2) {
@@ -293,7 +308,8 @@ function assignmentServer(count = 2) {
       { internalId: 'old-shipment', trackingNumber: '45500000000', valid: true, selectable: false }] }));
   let revision = 1;
   const view = () => ({ ...detail, viewVersion: String(revision).repeat(64),
-    fileActions: { create: !groups.some(group => group.needsSelection), reviewRequired: groups.some(group => group.needsSelection) },
+    fileActions: { create: !groups.some(group => group.needsSelection), pendingCount: groups.length,
+      reviewRequired: groups.some(group => group.needsSelection) },
     trackingReview: { groups, pendingCount: groups.filter(group => group.needsSelection).length, replacementCount: 0 } });
   const fetcher = async (url, options = {}) => {
     const route = String(url).replace(config.baseUrl, ''), body = options.body ? JSON.parse(options.body) : null;

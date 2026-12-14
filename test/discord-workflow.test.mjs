@@ -41,7 +41,8 @@ function filesForm(files, password) {
 }
 async function boot(t, options = {}) {
   const app = createApp({ databasePath: ':memory:', apiKey: '', client: null, discordConfig: config,
-    naver: { queryProductOrders: async () => [] }, ...options });
+    naver: { queryProductOrders: async ids => ids.map(productOrderId => ({ productOrderId, orderId, status: 'PAYED', remainQuantity: 1,
+      recipient, phone, address, detailAddress: '', trackingNumber: '', deliveryCompanyCode: '' })) }, ...options });
   const server = await new Promise(resolve => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
   t.after(async () => { await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }); app.locals.db.close(); });
   const base = `http://127.0.0.1:${server.address().port}`;
@@ -183,6 +184,8 @@ test('공통 파일 API는 stale 검토/관련 최신 상태를 차단하고 보
   const patched = await request(`/api/invoices/${view.run.id}/items`, json('PATCH', { changes: [{ id: view.items[0].id, decision: 'include', note: '직원 수정' }] }));
   view = await patched.json(); assert.notEqual(view.viewVersion, firstVersion);
   const stale = await fileRequest(firstVersion); assert.equal(stale.status, 409); assert.equal((await stale.json()).code, 'stale_invoice_version');
+  assert.equal((await fileRequest(view.viewVersion)).status, 400);
+  view = await (await request(`/api/invoices/${view.run.id}/check`, json('POST', {}))).json();
   const generated = await fileRequest(view.viewVersion); assert.equal(generated.status, 200);
   const bytes = Buffer.from(await generated.arrayBuffer()), hash = value => createHash('sha256').update(value).digest('hex');
   view = await (await request(`/api/invoices/${view.run.id}`)).json();
@@ -223,7 +226,8 @@ test('자연어 분류는 고객정보 없는 업무 상태를 보내고 허용 
   const input = JSON.parse(sent.input);
   assert.deepEqual({ ...input, workflow: undefined }, { text: body.text, date, hasAttachments: true, workflow: undefined });
   assert.equal(input.workflow.runId, view.run.id); assert.equal(input.workflow.total, 1);
-  assert.equal(input.workflow.selectionRequired, 0); assert.ok(input.workflow.allowedNextActions.includes('rebuild_file'));
+  assert.equal(input.workflow.selectionRequired, 0); assert.ok(input.workflow.allowedNextActions.includes('check_registration'));
+  assert.ok(!input.workflow.allowedNextActions.includes('rebuild_file'));
   assert.equal(sent.store, false); assert.equal(sent.text.format.strict, true); assert.equal(sent.text.format.type, 'json_schema');
   for (const value of [recipient, phone, address, productId, secret, scope.guildId, scope.channelId, scope.userId]) assert.ok(!sent.input.includes(value));
   assert.equal(db.prepare("SELECT count(*) n FROM llm_calls WHERE purpose_code = 'discord_requests' AND status = 'succeeded'").get().n, 1);

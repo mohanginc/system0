@@ -85,23 +85,26 @@ function naverRows(bytes) {
 async function matchAndExport(scenario, mode, date, carrierFile, targetFile) {
   if (mode === 'web') {
     const files = [['courierFiles', carrierFile], ...(targetFile ? [['naverFiles', targetFile]] : [])];
-    const view = await scenario.read(invoice + '/import', multipart({ sourceDate: date, deliveryCompanyCode: 'KGB' }, files), 201);
+    const matched = await scenario.read(invoice + '/import', multipart({ sourceDate: date, deliveryCompanyCode: 'KGB' }, files), 201);
+    assert.equal(matched.fileActions.create, false);
+    assert.ok(matched.items.every(item => !item.statusFresh));
+    const view = await scenario.read(`${invoice}/${matched.run.id}/check`, json('POST', {}));
     assert.equal(view.fileActions.create, true);
-    assert.ok(view.items.every(item => !item.statusFresh));
     const response = await scenario.web(`${invoice}/${view.run.id}/file`, json('POST', { mode: 'export', expectedVersion: view.viewVersion }));
     return { view, rows: naverRows(Buffer.from(await response.arrayBuffer())) };
   }
 
   let view;
-  const reply = await scenario.bot('첨부한 출력완료 파일대로 네이버 등록용 엑셀을 만들어줘.', [
+  const reply = await scenario.bot('첨부한 출력완료 파일을 매칭하고 등록 상태를 확인한 뒤 네이버 등록용 엑셀을 만들어줘.', [
     ['import_invoice_files', { date }],
     result => {
       assert.equal(result.ok, true);
-      assert.equal(result.fileActions.create, true);
+      assert.equal(result.fileActions.create, false);
       assert.ok(result.items.every(item => !item.statusFresh));
       view = result;
-      return ['get_invoice_file', { runId: result.runId, mode: 'export' }];
+      return ['check_invoice_registration', { runId: result.runId, date }];
     },
+    result => { assert.equal(result.ok, true); return ['get_invoice_file', { runId: view.runId, mode: 'export' }]; },
     result => { assert.equal(result.attached, true); return '확인한 대상의 파일을 첨부했습니다.'; },
   ], targetFile ? [carrierFile, targetFile] : [carrierFile]);
   assert.equal(reply.files.length, 1);
@@ -267,7 +270,7 @@ test('테스트9 토요일·일요일 상자를 월요일에 처음 송장 연�
       },
     ]);
     const selected = await matchAndExport(scenario, mode, monday, carrier, naverFile([products[1]]));
-    assert.equal(query.mock.callCount(), checksBefore);
+    assert.equal(query.mock.callCount(), checksBefore + 2);
     assert.deepEqual(all.rows, expected);
     assert.deepEqual(selected.rows, [expected[1]]);
     assert.equal(invoiceSnapshot(all.view).target, 'collected_orders');
@@ -305,7 +308,7 @@ test('테스트10 송장 누락·무효 키·중복 번호는 유효한 행과 �
     t.mock.timers.setTime(dayStart(days.d));
     const checksBefore = query.mock.callCount();
     const { view, rows } = await matchAndExport(scenario, mode, days.d, printedFile(labels));
-    assert.equal(query.mock.callCount(), checksBefore);
+    assert.equal(query.mock.callCount(), checksBefore + 1);
     assert.deepEqual(rows, [[products[0].productOrderId, knownNumber]]);
     assert.ok(!view.items.some(item => item.productOrderId === products[1].productOrderId));
     assert.equal(view.items.find(item => item.productOrderId === products[2].productOrderId).decision, 'hold');

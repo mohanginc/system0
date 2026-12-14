@@ -7,7 +7,17 @@ const source = fs.readFileSync(new URL('../public/invoices.js', import.meta.url)
 class Node {
   constructor(tag = 'div') {
     this.tagName = tag; this.children = []; this.dataset = {}; this.files = []; this.value = '';
-    this.classList = { toggle() {}, add() {}, remove() {}, contains() { return false; } };
+    const tokens = () => (this.className || '').split(/\s+/).filter(Boolean);
+    this.classList = {
+      add: (...names) => { this.className = [...new Set([...tokens(), ...names])].join(' '); },
+      remove: (...names) => { this.className = tokens().filter(token => !names.includes(token)).join(' '); },
+      contains: name => tokens().includes(name),
+      toggle: (name, on = !tokens().includes(name)) => {
+        if (on) this.classList.add(name);
+        else this.classList.remove(name);
+        return on;
+      },
+    };
     this.listeners = new Map();
   }
   append(...nodes) { this.children.push(...nodes); }
@@ -25,9 +35,12 @@ const reviewGroup = (changes = {}) => ({ key: 'shipment-1', internalId: 'mock-in
   candidates: [{ trackingNumber: '001234567001', round: '1', valid: true, currentFile: false },
     { trackingNumber: '001234567002', round: '2', valid: true, currentFile: true }],
   selectedTrackingNumber: '', mode: null, needsSelection: true, replacementTrackingNumber: '001234567002', replacementEligible: true, ...changes });
+const readyToExport = { create: true, pendingCount: 1 };
+const needsPrecheck = { create: false, pendingCount: 0, reason: '네이버 등록 상태를 확인한 뒤 엑셀을 만들어 주세요.' };
 const detail = (changes = {}) => ({ run: { id: 8, matchingVersion: 'mock-version', generatedAt: null, savedFileAvailable: false }, viewVersion: 'version-1',
   items: [1, 2].map(id => ({ id, decision: 'include', note: '', registrationState: 'unchecked', blockingIssueKeys: [] })),
-  orders: [], issues: [], trackingReview: { groups: [reviewGroup()], pendingCount: 1, replacementCount: 1 }, ...changes });
+  orders: [], issues: [], fileActions: { ...needsPrecheck, reason: '송장 선택 1건이 남았습니다.' },
+  trackingReview: { groups: [reviewGroup()], pendingCount: 1, replacementCount: 1 }, ...changes });
 function harness(initial = detail()) {
   const nodes = new Map(), calls = [], confirms = [];
   const getNode = id => { if (!nodes.has(id)) nodes.set(id, new Node()); return nodes.get(id); };
@@ -40,7 +53,7 @@ function harness(initial = detail()) {
     mockApi: async (url, options) => { calls.push({ url, body: JSON.parse(options.body) }); return initial; },
   });
   vm.runInContext(source, context);
-  vm.runInContext(`const renderItemsForTest = renderItems, renderOutsideTargetForTest = renderOutsideTarget, showRunForTest = showRun;
+  vm.runInContext(`const renderItemsForTest = renderItems, renderOutsideTargetForTest = renderOutsideTarget, showRunForTest = showRun, apiForTest = api;
     current = fixture; busy = false;
     api = (...args) => mockApi(...args);
     renderItems = () => {}; renderIssues = () => {}; loadHistory = async () => {};
@@ -135,7 +148,8 @@ test('잠긴 상품주문의 후보를 실제 송장 확인으로 미리보고 �
 });
 
 test('추가 엑셀에 지정한 주문만 넘기고 전체 엑셀은 독립된 방식과 다운로드 경로를 사용한다', async () => {
-  const initial = detail({ items: ['product-1', 'product-2'].map((productOrderId, index) => ({ id: index + 1, productOrderId, productName: `상품 ${index + 1}` })) });
+  const initial = detail({ fileActions: readyToExport,
+    items: ['product-1', 'product-2'].map((productOrderId, index) => ({ id: index + 1, productOrderId, productName: `상품 ${index + 1}` })) });
   const h = harness(initial);
   const file = { id: 22, filename: '새_엑셀.xlsx', mode: 'pending', productOrderIds: ['product-2'] };
   h.context.mockApi = async (url, options) => {
@@ -159,6 +173,7 @@ test('추가 엑셀에 지정한 주문만 넘기고 전체 엑셀은 독립된 
 
 test('주문 목록에서 검색한 수취인의 상품주문만 추가 엑셀 대상으로 선택한다', async () => {
   const initial = detail({
+    fileActions: readyToExport,
     items: [1, 2, 3].map(id => ({ id, productOrderId: `product-${id}`, productName: `상품 ${id}`, recipient: '원본 수취인' })),
     currentOrders: [{ itemIds: [1, 2], recipient: '모의 박수취인' }, { itemIds: [3], recipient: '모의 김수취인' }],
   });
@@ -235,22 +250,24 @@ test('합포장 상자에 송장이 두 장이면 적용 송장만 고르고 기
 test('등록용 엑셀은 등록할 주문이 없으면 비활성화된다', () => {
   const group = reviewGroup({ kind: 'reprint_reference', mode: 'replace', needsSelection: false });
   const initial = detail({ run: { id: 8, generatedAt: '2026-11-23T00:53:00Z', savedFileAvailable: true },
-    trackingReview: { groups: [group], pendingCount: 0 } });
+    fileActions: readyToExport, trackingReview: { groups: [group], pendingCount: 0 } });
   initial.items[0].registrationState = 'complete';
   const h = harness(initial);
   h.run('refreshControls()');
   assert.equal(h.nodes.get('export-button').disabled, false);
   assert.match(h.nodes.get('export-note').textContent, /대상 1건/);
-  h.run("current.items[1].registrationState = 'complete'; refreshControls();");
+  h.run("current.items[1].registrationState = 'complete'; current.fileActions = { create: true, pendingCount: 0, reason: '동일 송장이 이미 등록되어 있습니다.' }; refreshControls();");
   assert.equal(h.nodes.get('export-button').disabled, true);
-  assert.match(h.nodes.get('export-note').textContent, /새로 등록할 주문이 없습니다/);
+  assert.equal(h.nodes.get('pending-export-button').disabled, true);
+  assert.equal(h.nodes.get('full-export-button').disabled, false);
+  assert.match(h.nodes.get('export-note').textContent, /이미 등록/);
 });
 
-test('저장 주문 매칭은 네이버 조회 없이 등록용 엑셀을 다운로드한다', async () => {
+test('확인한 미등록 주문의 엑셀을 다운로드할 때 네이버를 다시 조회하지 않는다', async () => {
   const initial = detail({
-    run: { id: 8, targetSource: 'collected_orders', createdAt: '2026-12-07T01:00:00Z', targetStatusError: '이전 네이버 조회 실패' },
-    items: [{ id: 1, decision: 'include', registrationState: 'unchecked', statusFresh: false, blockingIssueKeys: [] }],
-    fileActions: { create: true, pendingCount: 1 }, trackingReview: { groups: [], pendingCount: 0 }, rematchRequired: false,
+    run: { id: 8, targetSource: 'collected_orders', createdAt: '2026-12-07T01:00:00Z' },
+    items: [{ id: 1, decision: 'include', registrationState: 'pending', statusFresh: true, registrationPrecheck: 'pending', blockingIssueKeys: [] }],
+    fileActions: readyToExport, trackingReview: { groups: [], pendingCount: 0 }, rematchRequired: false,
   });
   const h = harness(initial);
   h.context.setTimeout = () => {};
@@ -266,7 +283,7 @@ test('저장 주문 매칭은 네이버 조회 없이 등록용 엑셀을 다운
   h.run('refreshControls()');
   const button = h.nodes.get('export-button');
   assert.equal(button.disabled, false);
-  assert.equal(h.nodes.get('export-note').textContent, '매칭 결과 기준 등록용 엑셀 대상 1건');
+  assert.equal(h.nodes.get('export-note').textContent, '등록용 엑셀 대상 1건 · 네이버 미등록 확인');
   await button.listeners.get('click')();
   assert.deepEqual(h.calls, [
     { url: '/api/invoices/8/file', method: 'POST', body: { mode: 'export', expectedVersion: 'version-1' } },
@@ -274,13 +291,14 @@ test('저장 주문 매칭은 네이버 조회 없이 등록용 엑셀을 다운
   ]);
   assert.equal(h.nodes.get('body').children[0].clicked, true);
   assert.equal(h.nodes.get('check-button').disabled, false);
-  assert.equal(h.run('current.items[0].registrationState'), 'unchecked');
+  assert.equal(h.run('current.items[0].registrationState'), 'pending');
 });
 
 test('이전 경고 확인과 실제 배송지 확인을 구분하고 체크한 주문만 저장한다', async () => {
   const issue = { key: 'address-1', kind: 'box_recipient_mismatch', message: '로젠 파일의 주소를 확인하세요.',
     blocking: true, resolved: true, addressConfirmable: true, addressConfirmed: false };
   const h = harness(detail({
+    fileActions: readyToExport,
     items: [
       { id: 1, decision: 'hold', issues: [issue.key] },
       { id: 2, decision: 'hold', issues: ['address-2'] },
@@ -500,7 +518,7 @@ test('송장 선택과 메모를 함께 저장할 때 선택 전의 보류 상�
 
 test('네이버 등록용 버튼은 최신 매칭을 저장한 뒤에도 등록용 파일 모드만 요청한다', async () => {
   const initial = detail({ run: { id: 8, generatedAt: '2026-11-13T00:00:00Z', savedFileAvailable: true },
-    trackingReview: { groups: [reviewGroup({ mode: 'replace', needsSelection: false })], pendingCount: 0 } });
+    fileActions: readyToExport, trackingReview: { groups: [reviewGroup({ mode: 'replace', needsSelection: false })], pendingCount: 0 } });
   const h = harness(initial), calls = [];
   h.context.fetch = async (url, options) => {
     calls.push({ url, method: options.method, body: JSON.parse(options.body) });
@@ -634,7 +652,7 @@ test('분리 배송 상품행은 원래 작업의 일반 주문과 함께 표시
   const h = harness(initial);
   h.run("renderOutsideTarget = () => {}; renderUnmatched = () => {}; $('item-filter').value = 'all'; renderItemsForTest();");
   const rendered = descendants(h.nodes.get('item-rows'));
-  const headings = rendered.filter(node => node.className === 'order-group-header');
+  const headings = rendered.filter(node => node.classList.contains('order-group-header'));
   assert.equal(headings.length, 1, '네이버 파일 별도 그룹 대신 원래 작업 그룹에 함께 표시합니다.');
   const headingText = descendants(headings[0]).map(node => node.textContent || '').join(' ');
   assert.match(headingText, /작업 11\. 14\./); assert.match(headingText, /토요일 주문\.xls/);
@@ -663,24 +681,31 @@ test('원본 작업이 없는 네이버 단독행은 기존 네이버 파일 그
   assert.ok(descendants(heading).some(node => node.textContent === '① 네이버 주문파일'));
 });
 
-function registrationView(item, changes = {}) {
+function registrationRow(item, changes = {}) {
   const order = { key: 'product-1', rowId: null, batchId: 14, sourceType: 'saved_product', itemIds: [item.id],
     cleanedName: '검증 쿠션', trackingNumbers: [item.trackingNumber], state: 'ready', issues: [], source: {}, ...changes };
   const h = harness(detail({ items: [item], orders: [order], trackingReview: { groups: [], pendingCount: 0 } }));
   h.run("renderOutsideTarget = () => {}; renderUnmatched = () => {}; $('item-filter').value = 'all'; renderItemsForTest();");
-  const row = descendants(h.nodes.get('item-rows')).find(node => node.tagName === 'tr' && node.children[0]?.tagName === 'td');
-  return descendants(row.children[4]).map(node => node.textContent || '').filter(Boolean);
+  return descendants(h.nodes.get('item-rows')).find(node => node.tagName === 'tr' && node.children[0]?.tagName === 'td');
+}
+
+function registrationView(item, changes) {
+  return descendants(registrationRow(item, changes).children[4]).map(node => node.textContent || '').filter(Boolean);
 }
 
 test('단독 행 등록 상태는 번호 중복 없이 불일치·이전 조회를 구분한다', () => {
   const item = { id: 1, productOrderId: 'mock-product-1', trackingNumber: '45500000001', decision: 'include',
     registrationState: 'unchecked', issues: [], blockingIssueKeys: [] };
   const remote = { trackingNumber: '45500000002', carrierCode: 'KGB', status: 'DELIVERING', checkedAt: '2026-11-16T03:24:00Z', fresh: true, matches: false };
-  const mismatch = registrationView({ ...item, registrationState: 'conflict', naverRegistration: remote });
+  const mismatch = registrationView({ ...item, registrationPrecheck: 'conflict', naverRegistration: remote });
   assert.deepEqual(mismatch, ['송장 불일치', '네이버: 45500000002']);
-  const same = registrationView({ ...item, registrationState: 'complete', naverRegistration: { ...remote, trackingNumber: item.trackingNumber, matches: true } });
-  assert.deepEqual(same, ['등록 확인 완료']);
-  const wrongCarrier = registrationView({ ...item, registrationState: 'conflict',
+  const mismatchRow = registrationRow({ ...item, registrationState: 'conflict', registrationPrecheck: 'conflict',
+    registrationProblems: ['tracking_conflict'], naverRegistration: remote }, { state: 'attention' });
+  assert.ok(mismatchRow.classList.contains('needs-review'));
+  assert.ok(mismatchRow.children[3].children.some(node => node.classList.contains('invoice-review-status') && node.textContent === '송장 불일치'));
+  const same = registrationView({ ...item, registrationPrecheck: 'complete', naverRegistration: { ...remote, trackingNumber: item.trackingNumber, matches: true } });
+  assert.deepEqual(same, ['네이버 등록 확인 완료']);
+  const wrongCarrier = registrationView({ ...item, registrationPrecheck: 'conflict',
     naverRegistration: { ...remote, trackingNumber: item.trackingNumber, carrierCode: 'OTHER' } });
   assert.deepEqual(wrongCarrier, ['택배사 불일치']);
   const unchecked = registrationView({ ...item, naverRegistration: null });
@@ -688,11 +713,124 @@ test('단독 행 등록 상태는 번호 중복 없이 불일치·이전 조회�
   const stale = registrationView({ ...item, naverRegistration: { ...remote, fresh: false, matches: null } });
   assert.ok(stale.some(value => value.startsWith('이전 조회')));
   assert.ok(stale.includes('네이버: 45500000002')); assert.ok(!stale.some(value => ['송장 일치', '송장 다름'].includes(value)));
-  const missing = registrationView({ ...item, naverRegistration: { ...remote, trackingNumber: '', matches: null } });
-  assert.ok(missing.includes('네이버: 미등록')); assert.ok(!missing.includes('송장 다름'));
+  const pending = registrationView({ ...item, registrationPrecheck: 'pending', naverRegistration: { ...remote, trackingNumber: '', matches: null } });
+  assert.deepEqual(pending, ['네이버 미등록']);
+  const unverified = registrationView({ ...item, registrationPrecheck: 'failed', registrationNote: '네이버 응답에서 상품주문을 찾지 못했습니다.' });
+  assert.deepEqual(unverified, ['네이버 조회 실패', '네이버 응답에서 상품주문을 찾지 못했습니다.']);
+  const returned = registrationView({ ...item, registrationPrecheck: 'conflict', registrationNote: '취소·클레임 확인 필요',
+    naverRegistration: { ...remote, status: 'RETURNED', trackingNumber: item.trackingNumber, matches: true } }, { state: 'returned' });
+  assert.deepEqual(returned, ['반품 완료', '취소·클레임 확인 필요']);
 });
 
-test('확인한 경고는 검토 내역에 접고 처리가 필요한 경고는 행에 표시한다', () => {
+test('네이버에서 확인한 클레임의 단계만 주문 행에 표시한다', () => {
+  const item = { id: 1, productOrderId: 'naver-claim', trackingNumber: '45500000001', decision: 'include',
+    registrationState: 'conflict', registrationPrecheck: 'conflict', registrationProblems: ['claim'], registrationNote: '취소·클레임 확인 필요', issues: [] };
+  for (const [code, label, rowClass, completedState] of [
+    ['cancel_requested', '취소 요청', 'is-canceled'], ['canceled', '취소 완료', 'is-canceled', 'canceled'],
+    ['return_requested', '반품 요청', 'is-returned'], ['return_completed', '반품 완료', 'is-returned', 'returned'],
+    ['exchange_requested', '교환 요청', 'needs-review'],
+  ]) {
+    const naverRegistration = { fresh: true, status: 'DELIVERED', trackingNumber: '', channelStatus: { code, label } };
+    assert.deepEqual(registrationView({ ...item, naverRegistration }), [label]);
+    const record = { ...item, naverRegistration };
+    const view = completedState ? { state: completedState, latestStatus: { readonly: true, registrationState: 'conflict',
+      products: [{ productOrderId: record.productOrderId, naverRegistration, appliedTrackingNumber: record.trackingNumber }] } } : { state: 'attention' };
+    const row = registrationRow(record, view);
+    assert.ok(row.classList.contains(rowClass), label);
+    assert.ok(row.children[3].children.some(node => node.classList.contains('invoice-review-status') && node.textContent === label), label);
+    const historical = registrationView({ ...item, registrationPrecheck: 'unchecked', checkedAt: '2026-12-11T01:00:00Z',
+      registrationNote: '', naverRegistration: { ...naverRegistration, fresh: false } });
+    assert.ok(historical.includes('등록 재확인 필요'));
+    assert.ok(!historical.includes(label), '이전 조회의 클레임을 현재 상태로 표시하지 않습니다.');
+  }
+});
+
+test('현재 작업 조회가 끝나면 같은 행에서 상품주문별 결과를 표시하고 새 등록용 엑셀을 활성화한다', async () => {
+  const items = [1, 2, 3, 4].map(id => ({ id, productOrderId: `naver-${id}`, trackingNumber: '45500000001', decision: 'include',
+    registrationPrecheck: 'unchecked', registrationState: 'unchecked', blockingIssueKeys: [] }));
+  const order = { key: 'same-box', itemIds: [1, 2, 4], recipient: '합배송 모의 주문', channels: ['naver'], state: 'ready',
+    source: {}, sourceType: 'registered_dispatch', trackingNumbers: ['45500000001'] };
+  const missing = { ...order, key: 'missing-box', itemIds: [3], recipient: '응답 누락 모의 주문' };
+  const manual = { ...order, key: 'manual-box', itemIds: [], recipient: '전화 모의 주문', channels: ['manual'], trackingNumbers: ['45500000002'] };
+  const initial = detail({ items, orders: [order, missing], knownDispatchOrders: [manual], summary: {}, fileActions: needsPrecheck,
+    trackingReview: { groups: [], pendingCount: 0 } });
+  const updated = { ...initial, viewVersion: 'checked-version', fileActions: readyToExport, registrationCheck: {
+    runIds: [8], summary: { succeeded: 1 }, boxSummary: { complete: 1, pending: 0, conflict: 1, failed: 0 },
+    boxes: [{ dispatchNumber: '20261210-001', status: 'complete' },
+      { dispatchNumber: '20261210-002', status: 'conflict', reason: '네이버 송장 불일치' }],
+  }, items: [
+    { ...items[0], registrationPrecheck: 'pending', registrationState: 'pending', statusFresh: true },
+    { ...items[1], registrationPrecheck: 'complete', registrationState: 'complete', statusFresh: true },
+    { ...items[2], registrationPrecheck: 'failed', registrationNote: '네이버 응답에서 상품주문을 찾지 못했습니다.' },
+    { ...items[3], registrationPrecheck: 'conflict', registrationState: 'conflict', statusFresh: true,
+      registrationProblems: ['claim'], naverRegistration: { fresh: true, channelStatus: { code: 'return_requested', label: '반품 요청' } } },
+  ] };
+  const h = harness(initial);
+  h.run(`showRun = showRunForTest; renderItems = renderItemsForTest; renderPreview = () => {}; renderOutsideTarget = () => {};
+    renderUnmatched = () => {}; loadArchivedFiles = () => {}; $('item-filter').value = 'all'; showRun(current);`);
+  const rows = () => childrenWith(h.nodes.get('item-rows'), 'tr').filter(row => row.children.length === 5);
+  const rowOrder = () => rows().map(row => row.children[0].children[0].textContent);
+  const cells = row => row.children[4].children.map(child => child.textContent);
+  const previousOrder = rowOrder();
+  let respond;
+  h.context.mockApi = (url, options) => {
+    h.calls.push({ url, method: options?.method, body: JSON.parse(options.body) });
+    return new Promise(resolve => { respond = resolve; });
+  };
+  assert.deepEqual(cells(rows()[0]), ['naver-1', '등록 미조회', 'naver-2', '등록 미조회', 'naver-4', '등록 미조회']);
+  assert.equal(h.nodes.get('export-button').disabled, true);
+  assert.equal(h.nodes.get('pending-export-button').disabled, true);
+  assert.equal(h.nodes.get('full-export-button').disabled, false);
+  const check = h.nodes.get('check-button').listeners.get('click')();
+  assert.equal(h.nodes.get('check-button').textContent, '조회 중…');
+  assert.equal(h.nodes.get('export-button').disabled, true);
+  respond(updated); await check;
+  assert.deepEqual(h.calls, [{ url: '/api/invoices/8/check', method: 'POST', body: { includeCarryover: true } }]);
+  assert.deepEqual(rowOrder(), previousOrder);
+  assert.deepEqual(cells(rows()[0]), ['naver-1', '네이버 미등록', 'naver-2', '네이버 등록 확인 완료', 'naver-4', '반품 요청',
+    'system0: 45500000001', '네이버: 송장 정보 없음']);
+  const reviewBadges = rows()[0].children[3].children.filter(node => node.classList.contains('invoice-review-status'));
+  assert.deepEqual(reviewBadges.map(node => node.textContent), ['송장 찾음', '동일 송장 등록 완료', '반품 요청']);
+  assert.ok(reviewBadges[1].classList.contains('is-registered'));
+  assert.match(h.nodes.get('registration-result').textContent, /출고 상자 · 확인 완료 1 · 미등록 0 · 확인 필요 1 · 조회 실패 0/);
+  assert.match(h.nodes.get('registration-result').textContent, /20261210-002 · 네이버 송장 불일치/);
+  assert.deepEqual(cells(rows().find(row => row.children[0].children[0].textContent === missing.recipient)),
+    ['네이버 조회 실패', '네이버 응답에서 상품주문을 찾지 못했습니다.']);
+  assert.deepEqual(cells(rows().find(row => row.children[0].children[0].textContent === manual.recipient)), ['—']);
+  assert.equal(h.nodes.get('export-button').disabled, false);
+  assert.equal(h.nodes.get('pending-export-button').disabled, false);
+});
+
+test('조회 전체가 실패하면 서버가 반환한 실패 상태를 표시하고 새 등록용 엑셀을 다시 막는다', async () => {
+  const initial = detail({ fileActions: readyToExport });
+  const failedView = { ...initial, fileActions: needsPrecheck, items: initial.items.map(item => ({ ...item, registrationPrecheck: 'failed' })) };
+  const h = harness(initial);
+  h.run('api = apiForTest; refreshControls();');
+  h.context.fetch = async (url, options) => {
+    h.calls.push({ url, method: options.method });
+    return { ok: false, status: 400, json: async () => ({ error: '네이버 API 응답 오류', view: failedView }) };
+  };
+  await h.nodes.get('check-button').listeners.get('click')();
+  assert.deepEqual(h.calls, [{ url: '/api/invoices/8/check', method: 'POST' }]);
+  assert.equal(h.run('current.items[0].registrationPrecheck'), 'failed');
+  assert.equal(h.nodes.get('export-button').disabled, true);
+  assert.equal(h.nodes.get('pending-export-button').disabled, true);
+  assert.equal(h.nodes.get('full-export-button').disabled, false);
+  assert.match(h.nodes.get('registration-result').textContent, /네이버 API 응답 오류/);
+});
+
+test('작업을 열지 않은 날짜 화면만 날짜별 등록 상태를 확인한다', async () => {
+  const h = harness();
+  h.context.mockApi = async (url, options) => {
+    h.calls.push({ url, body: JSON.parse(options.body) });
+    return { runIds: [7, 8], errors: [] };
+  };
+  h.run("current = null; dateCheckAvailable = true; selectedSourceDate = '2026-12-11'; loadPreview = async () => {};");
+  await h.nodes.get('date-check-button').listeners.get('click')();
+  assert.deepEqual(h.calls, [{ url: '/api/invoices/check-date', body: { date: '2026-12-11' } }]);
+});
+
+test('기존 검토 내역은 주문 원본에서 보고 처리가 필요한 경고는 행에 표시한다', () => {
   const issues = [
     { key: 'old', kind: 'reprint_uncertain', message: '이전 재출력 경고', resolved: true, blocking: true, note: '라벨 확인' },
     { key: 'active', kind: 'recipient_mismatch', message: '수취 정보 확인 필요', resolved: false, blocking: true, note: '' },
@@ -705,8 +843,10 @@ test('확인한 경고는 검토 내역에 접고 처리가 필요한 경고는 
   h.run("renderOutsideTarget = () => {}; renderUnmatched = () => {}; $('item-filter').value = 'all'; renderItemsForTest();");
   const row = descendants(h.nodes.get('item-rows')).find(node => node.tagName === 'tr' && node.children[0]?.tagName === 'td');
   const review = row.children[3];
-  const details = review.children.find(node => node.tagName === 'details');
+  const details = row.children[1].children.find(node => node.tagName === 'details');
   assert.equal(details.open, false);
+  assert.ok(descendants(details).some(node => node.textContent === '검토 내역'));
+  assert.ok(!descendants(review).some(node => node.textContent === '검토 내역'));
   assert.ok(descendants(details).some(node => node.textContent === '이전 재출력 경고'));
   assert.ok(!descendants(details).some(node => node.textContent === '수취 정보 확인 필요'));
   assert.ok(review.children.some(node => node.className === 'record-warning'
@@ -719,8 +859,11 @@ test('이전 날짜의 조회 전용 행에서도 최신 상품주문별 적용 
     decision: 'include', issues: [], naverRegistration: null }, { latestStatus: { readonly: true, registrationState: 'conflict', products: [
       { productOrderId: 'latest-product-1', appliedTrackingNumber: '45500000003', naverRegistration: remote },
       { productOrderId: 'latest-product-2', appliedTrackingNumber: '45500000005', naverRegistration: { ...remote, trackingNumber: '45500000005', matches: true } },
+      { productOrderId: 'latest-product-3', appliedTrackingNumber: '45500000006', naverRegistration: { ...remote, matches: null,
+        trackingNumber: '', channelStatus: { code: 'return_requested', label: '반품 요청' } } },
     ] } });
   for (const value of ['latest-product-1', 'latest-product-2', 'system0: 45500000003', '네이버: 45500000004',
     'system0: 45500000005', '네이버: 45500000005', '송장 다름', '송장 일치']) assert.ok(text.includes(value), value);
+  assert.equal(text[text.indexOf('latest-product-3') + 1], '반품 요청');
   assert.ok(!text.includes('system0: 45500000000'), '과거 행에 남은 적용 번호를 최신 비교에 사용하지 않습니다.');
 });

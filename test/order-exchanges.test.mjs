@@ -29,7 +29,12 @@ test('직접 교환은 원주문과 연결되고 회수·정산·출고를 독�
     sourcePayload: { content: { productOrder: { shippingAddress: buyer } } },
   });
   const originalOrder = product(1, '가상 원판매', 2, 50000), currentOrder = product(2, '가상 신규 판매', 1, 35000);
-  const naver = { listNewOrders: async () => ({ orders: [originalOrder, currentOrder] }), queryProductOrders: async () => [] };
+  const naver = { listNewOrders: async () => ({ orders: [originalOrder, currentOrder] }), queryProductOrders: async ids => {
+    assert.deepEqual(ids, [currentOrder.productOrderId]);
+    return [{ productOrderId: currentOrder.productOrderId, orderId: currentOrder.orderId, status: 'PAYED', remainQuantity: 1,
+      recipient: buyer.name, phone: buyer.tel1, address: buyer.baseAddress, detailAddress: buyer.detailedAddress,
+      trackingNumber: '', deliveryCompanyCode: '' }];
+  } };
   const app = createApp({ databasePath: ':memory:', naver, apiKey: '', discordConfig: null, publicOrigin: '' });
   const server = await new Promise(resolve => { const listener = app.listen(0, '127.0.0.1', () => resolve(listener)); });
   const db = app.locals.db;
@@ -130,7 +135,8 @@ test('직접 교환은 원주문과 연결되고 회수·정산·출고를 독�
   form.append('deliveryCompanyCode', 'KGB');
   const matched = await read('/api/invoices/import', { method: 'POST', body: form }, 201);
   assert.ok(matched.unmatchedCouriers.filter(parcel => /직접 교환/.test(parcel.reason)).length === 2);
-  const excel = rowsFrom(await request(`/api/invoices/${matched.run.id}/file`, json('POST', { expectedVersion: matched.viewVersion, mode: 'auto' })));
+  const { viewVersion } = await read(`/api/invoices/${matched.run.id}/check`, json('POST', {}));
+  const excel = rowsFrom(await request(`/api/invoices/${matched.run.id}/file`, json('POST', { expectedVersion: viewVersion, mode: 'auto' })));
   assert.deepEqual(excel.slice(1).map(row => [row[0], row[3]]), [[currentOrder.productOrderId,
     tracking[logen.findIndex(row => row['체결번호'] === currentOrder.orderId)]]]);
   assert.deepEqual(originalRow(), before);

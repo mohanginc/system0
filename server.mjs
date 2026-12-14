@@ -420,14 +420,15 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
       const output = auditedInvoiceFile(request, () => prepareInvoiceFile(db, id, request.body));
       response.attachment(output.filename).type(output.contentType).send(output.buffer);
     } catch (error) {
-      if (['stale_invoice_version', 'saved_file_missing'].includes(error.code)) response.status(409).json({ error: error.message, code: error.code });
+      if (error.status === 409 || error.code === 'saved_file_missing') response.status(409).json({ error: error.message, code: error.code });
       else throw error;
     }
   });
   work('get', '/api/invoices/:id/export', 'invoice.file.create', (request, response) => {
     const id = ensureInvoice(request, response, true);
     if (!id) return;
-    const output = auditedInvoiceFile(request, () => exportInvoices(db, id));
+    const output = auditedInvoiceFile(request, () => request.query.expectedVersion === undefined ? exportInvoices(db, id)
+      : prepareInvoiceFile(db, id, { mode: 'export', expectedVersion: request.query.expectedVersion }));
     response.attachment(output.filename).type(output.contentType).send(output.buffer);
   });
   work('get', '/api/invoices/:id/download', 'invoice.file.download', (request, response) => {
@@ -435,21 +436,45 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
     if (!id) return;
     if (request.query.rebuild !== undefined && request.query.rebuild !== '1') throw new Error('현재 매칭으로 다시 만들기 선택을 확인해 주세요.');
     try {
-      const output = auditedInvoiceFile(request, () => downloadInvoices(db, id, { rebuild: request.query.rebuild === '1' }));
+      const rebuild = request.query.rebuild === '1';
+      const output = auditedInvoiceFile(request, () => rebuild && request.query.expectedVersion !== undefined
+        ? prepareInvoiceFile(db, id, { mode: 'rebuild', expectedVersion: request.query.expectedVersion }) : downloadInvoices(db, id, { rebuild }));
       response.attachment(output.filename).type(output.contentType).send(output.buffer);
     } catch (error) {
-      if (error.code === 'saved_file_missing') response.status(409).json({ error: error.message, code: error.code });
+      if (error.status === 409 || error.code === 'saved_file_missing') response.status(409).json({ error: error.message, code: error.code });
       else throw error;
     }
   });
   work('post', '/api/invoices/:id/check', 'invoice.registration.check', async (request, response) => {
     const id = ensureInvoice(request, response, true);
     if (!id) return;
-    invoiceChecking.add(id);
+    const includeCarryover = request.body?.includeCarryover;
+    if (includeCarryover !== undefined && typeof includeCarryover !== 'boolean') {
+      return response.status(400).json({ error: '이월 주문의 등록 상태도 확인할지 지정해 주세요.' });
+    }
+    const sourceDate = includeCarryover
+      ? db.prepare("SELECT json_extract(scope_json, '$.sourceDate') AS date FROM invoice_runs WHERE id = ?").get(id)?.date : null;
+    const scope = sourceDate ? invoiceDateCheckScope(db, sourceDate, { primaryRunIds: [id] }) : null;
+    const runIds = scope?.runIds ?? [id];
+    if (runIds.some(runId => invoiceChecking.has(runId))) {
+      return response.status(409).json({ error: '관련 송장 등록 상태를 확인 중입니다. 완료 후 다시 실행해 주세요.' });
+    }
+    for (const runId of runIds) invoiceChecking.add(runId);
+    let registrationCheck;
     try {
+      if (scope) {
+        audit.scope(request, { dispatchBoxIds: scope.targets.map(target => target.boxId) });
+        registrationCheck = await checkInvoiceDate(db, sourceDate, naver, scope);
+        const current = registrationCheck.results.find(run => run.runId === id);
+        const details = { runIds, boxSummary: registrationCheck.boxSummary };
+        audit.scope(request, { details, committed: current?.main === 'succeeded' || current?.outside === 'succeeded'
+          || registrationCheck.boxSummary.complete > 0 });
+        if (current?.main === 'failed') throw new Error(current.errors.find(error => error.kind === 'main').error);
+        return response.json({ ...invoiceView(db, id), registrationCheck });
+      }
       let mainError;
       try {
-        await refreshInvoiceStatus(db, id, naver);
+        await refreshInvoiceStatus(db, id, naver, { allowPartial: true });
         audit.scope(request, { committed: true });
       } catch (error) { mainError = error; }
       await refreshOutsideInvoiceStatus(db, id, naver);
@@ -458,9 +483,10 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
     }
     catch (error) {
       request.workAudit.errorCode = 'status_check_incomplete';
-      response.status(400).json({ error: error.message, invoiceId: id });
+      response.status(400).json({ error: error.message, invoiceId: id,
+        view: { ...invoiceView(db, id), ...(registrationCheck ? { registrationCheck } : {}) } });
     }
-    finally { invoiceChecking.delete(id); }
+    finally { for (const runId of runIds) invoiceChecking.delete(runId); }
   });
   app.use('/api/shipping', (_request, response, next) => { response.set('Cache-Control', 'no-store'); next(); });
   const cancellationChecks = new Set();

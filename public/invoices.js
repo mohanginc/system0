@@ -4,6 +4,7 @@ const count = value => Number(value || 0).toLocaleString('ko-KR');
 const formatTime = value => value ? new Date(value).toLocaleString('ko-KR', { timeZone: 'Asia/Seoul', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }) : '—';
 const workDate = (value = Date.now()) => new Date(new Date(value).getTime() + 9 * 3600000).toISOString().slice(0, 10);
 let current = null, runs = [], busy = false, checkingRegistration = false;
+let failedRegistrationRunId = null;
 let unpackedBoxWrites = 0, unpackedBoxRequest = 0;
 let dayBatches = [], previewOrders = [], previewReady = false, selectedSourceDate = workDate();
 let showRecentHistory = false;
@@ -11,7 +12,7 @@ let dateCheckAvailable = false;
 const selectedBatches = new Map();
 const itemChanges = new Map(), issueChanges = new Map(), trackingChanges = new Map();
 const heldAddressReviews = new Set();
-const registrationLabels = { unchecked: '등록 미조회', pending: '등록 미확인', complete: '등록 확인 완료', conflict: '송장 불일치' };
+const registrationLabels = { unchecked: '등록 미조회', pending: '네이버 미등록', complete: '네이버 등록 확인 완료', conflict: '송장 불일치', failed: '네이버 조회 실패' };
 const outsideLabels = { external_registered: '네이버 등록 확인 완료', pending: '발송대기 · 파일 누락 가능성', canceled: '취소 확인', returned: '반품 확인', attention: '일부 등록·상태 확인 필요', unknown: '등록 여부 미확인', naver_not_applicable: '네이버 조회 대상 아님', exchange: '맞교환 · 별도 출고' };
 const salesChannelLabels = new Map([['naver', '네이버'], ['coupang', '쿠팡'], ['manual', '수동 주문'], ['kakao', '카카오']]);
 
@@ -31,19 +32,14 @@ function hasAddressConfirmation(issue) { return issue.addressConfirmable || issu
 function issueChecked(issue) { return Boolean(hasAddressConfirmation(issue) ? issue.addressConfirmed : issue.resolved); }
 function readOnlyOrder(order) { return Boolean(order.latestStatus?.readonly || ['canceled', 'returned'].includes(order.state)); }
 function scopeUnavailable() { return current && (current.scopeRequired || !Array.isArray(current.orders)); }
-function downloadItems() { return (current?.items || []).filter(item => item.decision === 'include' && item.registrationState !== 'complete' && !item.sourceRegistered); }
 function blockingKeys(item) { return item.blockingIssueKeys || (item.issues || []).filter(key => current.issues.some(issue => issue.key === key && issue.blocking)); }
+function canExportRegistration() {
+  return Boolean(current?.fileActions?.create && current.fileActions.pendingCount > 0 && failedRegistrationRunId !== current.run.id);
+}
 function refreshControls() {
-  const dirty = isDirty(), unresolved = (current?.issues || []).filter(issue => {
-    if (issue.reviewRequired === false || issue.resolved) return false;
-    const related = issue.kind === 'box_recipient_mismatch' ? current.items.filter(item => item.issues.includes(issue.key)) : [];
-    return !related.length || related.some(item => item.decision === 'include');
-  }).length;
+  const dirty = isDirty();
   const pendingTracking = current?.trackingReview?.pendingCount || 0;
   const collected = current?.run.targetSource === 'collected_orders';
-  const exportable = collected ? current.fileActions?.pendingCount || 0 : downloadItems().length;
-  const blocked = (current?.items || []).some(item => item.decision === 'include' && (item.registrationState === 'conflict' || blockingKeys(item).length));
-  const needsReview = pendingTracking > 0 || unresolved > 0 || blocked || scopeUnavailable() || current?.rematchRequired;
   for (const control of document.querySelectorAll('button, input, select, textarea')) control.disabled = busy || control.dataset.locked === 'true';
   const hasNaverFiles = Boolean($('naver-files').files.length);
   const carrier = $('carrier');
@@ -57,7 +53,7 @@ function refreshControls() {
   $('rematch-saved-button').disabled = busy || dirty;
   $('saved-naver-password').disabled = busy || dirty || collected;
   $('save-button').disabled = busy || !dirty || scopeUnavailable() || current?.rematchRequired;
-  $('export-button').disabled = busy || !current || dirty || (collected ? !current.fileActions?.create : needsReview || !exportable);
+  $('export-button').disabled = busy || dirty || !canExportRegistration();
   $('unpacked-boxes-button').hidden = !current?.items.some(item => item.sourceRows?.some(source => source.dispatchBoxId))
     || scopeUnavailable() || current.rematchRequired;
   $('unpacked-boxes-button').disabled = busy || dirty;
@@ -74,7 +70,8 @@ function refreshControls() {
   $('replace-tracking-button').hidden = !replacements.length;
   $('replace-tracking-button').disabled = busy || dirty || !replacements.length;
   $('pending-export-button').hidden = $('full-export-button').hidden = !current || scopeUnavailable() || current.rematchRequired || !current.items.length;
-  $('pending-export-button').disabled = $('full-export-button').disabled = busy || dirty;
+  $('pending-export-button').disabled = busy || dirty || !canExportRegistration();
+  $('full-export-button').disabled = busy || dirty;
   for (const button of document.querySelectorAll('.manual-tracking-button')) button.disabled = busy || dirty;
   $('dirty-note').textContent = dirty ? '검토 내용이 변경되었습니다. 저장해 주세요.' : '';
   if (current) {
@@ -84,13 +81,9 @@ function refreshControls() {
   }
   $('save-button').textContent = busy && dirty ? '저장 중…' : '검토 내용 저장';
   if (current) $('export-note').textContent = dirty ? '변경한 검토 내용을 먼저 저장하세요.'
-    : collected && current.fileActions?.create ? `매칭 결과 기준 등록용 엑셀 대상 ${count(exportable)}건`
-    : collected && current.fileActions?.reason ? current.fileActions.reason
-    : scopeUnavailable() || current.rematchRequired ? '등록용 엑셀을 만들려면 파일을 다시 매칭하세요.'
-    : pendingTracking ? `송장 선택 ${count(pendingTracking)}건이 남았습니다.`
-    : unresolved ? '경고를 확인하고 검토 내용을 저장하세요.'
-    : blocked ? '송장 충돌 항목을 확인하세요.'
-    : exportable ? `등록용 엑셀 대상 ${count(exportable)}건` : '새로 등록할 주문이 없습니다.';
+    : failedRegistrationRunId === current.run.id ? '등록 상태를 다시 확인해 주세요.'
+    : canExportRegistration() ? `등록용 엑셀 대상 ${count(current.fileActions.pendingCount)}건 · 네이버 미등록 확인`
+    : current.fileActions?.reason || '등록 상태를 확인한 뒤 엑셀을 만들어 주세요.';
 }
 function setBusy(value) { busy = value; $('run-section').setAttribute('aria-busy', String(value)); refreshControls(); }
 function invoiceApiError(data, fallback) {
@@ -100,7 +93,7 @@ function invoiceApiError(data, fallback) {
 async function api(url, options = {}) {
   const response = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(options.method ? 300000 : 30000), ...options });
   const data = await response.json();
-  if (!response.ok) throw Object.assign(invoiceApiError(data, '송장 업무를 처리하지 못했습니다. 다시 시도해 주세요.'), { status: response.status });
+  if (!response.ok) throw Object.assign(invoiceApiError(data, '송장 업무를 처리하지 못했습니다. 다시 시도해 주세요.'), { status: response.status, view: data.view });
   return data;
 }
 
@@ -514,16 +507,70 @@ function matchLabel(state) {
 function appendRegistrationComparison(target, appliedTrackingNumber, remote, perProduct = false) {
   if (!remote) return;
   if (!perProduct) {
-    if (!remote.fresh || remote.trackingNumber !== appliedTrackingNumber) {
-      target.append(element('small', `네이버: ${remote.trackingNumber || '미등록'}`));
+    if (remote.trackingNumber && (!remote.fresh || remote.trackingNumber !== appliedTrackingNumber)) {
+      target.append(element('small', `네이버: ${remote.trackingNumber}`));
     }
     if (!remote.fresh) target.append(element('small', `이전 조회${remote.checkedAt ? ' ' + formatTime(remote.checkedAt) : ''}`));
     return;
   }
-  target.append(element('small', `system0: ${appliedTrackingNumber || '미선택'}`), element('small', `네이버: ${remote.trackingNumber || '미등록'}`));
+  target.append(element('small', `system0: ${appliedTrackingNumber || '미선택'}`), element('small', `네이버: ${remote.trackingNumber || '송장 정보 없음'}`));
   if (remote.fresh && typeof remote.matches === 'boolean') target.append(element('small', remote.matches ? '송장 일치'
     : remote.trackingNumber && remote.trackingNumber === appliedTrackingNumber ? '택배사 다름' : '송장 다름'));
   if (!remote.fresh || remote.checkedAt) target.append(element('small', `${remote.fresh ? '조회' : '이전 조회'}${remote.checkedAt ? ' ' + formatTime(remote.checkedAt) : ''}`));
+}
+function registrationPrecheck(item) {
+  return item.registrationPrecheck || (item.statusFresh ? item.registrationState : 'unchecked');
+}
+function confirmedClaimLabel(remote) {
+  if (!remote?.fresh) return '';
+  if (remote.channelStatus?.label) return remote.channelStatus.label;
+  if (remote.status === 'RETURNED') return '반품 완료';
+  return ['CANCELED', 'CANCELLED'].includes(remote.status) ? '취소 완료' : '';
+}
+function claimTone(remote) {
+  if (!remote?.fresh) return '';
+  const code = remote.channelStatus?.code || '';
+  if (code.startsWith('cancel') || ['CANCELED', 'CANCELLED'].includes(remote.status)) return 'is-canceled';
+  if (code.startsWith('return_') || remote.status === 'RETURNED') return 'is-returned';
+  return '';
+}
+function registrationLabel(item) {
+  const state = registrationPrecheck(item), remote = item.naverRegistration;
+  const claim = confirmedClaimLabel(remote);
+  if (claim) return claim;
+  if (state === 'conflict') {
+    const mismatch = remote?.fresh && remote.matches === false;
+    if (mismatch && remote.trackingNumber === item.trackingNumber) return '택배사 불일치';
+    if (!mismatch && !item.registrationProblems?.includes('tracking_conflict')) return '네이버 확인 필요';
+  } else if (state === 'unchecked' && (item.registrationRecheck || item.checkedAt)) return '등록 재확인 필요';
+  return registrationLabels[state] || '확인 필요';
+}
+function appendItemRegistration(registration, item, perProduct) {
+  const state = registrationPrecheck(item), remote = item.naverRegistration;
+  const claim = confirmedClaimLabel(remote);
+  if (perProduct) registration.append(element('small', item.productOrderId));
+  registration.append(element('span', registrationLabel(item), `registration-badge ${claimTone(remote) || (claim ? 'conflict' : state === 'complete' ? 'registered' : state)}`));
+  appendRegistrationComparison(registration, item.trackingNumber, remote, perProduct);
+  const onlyShownProblem = item.registrationProblems?.length === 1
+    && (claim ? item.registrationProblems[0] === 'claim' : state === 'conflict' && item.registrationProblems[0] === 'tracking_conflict');
+  if (item.registrationNote && state !== 'complete' && !onlyShownProblem) registration.append(element('small', item.registrationNote));
+}
+function orderReviewStatuses(order, linked) {
+  const items = order.latestStatus?.readonly ? (order.latestStatus.products || []).map(product => ({ ...product,
+    statusFresh: Boolean(product.checkedAt || product.naverRegistration?.fresh), trackingNumber: product.appliedTrackingNumber })) : linked;
+  const statuses = items.flatMap(item => {
+    const state = registrationPrecheck(item), remote = item.naverRegistration;
+    if (confirmedClaimLabel(remote) || ['conflict', 'failed'].includes(state)) {
+      return [{ label: registrationLabel(item), tone: claimTone(remote) || 'needs-review', item }];
+    }
+    if (state === 'complete' && (item.registrationPrecheck === 'complete' || remote?.matches === true)) {
+      return [{ label: '동일 송장 등록 완료', tone: 'is-registered', item }];
+    }
+    return state === 'pending' && !order.latestStatus?.readonly ? [{ label: '송장 찾음', tone: 'is-unregistered', item }] : [];
+  });
+  if (!statuses.length && order.state === 'canceled') return [{ label: '취소 완료', tone: 'is-canceled' }];
+  if (!statuses.length && order.state === 'returned') return [{ label: '반품 완료', tone: 'is-returned' }];
+  return statuses;
 }
 function reviewControls(original) {
   const item = draftItem(original), group = element('div', undefined, 'item-review');
@@ -693,7 +740,8 @@ function renderItems() {
     const linked = current.items.filter(item => order.itemIds.includes(item.id)).map(draftItem);
     const readonly = readOnlyOrder(order);
     const orderCases = orderReviews.get(order);
-    const matches = filter === 'all' || (filter === 'attention' ? Boolean(matchClass(order.state)) || (!readonly && (orderCases.some(review => !resolvedReviews.has(review.key)) || linked.some(item => item.decision === 'hold')))
+    const matches = filter === 'all' || (filter === 'attention' ? Boolean(matchClass(order.state)) || (!readonly && (orderCases.some(review => !resolvedReviews.has(review.key))
+      || linked.some(item => item.decision === 'hold' || ['conflict', 'failed'].includes(registrationPrecheck(item)))))
       : filter === 'registered' ? ['complete', 'external_registered'].includes(order.state) : filter === 'include' ? order.trackingNumbers.length > 0
       : readonly ? order.state === ({hold:'hold',exclude:'excluded'}[filter] || filter) : linked.some(item => item.decision === filter));
     return matches && (!query || [order.recipient, order.phone, order.cleanedName, order.originalName, order.optionName, order.orderId, order.internalId,
@@ -741,8 +789,19 @@ function renderItems() {
     }
     const history = shipmentHistory(linked, order.courierRows); if (history) tracking.append(history);
     const review = cell();
-    if (linkedCases.length || order.nonNaverDispatch && order.state === 'ready') {
+    const statuses = orderReviewStatuses(order, linked);
+    const tone = statuses[0]?.tone;
+    if (tone && statuses.every(status => status.tone === tone)) row.classList.add(tone);
+    for (const { label, tone, item } of statuses) {
+      if (statuses.length > 1 && item?.productOrderId) review.append(element('small', item.productOrderId));
+      review.append(element('span', label, `match-state invoice-review-status ${tone}`));
+      if (item?.registrationNote && item.registrationNote !== label) review.append(element('small', item.registrationNote, 'match-reason'));
+      if (item?.naverRegistration?.matches === false) appendRegistrationComparison(review, item.trackingNumber, item.naverRegistration);
+    }
+    if (!statuses.length && (linkedCases.length || order.nonNaverDispatch && order.state === 'ready')) {
       review.append(element('span', '송장 연결', 'match-state address-linked'));
+    } else if (!statuses.length && order.state === 'ready' && order.trackingNumbers.length) {
+      review.append(element('span', '송장 찾음', 'match-state invoice-review-status is-unregistered'));
     }
     if (readonly) {
       const latest = order.latestStatus || {};
@@ -750,56 +809,50 @@ function renderItems() {
         const link = element('button', `${latest.processingDate || ''} 처리 내역`, 'text-button'); link.type = 'button';
         link.addEventListener('click', () => { if (!busy && allowDiscard()) loadRun(latest.runId); }); review.append(link);
       }
-      if (order.reason && !['ready', 'complete', 'external_registered'].includes(order.state)) review.append(element('small', order.reason, 'match-reason'));
+      if (order.reason && !statuses.some(status => status.label === order.reason || status.item?.registrationNote === order.reason)
+        && !['ready', 'complete', 'external_registered'].includes(order.state)) review.append(element('small', order.reason, 'match-reason'));
     } else {
       const registrationConcern = linked.some(item => item.registrationState === 'conflict' || item.registrationRecheck && !item.statusFresh);
       const warnings = warningsForOrder(order).filter(issue => issue.kind !== 'registration_recheck' || !registrationConcern);
       const active = warnings.filter(issue => !issue.resolved || issue.blocking);
       const recorded = warnings.filter(issue => issue.resolved && !issue.blocking);
-      const showReason = !['ready', 'complete'].includes(order.state) && (!registrationConcern || active.length);
+      const showReason = !statuses.length && !['ready', 'complete'].includes(order.state) && (!registrationConcern || active.length);
       if (showReason) review.append(element('span', matchLabel(order.state), `match-state ${matchClass(order.state)}`));
       if (showReason && !warnings.length && order.reason) review.append(element('small', order.reason, 'match-reason'));
       if (linked.length || recorded.length) {
-        const reviewDetails = element('details');
-        reviewDetails.open = linked.some(item => itemChanges.has(String(item.id))) || recorded.some(issue => issueChanges.has(issue.key));
-        reviewDetails.append(element('summary', '검토 내역'));
+        const reviewDetails = element('div');
+        details.open = linked.some(item => itemChanges.has(String(item.id))) || recorded.some(issue => issueChanges.has(issue.key));
+        reviewDetails.append(element('strong', '검토 내역'));
         for (const item of linked) {
           if (linked.length > 1) reviewDetails.append(element('small', `상품주문번호 ${item.productOrderId}`));
           reviewDetails.append(reviewControls(item));
         }
         appendWarnings(reviewDetails, recorded);
-        review.append(reviewDetails);
+        details.append(reviewDetails);
       }
       appendWarnings(review, active, Boolean(manual));
     }
     const registration = cell();
     if (order.nonNaverDispatch) registration.append(element('small', '—'));
-    else if (readonly) {
+    else if (readonly && (order.latestStatus?.readonly || !linked.length)) {
       const state = order.latestStatus?.registrationState || 'unchecked', complete = ['complete','external_registered'].includes(order.state);
-      const label = ['canceled','returned'].includes(order.state) ? matchLabel(order.state) : complete ? '등록 확인 완료' : registrationLabels[state] || matchLabel(order.state);
-      registration.append(element('span', label, `registration-badge ${complete ? 'registered' : state}`));
       const products = (order.latestStatus?.products || []).filter(product => product.naverRegistration);
+      const claim = products.length === 1 && confirmedClaimLabel(products[0].naverRegistration);
+      const label = ['canceled','returned'].includes(order.state) ? matchLabel(order.state) : complete ? '등록 확인 완료'
+        : state === 'pending' ? '등록 미확인' : registrationLabels[state] || matchLabel(order.state);
+      const tone = products.length === 1 ? claimTone(products[0].naverRegistration) : '';
+      registration.append(element('span', claim || label, `registration-badge ${tone || (claim ? 'conflict' : complete ? 'registered' : state)}`));
       if (!products.length && order.latestStatus?.checkedAt) registration.append(element('small', `조회 ${formatTime(order.latestStatus.checkedAt)}`));
       for (const product of products) {
-        if (products.length > 1) registration.append(element('small', product.productOrderId));
+        if (products.length > 1) {
+          registration.append(element('small', product.productOrderId));
+          const productClaim = confirmedClaimLabel(product.naverRegistration);
+          if (productClaim) registration.append(element('span', productClaim, `registration-badge ${claimTone(product.naverRegistration) || 'conflict'}`));
+        }
         appendRegistrationComparison(registration, product.appliedTrackingNumber, product.naverRegistration, products.length > 1);
       }
     } else {
-      for (const item of linked) {
-        const state = item.registrationState || 'unchecked', remote = item.naverRegistration;
-        const carrierMismatch = remote?.fresh && remote.matches === false && remote.trackingNumber === item.trackingNumber;
-        const label = state === 'conflict' && carrierMismatch ? '택배사 불일치'
-          : state === 'unchecked' && item.registrationRecheck ? '등록 재확인 필요' : registrationLabels[state] || '확인 필요';
-        if (linked.length > 1) registration.append(element('small', item.productOrderId));
-        registration.append(element('span', label, `registration-badge ${state === 'complete' ? 'registered' : state}`));
-        appendRegistrationComparison(registration, item.trackingNumber, remote, linked.length > 1);
-        const onlyTrackingConflict = item.registrationProblems?.length === 1 && item.registrationProblems[0] === 'tracking_conflict';
-        if (state === 'conflict' && item.registrationNote && !onlyTrackingConflict) registration.append(element('small', item.registrationNote));
-        if (current.run.targetSource === 'collected_orders' && state === 'unchecked' && item.registrationNote) {
-          registration.append(element('small', item.registrationNote));
-        }
-        if (item.sourceRegistered && state !== 'complete') registration.append(element('small', '원본에 동일 송장 있음 · 중복 다운로드 제외'));
-      }
+      for (const item of linked) appendItemRegistration(registration, item, linked.length > 1);
       if (!linked.length) registration.append(element('small', order.state === 'not_matched' ? '매칭 전' : '등록 대상 미연결'));
     }
     if (addressRow) {
@@ -811,6 +864,7 @@ function renderItems() {
       }
       const details = element('details', undefined, 'invoice-address-review-details'), context = element('div', undefined, 'invoice-address-order-context');
       details.open = linked.some(item => itemChanges.has(String(item.id))) || (order.issues || []).some(key => issueChanges.has(key))
+        || linked.some(item => registrationPrecheck(item) !== 'unchecked')
         || (current.trackingReview?.groups || []).some(group => trackingChanges.has(group.key) && group.itemIds.some(id => order.itemIds.includes(id)));
       context.append(recipient, product, tracking, review, registration);
       details.append(element('summary', '주문·검토 상세'), context);
@@ -945,6 +999,7 @@ async function loadRun(id, { preserveDate = false } = {}) {
   setBusy(true); message('송장 매칭 결과를 불러오고 있습니다.');
   try {
     const data = await api(`/api/invoices/${encodeURIComponent(id)}`);
+    if (failedRegistrationRunId === data.run.id) failedRegistrationRunId = null;
     const date = preserveDate ? selectedSourceDate : data.run.sourceDate || workDate(data.batches?.[0]?.createdAt || data.run.createdAt);
     if (!previewReady || date !== selectedSourceDate) { $('source-date').value = date; await loadSourceDate({ discardConfirmed: true, restoreSaved: false }); setBusy(true); }
     showRun(data); message('');
@@ -1049,7 +1104,7 @@ async function replaceCurrentTracking() {
   finally { setBusy(false); }
 }
 async function downloadRegistrationExcel() {
-  if (busy || !current || isDirty()) return;
+  if (busy || isDirty() || !canExportRegistration()) return;
   let downloadStarted = false;
   setBusy(true); message('네이버 등록용 엑셀을 만들고 있습니다.');
   try {
@@ -1198,7 +1253,7 @@ async function loadArchivedFiles(run, open = false) {
   } catch { /* 보관 파일 목록 조회 오류는 송장 작업을 막지 않습니다. */ }
 }
 function openAdditionalExport(mode) {
-  if (busy || isDirty() || !current) return;
+  if (busy || isDirty() || !current || (mode === 'pending' && !canExportRegistration())) return;
   const runId = current.run.id, completeFile = mode === 'all', fields = document.createDocumentFragment();
   const items = current.items.filter(item => !item.superseded), byId = new Map(items.map(item => [item.productOrderId, item]));
   const entries = [];
@@ -1273,42 +1328,59 @@ function renderRegistrationResult() {
   for (const item of items) counts[item.statusFresh ? item.registrationState : 'unchecked']++;
   result.textContent = `${formatTime(current.run.statusCheckedAt)} 조회 · 상품주문 ${count(items.length)}건\n등록 완료 ${count(counts.complete)} · 미등록 ${count(counts.pending)} · 충돌 ${count(counts.conflict)}${counts.unchecked ? ` · 재조회 필요 ${count(counts.unchecked)}` : ''}`;
 }
+function dateCheckSummary(result) {
+  const boxCounts = result.boxSummary || {};
+  const failures = (result.errors || []).filter(value => !value.boxId).map(value => value.error);
+  const review = (result.boxes || []).filter(box => ['conflict', 'failed'].includes(box.status));
+  const lines = [
+    (result.results?.length || !result.boxes?.length) && `송장 작업 ${count(result.summary?.succeeded ?? result.runIds?.length)}개 조회 완료`,
+    result.boxes?.length && `출고 상자 · 확인 완료 ${count(boxCounts.complete)} · 미등록 ${count(boxCounts.pending)} · 확인 필요 ${count(boxCounts.conflict)} · 조회 실패 ${count(boxCounts.failed)}`,
+    ...new Set(failures),
+    ...review.map(box => `${box.dispatchNumber} · ${box.reason}`),
+  ].filter(Boolean);
+  return { lines, hasReview: Boolean(result.errors?.length || review.length) };
+}
+function appendDateCheckSummary(result) {
+  if (!result) return;
+  const { lines, hasReview } = dateCheckSummary(result);
+  const status = $('registration-result');
+  status.textContent = [status.textContent, ...lines].filter(Boolean).join('\n');
+  if (hasReview) status.classList.add('is-error');
+}
 async function checkRegistration() {
   if (busy || isDirty() || (!current && !dateCheckAvailable)) return;
   const runId = current?.run.id;
-  const date = runId ? current.run.sourceDate || workDate(current.run.createdAt) : selectedSourceDate;
   checkingRegistration = true;
   $('registration-result').classList.remove('is-error'); $('registration-result').textContent = '네이버 등록 상태를 조회하고 있습니다…';
-  setBusy(true); message('관련 처리 내역의 등록 상태를 조회하고 있습니다.');
+  setBusy(true); message('네이버 등록 상태를 조회하고 있습니다.');
   try {
-    const result = await api('/api/invoices/check-date', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ date }) });
-    await loadPreview();
-    if (runId) showRun(await api(`/api/invoices/${runId}`));
-    await loadHistory();
-    const boxCounts = result.boxSummary;
-    const failures = (result.errors || []).filter(value => !value.boxId).map(value => value.error);
-    const review = (result.boxes || []).filter(box => ['conflict', 'failed'].includes(box.status));
-    const lines = [
-      (result.results?.length || !result.boxes?.length) && `송장 작업 ${count(result.summary.succeeded)}개 조회 완료`,
-      result.boxes?.length && `출고 상자 · 확인 완료 ${count(boxCounts.complete)} · 미등록 ${count(boxCounts.pending)} · 확인 필요 ${count(boxCounts.conflict)} · 조회 실패 ${count(boxCounts.failed)}`,
-      ...new Set(failures),
-      ...review.map(box => `${box.dispatchNumber} · ${box.reason}`),
-    ].filter(Boolean);
-    const hasReview = Boolean(result.errors?.length || review.length);
     if (runId) {
-      const status = $('registration-result');
-      status.textContent = [status.textContent, ...lines].filter(Boolean).join('\n');
-      status.classList.toggle('is-error', hasReview);
-      message('');
-    } else message(lines.join('\n'), hasReview);
+      const result = await api(`/api/invoices/${runId}/check`, invoiceActionOptions({ includeCarryover: true }));
+      failedRegistrationRunId = null;
+      showRun(result);
+      appendDateCheckSummary(result.registrationCheck);
+      const failed = result.items.filter(item => registrationPrecheck(item) === 'failed').length;
+      message(failed ? `네이버 상품주문 ${count(failed)}건의 등록 상태를 확인하지 못했습니다. 해당 행을 확인해 주세요.`
+        : '네이버 등록 상태를 확인했습니다.', Boolean(failed));
+    } else {
+      const result = await api('/api/invoices/check-date', invoiceActionOptions({ date: selectedSourceDate }));
+      await loadPreview();
+      const { lines, hasReview } = dateCheckSummary(result);
+      message(lines.join('\n'), hasReview);
+    }
+    await loadHistory().catch(error => { $('history-message').textContent = error.message; });
   }
   catch (error) {
-    try { await loadPreview(); if (runId) showRun(await api(`/api/invoices/${runId}`)); } catch { /* 기존 표시를 보존합니다. */ }
+    if (runId) {
+      failedRegistrationRunId = runId;
+      if (error.view?.run?.id === runId) showRun(error.view);
+    }
     message(error.message, true);
     $('registration-result').textContent = `조회 실패: ${error.message}\n등록 상태를 확인하지 못했습니다. 다시 조회해 주세요.`;
     $('registration-result').classList.add('is-error');
+    appendDateCheckSummary(error.view?.registrationCheck);
   }
-  finally { checkingRegistration = false; setBusy(false); if (current) $('registration-result').scrollIntoView({ block: 'nearest' }); }
+  finally { checkingRegistration = false; setBusy(false); }
 }
 function newRun() {
   if (busy || !allowDiscard()) return;

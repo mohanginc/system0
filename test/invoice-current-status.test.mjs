@@ -57,6 +57,9 @@ async function rounds(t) {
   let am = await h.match(rows, [a]);
   const reviewed = await h.request(`/api/invoices/${am.run.id}/items`, json('PATCH', { issueResolutions: am.issues.filter(row => row.reviewRequired).map(row => ({ key: row.key })) }));
   assert.equal(reviewed.status, 200); am = await reviewed.json();
+  h.state.detail = ids => ids.map(id => registeredOrder(h.all.get(id), { status: 'PAYED', trackingNumber: '', deliveryCompanyCode: '' }));
+  await h.check(am.run.id);
+  h.state.detail = null;
   const bytes = await h.exportFile(am.run.id);
   await h.add([b, c, f], '2026-11-09');
   h.state.changes.set(c.productOrderId, { status: 'CANCELED', remainQuantity: 0, trackingNumber: '', deliveryCompanyCode: '' });
@@ -80,7 +83,8 @@ test('토요일 선택으로 월요일 오전·오후를 함께 조회하고 과
   assert.equal(formerlyMissing.latestStatus.runId, h.pm.run.id); assert.equal(formerlyMissing.latestStatus.readonly, true);
   assert.equal(formerlyMissing.latestStatus.processingDate, '2026-11-09');
   const rawAfter = invoiceDetail(h.db, h.am.run.id);
-  assert.deepEqual(rawAfter.items.map(({ registrationState, checkedAt, statusFresh, registrationProblems, registrationNote, naverRegistration, ...row }) => row), rawBefore.items.map(({ registrationState, checkedAt, statusFresh, registrationProblems, registrationNote, naverRegistration, ...row }) => row));
+  const withoutCheck = ({ registrationState, registrationPrecheck, checkedAt, statusFresh, registrationProblems, registrationNote, naverRegistration, ...row }) => row;
+  assert.deepEqual(rawAfter.items.map(withoutCheck), rawBefore.items.map(withoutCheck));
   assert.deepEqual(rawAfter.orders.filter(row => row.productOrderId), rawBefore.orders.filter(row => row.productOrderId));
   assert.deepEqual(h.business(), stored);
   const saved = await h.request(`/api/invoices/${h.am.run.id}/download`); assert.deepEqual(Buffer.from(await saved.arrayBuffer()), h.bytes);

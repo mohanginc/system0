@@ -115,13 +115,16 @@ test('주말 100건 중 수동등록 10건을 제외한 90건을 월요일 한 �
   const reviewed = await h.request(`/api/invoices/${result.run.id}/items`, json('PATCH', { changes: [{ id: result.items[0].id, decision: 'include', note: '가상 담당자 검토 완료' }] }));
   assert.equal(reviewed.status, 200);
   const repeated = await h.importInvoices(); assert.equal(repeated.run.id, result.run.id); assert.equal(repeated.items[0].note, '가상 담당자 검토 완료');
+  h.state.mode = 'pending';
+  assert.equal((await h.request(`/api/invoices/${result.run.id}/check`, { method: 'POST' })).status, 200);
   const exported = await h.request(`/api/invoices/${result.run.id}/export`); assert.equal(exported.status, 200);
   const bytes = Buffer.from(await exported.arrayBuffer()), rows = outputRows(bytes);
   assert.equal(rows.length, 90); assert.equal(new Set(rows.map(row => row[0])).size, 90);
   assert.ok(rows.every(row => scenario.pendingOrders.some(order => order.productOrderId === row[0] && order.trackingNumber === row[3])));
+  h.state.mode = 'complete';
   const checked = await h.request(`/api/invoices/${result.run.id}/check`, { method: 'POST' }); assert.equal(checked.status, 200);
   result = await checked.json(); assert.ok(result.items.every(item => item.registrationState === 'complete' && item.statusFresh));
-  assert.equal(h.state.calls.length, 1); assert.equal(h.state.calls[0].length, 90);
+  assert.deepEqual(h.state.calls.map(ids => ids.length), [90, 90]);
   const sameBytes = await h.importInvoices();
   assert.equal(sameBytes.run.id, result.run.id);
   assert.ok(sameBytes.items.every(item => item.registrationState === 'complete' && item.statusFresh));
@@ -143,6 +146,8 @@ test('일요일에도 5건을 수동등록한 경우 네이버에 남은 85건�
   const result = await h.importInvoices({ courier: courierFile(scenario.allOrders) });
   assert.equal(result.items.length, 85); assert.equal(result.summary.selectedDate, 40); assert.equal(result.summary.otherDate, 45);
   assert.equal(result.summary.issues, 0); assert.equal(result.items.filter(item => item.decision === 'include').length, 85);
+  h.state.mode = 'pending';
+  assert.equal((await h.request(`/api/invoices/${result.run.id}/check`, { method: 'POST' })).status, 200);
   const exported = await h.request(`/api/invoices/${result.run.id}/export`); assert.equal(exported.status, 200);
   const rows = outputRows(await exported.arrayBuffer()); assert.equal(rows.length, 85);
   assert.ok(scenario.manualOrders.every(order => !rows.some(row => row[0] === order.productOrderId)));
@@ -172,6 +177,8 @@ test('동명이인 원본 누락 두 건과 송장 누락 한 건은 보류하�
   assert.equal(acknowledged.status, 200);
   const forced = await h.request(`/api/invoices/${result.run.id}/items`, json('PATCH', { changes: [{ id: orphan[0].id, decision: 'include', note: '강제 포함 시도' }] }));
   assert.equal(forced.status, 400);
+  h.state.mode = 'pending';
+  assert.equal((await h.request(`/api/invoices/${result.run.id}/check`, { method: 'POST' })).status, 200);
   const output = await h.request(`/api/invoices/${result.run.id}/export`); assert.equal(output.status, 200);
   assert.equal(outputRows(await output.arrayBuffer()).length, 89);
 });
@@ -184,6 +191,8 @@ test('같은 출고를 다른 날짜에 재업로드해도 상품주문은 한 �
   assert.equal(result.items.length, 90); assert.equal(result.summary.selectedDate, 40); assert.equal(result.summary.otherDate, 50);
   const item = result.items.find(item => item.productOrderId === duplicate.productOrderId);
   assert.equal(item.sourceRows.length, 2); assert.equal(item.sourceDate, '2026-10-31');
+  h.state.mode = 'pending';
+  assert.equal((await h.request(`/api/invoices/${result.run.id}/check`, { method: 'POST' })).status, 200);
   const output = await h.request(`/api/invoices/${result.run.id}/export`); assert.equal(output.status, 200);
   assert.equal(outputRows(await output.arrayBuffer()).filter(row => row[0] === duplicate.productOrderId).length, 1);
   await h.addSource(sourceFile(scenario.manualOrders.slice(0, 1), '가상_이번대상아닌_원본.xlsx'), '2026-11-02');

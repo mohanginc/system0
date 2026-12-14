@@ -43,8 +43,9 @@ const json = (method, value) => ({ method, headers: { 'Content-Type': 'applicati
 const remote = (id, changes = {}) => ({ productOrderId: id, orderId, status: 'DELIVERING', placeOrderStatus: 'OK',
   remainQuantity: 1, trackingNumber: tracking, deliveryCompanyCode: 'KGB', deliveryMethod: 'DELIVERY',
   isWrongTrackingNumber: false, recipient, phone, address: '서울 강남구 테스트로 1', detailAddress: '101호', claimStatus: '', ...changes });
+const pendingRemote = id => remote(id, { status: 'PAYED', trackingNumber: '', deliveryCompanyCode: '' });
 
-async function boot(t, naver = { queryProductOrders: async ids => ids.map(id => remote(id)) }) {
+async function boot(t, naver = { queryProductOrders: async ids => ids.map(pendingRemote) }) {
   const app = createApp({ databasePath: ':memory:', client: null, apiKey: '', naver });
   const server = await new Promise(resolve => {
     const listening = app.listen(0, '127.0.0.1', () => resolve(listening));
@@ -55,6 +56,12 @@ async function boot(t, naver = { queryProductOrders: async ids => ids.map(id => 
   });
   const base = `http://127.0.0.1:${server.address().port}`;
   return { app, base, request: (route, options) => fetch(base + route, options) };
+}
+async function precheck(request, id) {
+  const response = await request(`/api/invoices/${id}/check`, { method: 'POST' });
+  const view = await response.json();
+  assert.equal(response.status, 200, JSON.stringify(view));
+  return view;
 }
 async function addSource(request) {
   const response = await request('/api/import', { method: 'POST', body: form([legacy()]) });
@@ -115,7 +122,8 @@ test('저장 원본 재매칭의 중복·최신 작업·이미 만든 엑셀을 
   const drafts = await (await request('/api/invoices/drafts?date='+sourceDate+'&includeHistory=true')).json();
   assert.deepEqual(drafts.drafts.map(run => [run.id, run.rematchAvailable]), [[newer.run.id, true], [original.run.id, false]]);
 
-  const exportFile = await request(`/api/invoices/${newer.run.id}/file`, json('POST', { mode: 'export', expectedVersion: newer.viewVersion }));
+  const checked = await precheck(request, newer.run.id);
+  const exportFile = await request(`/api/invoices/${newer.run.id}/file`, json('POST', { mode: 'export', expectedVersion: checked.viewVersion }));
   assert.equal(exportFile.status, 200);
   const saved = Buffer.from(await exportFile.arrayBuffer());
   const archived = await rematch(newer.run.id);
@@ -127,8 +135,9 @@ test('저장 원본 재매칭의 중복·최신 작업·이미 만든 엑셀을 
 });
 
 test('공용 검토 저장은 이전 버전을 거절하고 미등록 파일을 생성해도 기존 보관본을 유지합니다', async t => {
-  const { request } = await boot(t, { queryProductOrders: async ids => ids.map(id => remote(id, id === productIds[0]
-    ? {} : { status: 'PAYED', trackingNumber: '', deliveryCompanyCode: '' })) });
+  let partiallyRegistered = false;
+  const { request } = await boot(t, { queryProductOrders: async ids => ids.map(id => partiallyRegistered && id === productIds[0]
+    ? remote(id) : pendingRemote(id)) });
   const { batch } = await addSource(request);
   const imported = await request('/api/invoices/import', { method: 'POST', body: invoiceForm(false, [batch.id]) });
   assert.equal(imported.status, 201);
@@ -138,7 +147,8 @@ test('공용 검토 저장은 이전 버전을 거절하고 미등록 파일을 
   const review = (view, note) => request(route + '/items', json('PATCH', { expectedVersion: view.viewVersion,
     changes: [{ id: initial.items[1].id, decision: 'include', note }] }));
 
-  const saved = await file(initial, 'export');
+  assert.equal((await file(initial, 'export')).status, 400);
+  const saved = await file(await precheck(request, initial.run.id), 'export');
   assert.equal(saved.status, 200);
   const archive = Buffer.from(await saved.arrayBuffer());
   const latest = await read(), changed = await review(latest, '웹 검토 사유');
@@ -148,9 +158,8 @@ test('공용 검토 저장은 이전 버전을 거절하고 미등록 파일을 
   assert.equal((await stale.json()).code, 'stale_invoice_version');
   assert.equal((await read()).items.find(item => item.id === initial.items[1].id).note, '웹 검토 사유');
 
-  const checked = await request(route + '/check', { method: 'POST' });
-  assert.equal(checked.status, 200);
-  const view = await checked.json(), pending = await file(view, 'export');
+  partiallyRegistered = true;
+  const view = await precheck(request, initial.run.id), pending = await file(view, 'export');
   assert.equal(view.items[0].registrationState, 'complete');
   assert.equal(pending.status, 200);
   const workbook = XLSX.read(Buffer.from(await pending.arrayBuffer()), { type: 'buffer' });
@@ -189,6 +198,7 @@ test('송장 API는 다른 날짜의 같은 주문 근거도 연결하고 하단
   assert.ok(result.issues.some(issue => !issue.resolved));
   assert.ok(result.issues.every(issue => issue.reviewRequired === false));
   assert.equal(result.summary.issues, 0);
+  await precheck(request, id);
   const output = await request(`/api/invoices/${id}/export`);
   assert.equal(output.status, 200);
   const workbook = XLSX.read(Buffer.from(await output.arrayBuffer()), { type: 'buffer' });
@@ -199,7 +209,7 @@ test('송장 API는 다른 날짜의 같은 주문 근거도 연결하고 하단
   const generated = await (await request(`/api/invoices/${id}`)).json();
   assert.ok(generated.run.generatedAt); assert.equal(generated.run.isDraft, false);
   assert.ok(generated.issues.every(issue => !issue.resolved && issue.note === '' && !issue.reviewRequired), '조회 전용 경고를 확인한 것으로 바꾸지 않습니다.');
-  assert.ok(generated.items.every(item => item.registrationState === 'unchecked'), '파일 생성으로 네이버 등록을 완료 처리하지 않습니다.');
+  assert.ok(generated.items.every(item => item.registrationState === 'pending'), '파일 생성 뒤에도 확인한 미등록 상태를 유지합니다.');
   assert.equal((await (await request('/api/invoices/drafts')).json()).drafts.length, 0);
   const again = await (await request('/api/invoices/import', { method: 'POST', body: invoiceForm(true, [b.batch.id]) })).json();
   assert.equal(again.run.id, id);
@@ -282,6 +292,7 @@ test('최종①에만 있는 상품주문을 API 재개에도 표시하고 경�
   assert.equal((await request(`/api/invoices/${detail.run.id}/items`, json('PATCH', {
     changes: [{ id: missing.id, decision: 'include', note: '동명이인과 연결 금지' }],
   }))).status, 400);
+  await precheck(request, detail.run.id);
   const exported = await request(`/api/invoices/${detail.run.id}/export`);
   assert.equal(exported.status, 200);
   const output = XLSX.read(Buffer.from(await exported.arrayBuffer()), { type: 'buffer' });
@@ -291,9 +302,10 @@ test('최종①에만 있는 상품주문을 API 재개에도 표시하고 경�
 
 test('구버전 API 매칭은 저장본 다운로드를 유지하고 수정·조회·새 파일 생성 전에 재매칭을 요구한다', async t => {
   let queries = 0;
-  const { app, request } = await boot(t, { queryProductOrders: async ids => { queries++; return ids.map(id => remote(id)); } });
+  const { app, request } = await boot(t, { queryProductOrders: async ids => { queries++; return ids.map(pendingRemote); } });
   const source = await addSource(request);
   const detail = await (await request('/api/invoices/import', { method: 'POST', body: invoiceForm(false, [source.batch.id]) })).json();
+  await precheck(request, detail.run.id);
   const output = await request(`/api/invoices/${detail.run.id}/export`);
   assert.equal(output.status, 200); const bytes = Buffer.from(await output.arrayBuffer());
   const scope = JSON.parse(app.locals.db.prepare('SELECT scope_json FROM invoice_runs WHERE id = ?').get(detail.run.id).scope_json);
@@ -308,7 +320,7 @@ test('구버전 API 매칭은 저장본 다운로드를 유지하고 수정·조
     const response = await request(route, options);
     assert.equal(response.status, 400); assert.match((await response.json()).error, /다시 매칭/);
   }
-  assert.equal(queries, 0);
+  assert.equal(queries, 1, '구버전 작업에서는 이전에 실행한 조회 이외의 네이버 호출이 없어야 합니다.');
   const copy = await request(`/api/invoices/${detail.run.id}/download`);
   assert.equal(copy.status, 200); assert.ok(Buffer.from(await copy.arrayBuffer()).equals(bytes));
   const fresh = await (await request('/api/invoices/import', { method: 'POST', body: invoiceForm(false, [source.batch.id]) })).json();
@@ -359,6 +371,7 @@ test('송장 API는 선택 주문의 경고 체크만 저장하고 하단 조회
   const required = detail.issues.filter(warning => warning.reviewRequired);
   assert.equal(required.length, 0, '현재①에 없는 저장 행은 검토 필수 경고를 만들지 않습니다.');
   assert.ok(detail.issues.some(warning => !warning.reviewRequired));
+  await precheck(request, id);
   assert.equal((await request(`/api/invoices/${id}/export`)).status, 200);
   const foreign = detail.issues[0].key;
   const malformed = await request(`/api/invoices/${id}/items`, json('PATCH', { issueResolutions: [{ key: foreign, note: null }] }));
@@ -448,7 +461,8 @@ test('송장 API는 외부 요청·잘못된 입력·동시 조회 충돌을 거
 
 test('날짜 재개 API는 생성된 결과도 찾고 완료 후 정확한 저장본과 구내역의 명시적 재생성 파일을 구분한다', async t => {
   let queryCalls = 0;
-  const { app, request } = await boot(t, { queryProductOrders: async ids => { queryCalls++; return ids.map(id => remote(id)); } });
+  const registered = new Set();
+  const { app, request } = await boot(t, { queryProductOrders: async ids => { queryCalls++; return ids.map(id => registered.has(id) ? remote(id) : pendingRemote(id)); } });
   const source = await addSource(request);
   app.locals.db.prepare('UPDATE batches SET created_at = ? WHERE id = ?').run('2026-10-21T00:00:00Z', source.batch.id);
   assert.deepEqual(await (await request('/api/invoices/latest?date=2026-10-21')).json(), { invoice: null });
@@ -461,12 +475,14 @@ test('날짜 재개 API는 생성된 결과도 찾고 완료 후 정확한 저�
   const id = imported.run.id;
   assert.equal((await (await request('/api/invoices/latest?date=2026-10-21')).json()).invoice.run.id, id);
   assert.equal((await request(`/api/invoices/${id}/download?rebuild=1`)).status, 400, '최초 생성의 등록완료 제외 정책을 우회하지 않습니다.');
+  await precheck(request, id);
   const generated = await request(`/api/invoices/${id}/export`);
   assert.equal(generated.status, 200);
   const originalBytes = Buffer.from(await generated.arrayBuffer());
   app.locals.db.prepare('UPDATE invoice_runs SET generated_at = ? WHERE id = ?').run('2026-10-22T00:00:00Z', id);
-  assert.equal((await request(`/api/invoices/${id}/check`, { method: 'POST' })).status, 200);
-  assert.equal(queryCalls, 1);
+  for (const id of productIds) registered.add(id);
+  await precheck(request, id);
+  assert.equal(queryCalls, 2);
   const resumed = (await (await request('/api/invoices/latest?date=2026-10-21')).json()).invoice;
   assert.equal(resumed.run.id, id);
   assert.equal(resumed.run.savedFileAvailable, true);
@@ -492,15 +508,20 @@ test('날짜 재개 API는 생성된 결과도 찾고 완료 후 정확한 저�
   assert.equal((await missing.json()).code, 'saved_file_missing');
   assert.equal((await (await request('/api/invoices/latest?date=2026-10-21')).json()).invoice.run.savedFileAvailable, false);
   assert.equal((await request(`/api/invoices/${id}/download?rebuild=true`)).status, 400);
+  assert.equal((await request(`/api/invoices/${id}/download?rebuild=1`)).status, 400, '등록 완료한 상품주문은 재생성할 수 없습니다.');
+  assert.deepEqual(app.locals.db.prepare('SELECT * FROM invoice_items').all(), before);
+  registered.delete(productIds[1]);
+  await precheck(request, id);
+  const precheckedItems = app.locals.db.prepare('SELECT * FROM invoice_items').all();
   const rebuilt = await request(`/api/invoices/${id}/download?rebuild=1`);
-  assert.equal(rebuilt.status, 200);
+  assert.equal(rebuilt.status, 200, await rebuilt.clone().text());
   assert.match(decodeURIComponent(rebuilt.headers.get('content-disposition')), /현재매칭재생성/);
   const rebuiltBytes = Buffer.from(await rebuilt.arrayBuffer()), workbook = XLSX.read(rebuiltBytes, { type: 'buffer' });
-  assert.equal(XLSX.utils.sheet_to_json(workbook.Sheets['발송처리'], { header: 1 }).length, 3, '현재 포함된 등록완료 두 상품을 명시적으로 재생성합니다.');
+  assert.deepEqual(XLSX.utils.sheet_to_json(workbook.Sheets['발송처리'], { header: 1 }).slice(1).map(row => row[0]), [productIds[1]]);
   const nextCopy = await request(`/api/invoices/${id}/download`);
   assert.ok(Buffer.from(await nextCopy.arrayBuffer()).equals(rebuiltBytes));
   assert.match(decodeURIComponent(nextCopy.headers.get('content-disposition')), /현재매칭재생성/);
-  assert.equal(queryCalls, 1, '재개·복사·재생성은 외부 주문 조회나 상태변경 API를 호출하지 않습니다.');
-  assert.deepEqual(app.locals.db.prepare('SELECT * FROM invoice_items').all(), before);
+  assert.equal(queryCalls, 3, '재개·복사·재생성은 외부 주문 조회나 상태변경 API를 호출하지 않습니다.');
+  assert.deepEqual(app.locals.db.prepare('SELECT * FROM invoice_items').all(), precheckedItems);
   assert.equal((await (await request(`/api/invoices/${id}`)).json()).run.generatedAt, '2026-10-22T00:00:00Z');
 });

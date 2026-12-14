@@ -32,7 +32,12 @@ test('수동 주문의 바코드 상품과 임의 세트를 포장·출고하고
       shippingAddress: { name: shipping.recipient, tel1: shipping.phone, baseAddress: shipping.baseAddress,
         detailedAddress: shipping.detailedAddress, zipCode: shipping.postalCode },
     } } } };
-  const naver = { listNewOrders: async () => ({ orders: [naverOrder] }), queryProductOrders: async () => [] };
+  const naver = { listNewOrders: async () => ({ orders: [naverOrder] }), queryProductOrders: async ids => {
+    assert.deepEqual(ids, [naverOrder.productOrderId]);
+    return [{ productOrderId: naverOrder.productOrderId, orderId: naverOrder.orderId, status: 'PAYED', remainQuantity: 1,
+      recipient: shipping.recipient, phone: shipping.phone, address: shipping.baseAddress, detailAddress: shipping.detailedAddress,
+      trackingNumber: '', deliveryCompanyCode: '' }];
+  } };
   const app = createApp({ databasePath: ':memory:', naver, apiKey: '', discordConfig: null, publicOrigin: '' });
   const db = app.locals.db;
   const server = await new Promise(resolve => { const listener = app.listen(0, '127.0.0.1', () => resolve(listener)); });
@@ -141,8 +146,9 @@ test('수동 주문의 바코드 상품과 임의 세트를 포장·출고하고
   assert.deepEqual(matched.items.map(item => [item.productOrderId, item.trackingNumber]), [[naverOrder.productOrderId, sharedTracking]]);
   assert.deepEqual(matched.unmatchedCouriers.map(item => [item.trackingNumber, item.state, item.providers]).sort(),
     splitTrackingNumbers.map(number => [number, 'unsupported_mall', ['manual']]));
+  const { viewVersion } = await read(`/api/invoices/${matched.run.id}/check`, json('POST', {}));
   const naverExcel = readWorkbook(await request(`/api/invoices/${matched.run.id}/file`,
-    json('POST', { expectedVersion: matched.viewVersion, mode: 'auto' })));
+    json('POST', { expectedVersion: viewVersion, mode: 'auto' })));
   assert.deepEqual(naverExcel.slice(1).map(row => [row[0], row[3]]), [[naverOrder.productOrderId, sharedTracking]]);
 
   const audit = listWorkAuditByOrder(db, sku.orderId);

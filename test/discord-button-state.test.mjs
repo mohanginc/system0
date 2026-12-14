@@ -13,7 +13,7 @@ function fixture(overrides = {}, { fileStatus = 200, afterFile = {}, afterCheck 
     currentSummary: { total: 18, ready: 18, complete: 0 },
     items: [{ id: 1, decision: 'include', registrationState: 'unchecked', productOrderId: '202611160000000001' }],
     issues: [], trackingReview: { groups: [], pendingCount: 0, replacementCount: 0 },
-    fileActions: { create: true, rebuild: false, saved: false, reviewRequired: false, reason: null }, ...overrides };
+    fileActions: { create: true, rebuild: false, saved: false, pendingCount: 18, reviewRequired: false, reason: null }, ...overrides };
   const calls = [], jobs = new Map(); let sequence = 555555555555555550n;
   const event = extra => ({ ...scope, id: String(++sequence), action: 'show_status', date, ...extra });
   const handle = createDiscordHandler({ config, fetcher: async (url, options = {}) => {
@@ -29,6 +29,7 @@ function fixture(overrides = {}, { fileStatus = 200, afterFile = {}, afterCheck 
       Object.assign(jobs.get(route.split('/').at(-1)), body); return Response.json({ request: jobs.get(route.split('/').at(-1)) });
     }
     if (route === '/api/invoices/import' || route === '/api/invoices/7') return Response.json(detail);
+    if (route === '/api/invoices/7/check') { Object.assign(detail, afterCheck); return Response.json(detail); }
     if (route === '/api/invoices/check-date') { Object.assign(detail, afterCheck); return Response.json({ runIds: [7], summary: { succeeded: 1 }, errors: [] }); }
     if (route === '/api/invoices/7/file') {
       if (fileStatus !== 200) { Object.assign(detail, afterFile); return Response.json({ error: '검토 내용이 바뀌었습니다.' }, { status: fileStatus }); }
@@ -89,12 +90,17 @@ test('파일 생성 후에는 보관 엑셀과 네이버 확인을 제공하고 
 });
 
 test('모두 등록 완료면 보관 파일을 받을 수 있고 등록 확인과 재생성을 반복 안내하지 않는다', async () => {
-  const f = fixture({ run: { id: 7, sourceDate: date, savedFileAvailable: true }, currentSummary: { total: 18, ready: 0, complete: 18 },
+  const f = fixture({ run: { id: 7, sourceDate: date, savedFileAvailable: true, generatedAt: '2026-11-16T01:00:00Z' },
+    currentSummary: { total: 18, ready: 0, complete: 18 },
     items: [{ id: 1, decision: 'include', registrationState: 'complete', statusFresh: true }],
-    fileActions: { create: false, rebuild: true, saved: true, reviewRequired: false, reason: '이미 등록되었습니다.' } });
+    fileActions: { create: true, rebuild: true, saved: true, pendingCount: 0, reviewRequired: false, reason: '이미 등록되었습니다.' } });
   const output = await f.handle(f.event());
   assert.deepEqual(files(output), ['보관 엑셀 받기']);
   assert.ok(!labels(output).includes('네이버 등록 확인'));
+  const newFile = await f.handle(f.event({ action: 'rebuild_file' }));
+  assert.match(newFile.content, /이미 등록되었습니다/);
+  assert.equal(newFile.files, undefined);
+  assert.ok(!f.calls.some(route => route.endsWith('/file')));
 });
 
 test('파일 요청 중 409로 검토 상태가 바뀌면 최신 상태를 읽어 다운로드 버튼을 제거한다', async () => {
@@ -126,6 +132,28 @@ test('네이버 확인 뒤에도 송장 선택이 남으면 선택 메뉴를 바
   const output = await f.handle(f.event({ action: 'check_registration' }));
   assert.ok(components(output).some(component => component.type === 3));
   assert.deepEqual(files(output), []);
+});
+
+test('송장 작업 버튼은 그 작업의 등록 상태를 먼저 확인하고 파일 요청으로는 조회하지 않는다', async () => {
+  const unchecked = { decision: 'include', trackingNumber: '45500000001', registrationState: 'unchecked', registrationPrecheck: 'unchecked' };
+  const f = fixture({ items: [unchecked], fileActions: { ...blocked, reason: '네이버 등록 상태를 먼저 확인해 주세요.' } }, {
+    afterCheck: { items: [{ ...unchecked, registrationState: 'pending', registrationPrecheck: 'pending', statusFresh: true }],
+      fileActions: { create: true, saved: false, pendingCount: 1, reviewRequired: false } },
+  });
+  const initial = await f.handle(f.event());
+  assert.match(initial.content, /등록 상태를 먼저 확인/);
+  assert.deepEqual(files(initial), []);
+  const check = components(initial).find(button => button.label === '네이버 등록 확인');
+  assert.ok(check?.custom_id);
+  assert.ok(!f.calls.some(route => route.endsWith('/check') || route.endsWith('/file')));
+  const checked = await f.handle(f.event({ buttonId: check.custom_id }));
+  assert.match(checked.content, /등록용 엑셀 대상 1건/);
+  assert.deepEqual(f.calls.filter(route => /\/check(?:-date)?$/.test(route)), ['/api/invoices/7/check']);
+  const download = components(checked).find(button => button.label === '엑셀 만들기');
+  assert.ok(download?.custom_id);
+  const downloaded = await f.handle(f.event({ buttonId: download.custom_id }));
+  assert.equal(downloaded.files?.length, 1);
+  assert.equal(f.calls.filter(route => /\/check(?:-date)?$/.test(route)).length, 1);
 });
 
 test('네이버 등록 완료·송장 충돌 후에도 안전하게 정정할 수 있는 송장은 수정 메뉴를 제공한다', async () => {

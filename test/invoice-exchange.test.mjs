@@ -20,9 +20,12 @@ const exchange = original => ({ ...original, internalId: '', productName: '[맞�
 
 async function boot(t, originals) {
   const remote = new Map(originals.map(order => [order.productOrderId, order]));
-  const calls = { lookup: [], details: [] }, facts = [];
+  const calls = { lookup: [], details: [] }, facts = [], pending = new Set();
   const naver = { getProductOrderIds: async id => { calls.lookup.push(id); return [...remote.values()].filter(order => order.orderId === id).map(order => order.productOrderId); },
-    queryProductOrders: async ids => { calls.details.push([...ids]); return ids.map(id => { assert.ok(remote.has(id)); return registeredOrder(remote.get(id)); }); } };
+    queryProductOrders: async ids => { calls.details.push([...ids]); return ids.map(id => {
+      assert.ok(remote.has(id));
+      return registeredOrder(remote.get(id), pending.has(id) ? { status: 'PAYED', trackingNumber: '', deliveryCompanyCode: '' } : {});
+    }); } };
   const app = createApp({ databasePath: ':memory:', apiKey: '', client: null, publicOrigin: '', naver });
   const server = await new Promise(resolve => { const listening = app.listen(0, '127.0.0.1', () => resolve(listening)); });
   const base = `http://127.0.0.1:${server.address().port}`, db = app.locals.db;
@@ -53,7 +56,12 @@ async function boot(t, originals) {
   const day = async batch => (await read(`/api/invoices/orders?batchIds=${encodeURIComponent(JSON.stringify([batch.batch.id]))}`)).orders;
   const check = async run => { const response = await request(`/api/invoices/${run.run.id}/check`, { method: 'POST' }); const result = await response.json(); assert.equal(response.status, 200, result.error); return result; };
   const bytes = async (id, action = 'export') => { const response = await request(`/api/invoices/${id}/${action}`); assert.equal(response.status, 200, await response.clone().text()); return Buffer.from(await response.arrayBuffer()); };
-  return { db, facts, calls, add, match, day, check, bytes, read, request };
+  const pendingCheck = async run => {
+    for (const item of run.items) pending.add(item.productOrderId);
+    try { return await check(run); }
+    finally { pending.clear(); }
+  };
+  return { db, facts, calls, add, match, day, check, pendingCheck, bytes, read, request };
 }
 
 // These are the persisted c057/9843 hash contracts, before exchange dispatches were separated.
@@ -95,6 +103,7 @@ function persistOldContract(h, id, version) {
 test('맞교환은 원판매 완료·원본·생성 파일을 바꾸지 않고 별도 출고와 출고번호 오류로 표시한다', async t => {
   const original = sale(), current = sale(2), h = await boot(t, [original, current]);
   const originalBatch = await h.add([original], '2026-11-05'), initial = await h.match([original], [original]);
+  await h.pendingCheck(initial);
   const bytes = await h.bytes(initial.run.id); await h.check(initial);
   const savedRow = h.db.prepare('SELECT * FROM rows WHERE id=?').get(originalBatch.rows[0].id);
   const extra = await h.add([exchange(original), current], '2026-11-07');
@@ -120,10 +129,11 @@ test('같은 주문의 맞교환 출고는 최종 네이버 원본 매칭과 엑
   assert.equal(detail.items.length, 1); assert.equal(detail.items[0].decision, 'include');
   assert.deepEqual(detail.items[0].sourceRows.map(row => row.rowId), [added.rows[0].id]);
   assert.equal(detail.items[0].trackingNumber, original.trackingNumber); assert.equal(detail.outsideSummary.exchange, 1);
+  await h.pendingCheck(detail);
   const workbook = XLSX.read(await h.bytes(detail.run.id), { type: 'buffer' });
   const rows = XLSX.utils.sheet_to_json(workbook.Sheets['발송처리'], { header: 1 });
   assert.equal(rows.length, 2); assert.equal(rows[1][3], original.trackingNumber);
-  await h.check(detail); assert.deepEqual(h.calls.details.flat(), [original.productOrderId]);
+  await h.check(detail); assert.deepEqual(h.calls.details.flat(), [original.productOrderId, original.productOrderId]);
   assert.equal((await h.day(added))[1].state, 'exchange');
 });
 
@@ -171,7 +181,9 @@ test('옛 outside 조회 근거도 맞교환과 분리하고 새 맞교환의 �
 
 test('과거 상품주문 source_rows에 맞교환이 잘못 들어갔으면 조회와 새 엑셀을 막고 저장본은 보존한다', async t => {
   const original = sale(), h = await boot(t, [original]); await h.add([original, exchange(original)], '2026-11-05');
-  const detail = await h.match([original], [original]), bytes = await h.bytes(detail.run.id); await h.check(detail);
+  const detail = await h.match([original], [original]);
+  await h.pendingCheck(detail);
+  const bytes = await h.bytes(detail.run.id); await h.check(detail);
   const record = h.db.prepare('SELECT * FROM invoice_items WHERE id=?').get(detail.items[0].id), sources = JSON.parse(record.source_rows_json);
   sources.push(h.facts[1].source);
   h.db.prepare('UPDATE invoice_items SET source_rows_json=? WHERE id=?').run(JSON.stringify(sources), record.id);

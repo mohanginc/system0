@@ -54,7 +54,7 @@ async function boot(t, originalOrders, remoteOrders = originalOrders, { modelCli
     getProductOrderIds: async orderId => remoteOrders.filter(value => value.orderId === orderId).map(value => value.productOrderId),
     queryProductOrders: async ids => {
       naverCalls.push(ids);
-      return ids.map(id => remoteOrder(byProduct.get(id)));
+      return ids.filter(id => byProduct.has(id)).map(id => remoteOrder(byProduct.get(id)));
     },
   };
   const discordConfig = workHistory ? { ...config, plainMessageChannelIds: [scope.channelId] } : config;
@@ -109,7 +109,7 @@ async function boot(t, originalOrders, remoteOrders = originalOrders, { modelCli
     json('POST', { expectedVersion: view.viewVersion, choices }))).json();
   const file = async (view, mode) => Buffer.from(await (await request(invoicePath(view.run.id) + '/file',
     json('POST', { expectedVersion: view.viewVersion, mode }))).arrayBuffer());
-  const check = () => request('/api/invoices/check-date', json('POST', { date }));
+  const check = id => request(id ? invoicePath(id) + '/check' : '/api/invoices/check-date', json('POST', id ? {} : { date }));
   const setGeneratedAt = (runId, time) => app.locals.db.prepare('UPDATE invoice_runs SET generated_at = ? WHERE id = ?')
     .run(date + 'T' + time + ':00.000Z', runId);
   const setCreatedAt = (runId, time) => app.locals.db.prepare('UPDATE invoice_runs SET created_at = ? WHERE id = ?')
@@ -123,7 +123,8 @@ async function heldAdditionalFileScenario(t, { combined = false, live = false } 
   const unknown = { ...thirteen, trackingNumber: '45660001999' };
   const ordinary = Array.from({ length: 25 }, (_, index) => order(index + 3));
   const orders = [thirteen, fifteen, ...ordinary], parcels = [fifteen, thirteen, unknown, ...ordinary];
-  const remoteOrder = order => order === thirteen || !combined && order === fifteen ? pendingOrder(order) : registeredOrder(order);
+  let archived = false;
+  const remoteOrder = order => !archived || order === thirteen || !combined && order === fifteen ? pendingOrder(order) : registeredOrder(order);
   let modelOptions = {};
   if (live) {
     const { default: OpenAI } = await import('openai');
@@ -139,7 +140,9 @@ async function heldAdditionalFileScenario(t, { combined = false, live = false } 
   const held = view.items.filter(item => [thirteen.productOrderId, fifteen.productOrderId].includes(item.productOrderId));
   view = await app.save(view, held.map(item => ({ id: item.id, decision: 'hold', note: '확실한 항목부터 파일 생성' })),
     view.issues.filter(issue => issue.reviewRequired && !issue.resolved).map(issue => ({ key: issue.key, note: '실물 확인 대기' })));
+  view = await (await app.check(view.run.id)).json();
   const archive = await app.file(view, 'auto');
+  archived = true;
   assert.deepEqual(rows(archive), pairs(ordinary));
   const runId = view.run.id;
   const post = async (endpoint, body, status) => (await app.request(invoicePath(runId) + '/' + endpoint,
@@ -163,7 +166,7 @@ test('두 상품·세 후보 예외를 대화에서 확정하고 웹과 동일�
   assert.deepEqual(webPreview.confirmations.map(row => [row.productOrderId, row.trackingNumber]), pairs([thirteen, fifteen]));
 
   const finished = await app.run('그대로 적용해줘', [tool('read_invoice', { runId }), tool('confirm_invoice_tracking_resolution', { runId }),
-    tool('check_invoice_registration', { date }), tool('read_invoice', { runId }),
+    tool('check_invoice_registration', { date, runId }), tool('read_invoice', { runId }),
     tool('create_invoice_export', { runId, mode: 'pending', productOrderIds: ids, validateOnly: false }), '추가 파일 두 건을 만들었습니다.'],
   { botMessageId: '777777777777777772' });
   assert.equal(finished.files?.length, 1, finished.content);
@@ -195,11 +198,11 @@ async function testCombinedRequest(t, live = false) {
   ], { botMessageId: '777777777777777773' });
   assert.match(review.content, /실제 송장 확정 미리보기/, review.content);
   const completed = await app.run('좋아, 그대로 진행해줘', [
-    tool('read_invoice', { runId }), tool('check_invoice_registration', { date }),
+    tool('read_invoice', { runId }), tool('check_invoice_registration', { date, runId }),
     output => {
       assert.equal(output.confirmationRequired, true);
       return tool('confirm_invoice_tracking_resolution', { runId });
-    }, tool('check_invoice_registration', { date }),
+    }, tool('check_invoice_registration', { date, runId }),
     tool('read_invoice', { runId }), tool('create_invoice_export', { runId, mode: 'pending', productOrderIds: ids, validateOnly: false }),
     '1건은 등록 완료입니다.',
   ], { botMessageId: '777777777777777774' });
@@ -324,7 +327,7 @@ test('상품주문번호로 찾은 분리 배송 건을 비교·정정·재조�
       assert.equal(item(result, a).naverRegistration.matches, false);
       return tool('select_invoice_tracking', { runId, productOrderId: a.productOrderId, trackingNumber: a.trackingNumber, mode: 'assign' });
     },
-    result => { assert.equal(result.ok, true); return tool('check_invoice_registration', { date }); },
+    result => { assert.equal(result.ok, true); return tool('check_invoice_registration', { date, runId }); },
     result => { assert.equal(result.ok, true); return tool('read_invoice', { runId }); },
     result => { assert.equal(item(result, a).naverRegistration.matches, true); return '정정한 송장으로 등록을 확인했습니다.'; },
   ]);
@@ -350,7 +353,7 @@ test('네이버 발송 대상 밖의 같은 출고 건은 저장 주문과 로�
   assert.equal(before.unmatchedCouriers.find(row => row.trackingNumber === outside.trackingNumber)?.internalId, outside.internalId);
 
   const output = await s.run(`${date} 네이버 등록 상태를 조회하고 참고할 출고는 어느 파일에서 찾았는지 쉽게 알려줘`, [
-    tool('check_invoice_registration', { date }),
+    tool('check_invoice_registration', { date, runId: null }),
     result => { assert.deepEqual(result.runIds, [runId]); return tool('read_invoice', { runId }); },
     result => {
       const notes = result.sourceNotes.filter(note => note.orderId === outside.orderId || note.trackingNumbers.includes(outside.trackingNumber));
@@ -376,12 +379,14 @@ test('네이버 발송 대상 밖의 같은 출고 건은 저장 주문과 로�
 });
 
 test('조회와 대화에서 확인한 송장 작업은 날짜 링크로 표시하고 임의 작업번호는 가립니다', async t => {
-  const a = order(1), s = await boot(t, [a]);
+  let registered = false;
+  const a = order(1), s = await boot(t, [a], [a], { remoteOrder: order => registered ? registeredOrder(order) : pendingOrder(order) });
   const before = await s.start([a]), runId = before.run.id;
   s.setCreatedAt(runId, '00:52');
-  await s.file(await s.get(runId), 'export');
+  const archived = await s.file(await (await s.check(runId)).json(), 'export');
+  registered = true;
   const output = await s.run(`${date} 네이버 송장 등록 상태를 알려줘`, [
-    tool('check_invoice_registration', { date }),
+    tool('check_invoice_registration', { date, runId: null }),
     result => {
       assert.deepEqual(result.runIds, [runId]);
       return `송장 작업 #${runId}에서 등록을 확인했습니다.\n`
@@ -394,7 +399,22 @@ test('조회와 대화에서 확인한 송장 작업은 날짜 링크로 표시�
   assert.ok(output.content.includes(`${workLink}의 내역과 ${workLink}의 번호입니다.`), output.content);
   assert.ok(output.content.includes(`주문 작업 #${runId}와 확인되지 않은 송장 작업은`), output.content);
   assert.doesNotMatch(output.content, /#99999/);
-  await s.run('보관 엑셀을 다시 보내줘', [tool('read_invoice', { runId }), tool('get_invoice_file', { runId, mode: 'saved' }), '보관 엑셀입니다.']);
+  const archiveOnly = await s.run('보관 엑셀을 보내고, 지금 미등록 건으로 새 파일도 만들어줘', [
+    tool('read_invoice', { runId }),
+    result => {
+      assert.equal(result.fileActions.pendingCount, 0);
+      return tool('get_invoice_file', { runId, mode: 'export' });
+    },
+    result => {
+      assert.equal(result.ok, false);
+      assert.equal(result.webRunId, runId);
+      return tool('get_invoice_file', { runId, mode: 'saved' });
+    },
+    '보관 엑셀입니다.',
+  ]);
+  assert.equal(archiveOnly.files?.length, 1, archiveOnly.content);
+  assert.deepEqual(archiveOnly.files[0].attachment, archived);
+  assert.deepEqual(s.webCalls.filter(call => call.route.endsWith('/file')).map(call => call.body.mode), ['saved']);
   const recommendation = await s.run('오늘 할 일 추천해줘', [`송장 작업 #${runId}의 등록 상태를 확인해 주세요.`]);
   assert.ok(recommendation.content.includes(workLink), recommendation.content);
   assert.doesNotMatch(recommendation.content, /#\d+/);
@@ -402,14 +422,14 @@ test('조회와 대화에서 확인한 송장 작업은 날짜 링크로 표시�
 
 test('누락을 확인해 보류·제외 사유를 저장하고 남은 주문만 웹과 같은 업로드 엑셀에 담습니다', async t => {
   const ready = order(1), hold = order(2, { recipient: '가상보류인' }), exclude = order(3, { recipient: '가상제외인' });
-  const s = await boot(t, [ready]);
+  const s = await boot(t, [ready], [ready], { remoteOrder: pendingOrder });
   const before = await s.start([ready, hold, exclude], [ready]), runId = before.run.id;
   const decisions = [
     { productOrderId: hold.productOrderId, decision: 'hold', note: '송장 누락' },
     { productOrderId: exclude.productOrderId, decision: 'exclude', note: '별도 처리' },
   ];
   const output = await s.run('작업 ' + runId + ' 확인해서 ' + hold.productOrderId + ' 송장 누락으로 보류하고 '
-    + exclude.productOrderId + ' 별도 처리로 제외한 뒤 남은 업로드용 엑셀만 줘', [
+    + exclude.productOrderId + ' 별도 처리로 제외한 뒤 네이버 등록을 확인하고 미등록 엑셀을 줘', [
     tool('read_invoice', { runId }),
     result => {
       const missing = result.issues.filter(issue => issue.kind === 'missing_saved_order');
@@ -417,7 +437,8 @@ test('누락을 확인해 보류·제외 사유를 저장하고 남은 주문만
       return tool('save_invoice_review', { runId, changes: decisions, warnings: [] });
     },
     result => { assert.equal(result.ok, true); return tool('read_invoice', { runId }); },
-    result => { assert.equal(item(result, hold).decision, 'hold'); return tool('get_invoice_file', { runId, mode: 'export' }); },
+    result => { assert.equal(item(result, hold).decision, 'hold'); return tool('check_invoice_registration', { date, runId }); },
+    result => { assert.equal(item(result, ready).registrationPrecheck, 'pending'); return tool('get_invoice_file', { runId, mode: 'export' }); },
     result => { assert.equal(result.ok, true); return `남은 주문의 업로드용 엑셀입니다. ${hold.productOrderId} 보류, ${exclude.productOrderId} 제외.`; },
   ]);
   assert.equal(output.files?.length, 1, output.content);
@@ -464,16 +485,16 @@ test('네이버 원본과 이름이 달라도 웹 표시 이름으로 보고하�
 
 test('날짜에서 두 작업을 찾고 오전 보관본과 오후 최신 매칭 재생성 파일을 각각 반환합니다', async t => {
   const a = order(1), b = order(2);
-  const s = await boot(t, [a, b]);
-  const first = await s.start([a]), savedFirst = await s.file(first, 'export');
+  const s = await boot(t, [a, b], [a, b], { remoteOrder: pendingOrder });
+  const first = await s.start([a]), savedFirst = await s.file(await (await s.check(first.run.id)).json(), 'export');
   const second = await s.start([b], [{ ...b, round: 1 }, { ...b, trackingNumber: '04550000009', round: 2 }]);
   const group = second.trackingReview.groups[0];
   const select = (view, trackingNumber) => s.select(view, [{ key: group.key, trackingNumber, mode: 'split' }]);
   const selected = await select(second, b.trackingNumber);
-  const savedSecond = await s.file(selected, 'export');
+  const savedSecond = await s.file(await (await s.check(selected.run.id)).json(), 'export');
   const changedNumber = '04550000009';
   const changed = await select(await s.get(second.run.id), changedNumber);
-  const webRebuilt = await s.file(changed, 'rebuild');
+  const webRebuilt = await s.file(await (await s.check(changed.run.id)).json(), 'rebuild');
   s.setGeneratedAt(first.run.id, '01:00');
   s.setGeneratedAt(second.run.id, '06:00');
   s.setCreatedAt(first.run.id, '00:52');
@@ -510,9 +531,9 @@ test('날짜에서 두 작업을 찾고 오전 보관본과 오후 최신 매칭
 });
 
 test('한 요청에서 기존 파일을 받고 보류를 저장한 뒤 남은 건의 새 엑셀을 생성합니다', async t => {
-  const a = order(1), b = order(2), s = await boot(t, [a, b]);
-  const initial = await s.start([a, b]), runId = initial.run.id, archived = await s.file(initial, 'export');
-  const event = s.event('먼저 ' + b.productOrderId + '의 작업을 찾아 보관 엑셀을 줘. 그 다음 그 주문에 샘플 확인이라고 남기고 보류해서 발송용도 별도로 줘');
+  const a = order(1), b = order(2), s = await boot(t, [a, b], [a, b], { remoteOrder: pendingOrder });
+  const initial = await s.start([a, b]), runId = initial.run.id, archived = await s.file(await (await s.check(runId)).json(), 'export');
+  const event = s.event('먼저 ' + b.productOrderId + '의 작업을 찾아 보관 엑셀을 줘. 그 다음 그 주문에 샘플 확인이라고 남기고 보류해서 네이버 등록 확인도 한 뒤 발송용을 별도로 줘');
   const output = await s.run(event, [
     tool('find_invoice_order', { productOrderId: b.productOrderId }),
     result => tool('read_invoice', { runId: result.matches[0].runId }),
@@ -522,7 +543,8 @@ test('한 요청에서 기존 파일을 받고 보류를 저장한 뒤 남은 �
       return tool('save_invoice_review', { runId, changes: [{ productOrderId: b.productOrderId, decision: 'hold', note: '샘플 확인' }], warnings: [] });
     },
     tool('read_invoice', { runId }),
-    result => { assert.equal(item(result, b).hasReviewNote, true); return tool('get_invoice_file', { runId, mode: 'export' }); },
+    result => { assert.equal(item(result, b).hasReviewNote, true); return tool('check_invoice_registration', { date, runId }); },
+    tool('get_invoice_file', { runId, mode: 'export' }),
     result => { assert.equal(result.ok, true); return '보관본과 남은 건의 새 파일입니다.'; },
   ]);
   assert.equal(output.files?.length, 2, output.content);
@@ -647,11 +669,11 @@ test('후보가 아닌 송장은 직접 이유를 보고하고 웹 이동으로 
 });
 
 test('같은 날짜에 후보 작업이 둘이면 웹 링크를 붙이지 않고 대상만 확인합니다', async t => {
-  const a = order(1), b = order(2), s = await boot(t, [a, b]);
+  const a = order(1), b = order(2), s = await boot(t, [a, b], [a, b], { remoteOrder: pendingOrder });
   const first = await s.start([a]);
-  await s.file(first, 'export');
+  await s.file(await (await s.check(first.run.id)).json(), 'export');
   const second = await s.start([b]);
-  await s.file(second, 'export');
+  await s.file(await (await s.check(second.run.id)).json(), 'export');
   s.setGeneratedAt(first.run.id, '01:00');
   s.setGeneratedAt(second.run.id, '02:00');
   const output = await s.run(`${date} 오전 작업 보관본 줘`, [

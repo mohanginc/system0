@@ -22,7 +22,7 @@ function printedFile(boxes) {
 
 async function scenario(t, naverOrders) {
   t.mock.timers.enable({ apis: ['Date'], now: Date.parse(date + 'T01:00:00Z') });
-  const addressCalls = [], sellerReads = [];
+  const addressCalls = [], sellerReads = [], sellerRegistered = new Map();
   const client = { responses: { async create(request) {
     const rows = JSON.parse(request.input);
     if (request.text?.format.name === 'invoice_addresses') {
@@ -37,10 +37,12 @@ async function scenario(t, naverOrders) {
   const naver = { listNewOrders: async () => ({ orders: naverOrders }), confirmProductOrders: async ids => ({ confirmedIds: ids }),
     queryProductOrders: async ids => {
       sellerReads.push(ids);
-      return naverOrders.filter(order => ids.includes(order.productOrderId)).map(order => ({
-        ...order, remainQuantity: 1, status: 'PAYED', trackingNumber: '', deliveryCompanyCode: '',
-        recipient: destination.name, phone: destination.tel1, address: destination.baseAddress, detailAddress: destination.detailedAddress,
-      }));
+      return naverOrders.filter(order => ids.includes(order.productOrderId)).map(order => {
+        const trackingNumber = sellerRegistered.get(order.productOrderId) || '';
+        return { ...order, remainQuantity: 1, status: trackingNumber ? 'DELIVERING' : 'PAYED', trackingNumber,
+          deliveryCompanyCode: trackingNumber ? 'KGB' : '', recipient: destination.name, phone: destination.tel1,
+          address: destination.baseAddress, detailAddress: destination.detailedAddress };
+      });
     } };
   const app = createApp({ databasePath: ':memory:', client, model: 'fixture', naver, apiKey: '', discordConfig: null });
   const server = await new Promise(resolve => {
@@ -90,7 +92,7 @@ async function scenario(t, naverOrders) {
   const upload = boxes => read(invoicesPath + '/import', multipart({ sourceDate: date, deliveryCompanyCode: 'KGB' },
     [['courierFiles', printedFile(boxes)]]), 201);
   const dispatchBox = async id => (await read(boxesPath)).boxes.find(box => box.id === id);
-  return { request, read, collect, register, manual, coupang, upload, dispatchBox, addressCalls, sellerReads };
+  return { request, read, collect, register, manual, coupang, upload, dispatchBox, addressCalls, sellerReads, sellerRegistered };
 }
 
 const runPath = view => invoicesPath + '/' + view.run.id;
@@ -101,7 +103,7 @@ const shippingRows = buffer => workbookRows(buffer, '발송처리').slice(1).map
 
 test('주소 판단 보류는 같은 원본 송장만 연결하고 네이버 엑셀과 판매채널 완료를 분리한다', async t => {
   const knownOrder = naverOrder(1), reviewOrder = naverOrder(2);
-  const { request, read, collect, register, manual, coupang, upload, dispatchBox, addressCalls, sellerReads } =
+  const { request, read, collect, register, manual, coupang, upload, dispatchBox, addressCalls, sellerReads, sellerRegistered } =
     await scenario(t, [knownOrder, reviewOrder]);
   await collect();
   const known = await register(knownOrder, { trackingNumber: '45689000001', courierAddress: savedAddress });
@@ -137,6 +139,10 @@ test('주소 판단 보류는 같은 원본 송장만 연결하고 네이버 엑
     assert.ok(review.dispatchAddress && review.key && review.source);
     assert.equal((await dispatchBox(box.id)).tracking?.number, undefined);
   }
+  await request(runPath(view) + '/file', json('POST', { mode: 'auto', expectedVersion: view.viewVersion }), 400);
+  assert.equal(sellerReads.length, callsBeforeReview);
+  const check = () => read(runPath(view) + '/check', json('POST', {}));
+  view = await check();
   const saved = await download(await request(runPath(view) + '/file', json('POST', { mode: 'auto', expectedVersion: view.viewVersion })));
   assert.deepEqual(shippingRows(saved), [[knownOrder.productOrderId, known.trackingNumber]]);
 
@@ -174,12 +180,23 @@ test('주소 판단 보류는 같은 원본 송장만 연결하고 네이버 엑
   const afterNaver = await dispatchBox(reviewedNaver.id);
   assert.equal(afterNaver.tracking.number, reviewedNaver.trackingNumber);
   assert.equal(afterNaver.completedAt, null);
-  assert.equal(sellerReads.length, callsBeforeReview, '주소 확인만으로 네이버 등록 상태를 조회하지 않습니다.');
+  assert.equal(sellerReads.length, callsBeforeReview + 1, '주소 확인만으로 네이버 등록 상태를 조회하지 않습니다.');
+  const itemFor = order => view.items.find(item => item.productOrderId === order.productOrderId);
+  assert.equal(itemFor(reviewOrder).registrationPrecheck, 'unchecked');
+  const beforeCheck = await download(await request(runPath(view) + '/file',
+    json('POST', { mode: 'export', expectedVersion: view.viewVersion })));
+  assert.deepEqual(shippingRows(beforeCheck), [[knownOrder.productOrderId, known.trackingNumber]]);
+
+  sellerRegistered.set(knownOrder.productOrderId, known.trackingNumber);
+  view = await check();
+  assert.deepEqual(sellerReads.at(-1).sort(), [knownOrder.productOrderId, reviewOrder.productOrderId].sort());
+  assert.deepEqual([itemFor(knownOrder).registrationPrecheck, itemFor(reviewOrder).registrationPrecheck], ['complete', 'pending']);
+  assert.equal(view.fileActions.pendingCount, 1);
 
   const regenerated = await download(await request(runPath(view) + '/file',
     json('POST', { mode: 'export', expectedVersion: view.viewVersion })));
-  assert.deepEqual(shippingRows(regenerated).sort(),
-    [[knownOrder.productOrderId, known.trackingNumber], [reviewOrder.productOrderId, reviewedNaver.trackingNumber]].sort());
+  assert.deepEqual(shippingRows(regenerated), [[reviewOrder.productOrderId, reviewedNaver.trackingNumber]]);
+  assert.equal(sellerReads.length, callsBeforeReview + 2);
   const original = await download(await request(runPath(view) + '/download'));
   assert.deepEqual(original, saved);
   assert.equal((await dispatchBox(different.id)).tracking?.number, undefined);

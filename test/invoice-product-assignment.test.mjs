@@ -33,10 +33,15 @@ const excelRows = bytes => {
 };
 
 async function setup(t, { sameInternal = false, naver, fileBacked = false } = {}) {
-  let outsideCalls = 0;
+  let outsideCalls = 0, checkingForBuild = false;
   const temporary = fileBacked ? mkdtempSync(path.join(os.tmpdir(), 'system0-assignment-test-')) : null;
+  const products = new Map([high, superHigh].map(product => [product.productOrderId, product]));
+  const pendingOrder = product => registeredOrder(product, { status: 'PAYED', trackingNumber: '', deliveryCompanyCode: '' });
   const options = { databasePath: temporary ? path.join(temporary, 'test.sqlite') : ':memory:', apiKey: '', client: null, discordConfig: null,
-    naver: naver || { queryProductOrders: async () => { outsideCalls++; throw new Error('실제 네이버 API 호출 금지'); } } };
+    naver: naver || { queryProductOrders: async ids => {
+      if (!checkingForBuild) { outsideCalls++; throw new Error('엑셀 생성 전 명시적 확인에서만 네이버 API를 조회합니다.'); }
+      return ids.map(id => pendingOrder(products.get(id)));
+    } } };
   let app = createApp(options), db = app.locals.db, server, base;
   const listen = async () => {
     server = await new Promise(resolve => { const value = app.listen(0, '127.0.0.1', () => resolve(value)); });
@@ -75,7 +80,14 @@ async function setup(t, { sameInternal = false, naver, fileBacked = false } = {}
     const body = await response.json(); assert.equal(response.status, 200, JSON.stringify(body)); return body;
   };
   const build = async before => {
-    const response = await fetch(base + `/api/invoices/${before.run.id}/file`, jsonOptions({ mode: 'auto', expectedVersion: before.viewVersion }));
+    const route = `/api/invoices/${before.run.id}`;
+    checkingForBuild = true;
+    let checked;
+    try {
+      const result = await fetch(base + route + '/check', { method: 'POST' });
+      checked = await result.json(); assert.equal(result.status, 200, JSON.stringify(checked));
+    } finally { checkingForBuild = false; }
+    const response = await fetch(base + route + '/file', jsonOptions({ mode: 'export', expectedVersion: checked.viewVersion }));
     const bytes = Buffer.from(await response.arrayBuffer()); assert.equal(response.status, 200, bytes.toString('utf8')); return bytes;
   };
   const assertSourceUntouched = () => { assert.equal(sourceSnapshot(), savedSource); assert.equal(outsideCalls, 0); };
@@ -260,7 +272,7 @@ test('수취 정보가 다른 송장은 거절하고 네이버 등록 여부와 
       assert.equal(item.naverRegistration.matches, true);
       assert.deepEqual(item.blockingIssueKeys, [], '최신 API가 확인한 송장을 과거 원본의 송장 차이로 계속 막으면 안 됩니다.');
     }
-    assert.equal(checked.fileActions.reviewRequired, false);
+    assert.equal(checked.fileActions.pendingCount, 0);
     s.assertSourceUntouched();
   });
 });
@@ -344,11 +356,14 @@ test('system0에서 반대로 선택한 두 송장을 네이버 조회와 비교
 
 test('네이버 조회 후에도 김은영의 완료·충돌 두 상품을 각각 정정하고 재조회 전까지 과거 관측과 엑셀을 보존한다', async t => {
   const byId = new Map([high, superHigh].map(order => [order.productOrderId, order]));
-  const s = await setup(t, { naver: { queryProductOrders: async ids => ids.map(id => registeredOrder(byId.get(id), { trackingNumber: superHigh.trackingNumber })) } });
+  let registered = false;
+  const s = await setup(t, { naver: { queryProductOrders: async ids => ids.map(id => registeredOrder(byId.get(id), registered
+    ? { trackingNumber: superHigh.trackingNumber } : { status: 'PAYED', trackingNumber: '', deliveryCompanyCode: '' })) } });
   const initial = await s.start();
   const wrong = await s.select(initial, [{ ...choiceFor(initial, high), trackingNumber: superHigh.trackingNumber },
     { ...choiceFor(initial, superHigh), trackingNumber: high.trackingNumber }]);
   const originalFile = await s.build(wrong);
+  registered = true;
   const response = await fetch(s.base + `/api/invoices/${wrong.run.id}/check`, { method: 'POST' });
   const observed = await response.json(); assert.equal(response.status, 200, JSON.stringify(observed));
   assert.equal(itemFor(observed, high).registrationState, 'complete');

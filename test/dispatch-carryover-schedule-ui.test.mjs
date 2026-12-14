@@ -51,8 +51,8 @@ test('테스트14 · 23시 55분 이후 등록과 조회 실패·다른 송장�
   const file = labelsFor(boxes);
   reads.length = 0;
   const match = await read(invoicePath + '/import', multipart({ sourceDate: days.d2, deliveryCompanyCode: 'KGB' }, [['courierFiles', file]]), 201);
-  assert.equal(match.fileActions.pendingCount, 3);
-  assert.ok(match.fileActions.create);
+  assert.equal(match.fileActions.pendingCount, 0);
+  assert.equal(match.fileActions.create, false);
   assert.deepEqual(match.items.map(item => item.registrationState), ['unchecked', 'unchecked', 'unchecked']);
   assert.deepEqual(reads, []);
   const [late, failed, mismatch] = boxes;
@@ -129,6 +129,11 @@ test('테스트16 · 브라우저 송장 처리와 봇 보관본, 누락 상자�
   assert.equal(view.issues.length, 0);
   assert.equal(view.items[0].registrationState, 'unchecked');
   await page.locator('#check-button').waitFor();
+  assert.equal(await page.locator('#export-button').isEnabled(), false);
+  const checkedBeforeExport = page.waitForResponse(response => response.url().endsWith(`${invoicePath}/${view.run.id}/check`));
+  await page.locator('#check-button').click();
+  assert.equal((await checkedBeforeExport).status(), 200);
+  await page.getByText('네이버 미등록', { exact: true }).waitFor();
   assert.equal(await page.locator('#export-button').isEnabled(), true);
   const downloading = page.waitForEvent('download');
   await page.locator('#export-button').click();
@@ -138,14 +143,15 @@ test('테스트16 · 브라우저 송장 처리와 봇 보관본, 누락 상자�
   const bytes = Buffer.concat(chunks);
   assert.deepEqual(workbookRows(bytes).slice(1).map(row => [row[0], row[3]]), [[included.productOrderId, included.trackingNumber]]);
   await page.getByText('네이버 등록용 엑셀을 만들었습니다.', { exact: true }).waitFor();
-  assert.deepEqual(reads, []);
+  assert.deepEqual(reads, [[included.productOrderId]]);
   const exported = await read(`${invoicePath}/${view.run.id}`);
-  assert.equal(exported.items[0].registrationState, 'unchecked');
+  assert.equal(exported.items[0].registrationState, 'pending');
 
-  const checkedAfterExport = page.waitForResponse(response => response.url().endsWith(invoicePath + '/check-date'));
+  const checkedAfterExport = page.waitForResponse(response => response.url().endsWith(`${invoicePath}/${view.run.id}/check`));
   await page.locator('#check-button').click();
   assert.equal((await checkedAfterExport).status(), 200);
-  assert.ok(reads.some(ids => ids.includes(included.productOrderId)));
+  await page.getByText('네이버 미등록', { exact: true }).waitFor();
+  assert.deepEqual(reads, [[included.productOrderId], [included.productOrderId]]);
 
   await page.goto(baseUrl + `/?dispatch=pending`);
   await page.locator('.box-tracking').getByText(included.trackingNumber, { exact: false }).waitFor();
