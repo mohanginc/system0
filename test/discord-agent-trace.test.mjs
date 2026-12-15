@@ -44,7 +44,7 @@ test('업무 도구 추적은 입력 범위·결과 건수·실행 거절을 남
 test('업무 도구의 부분 결과와 잘못된 도구 요청을 구분해 기록한다', async () => {
   const events = [];
   await run([
-    step('check_invoice_registration', { runId: null, date: '2026-11-23' }),
+    step('check_invoice_registration', { runId: null, date: '2026-11-23', includeCarryover: true }),
     { output: [{ type: 'function_call', name: 'get_invoice_file', call_id: 'invalid', arguments: privateText }] },
     step(privateText, { text: privateText }), final,
   ], event => events.push(event), async (route, body) => {

@@ -1250,7 +1250,7 @@ test('디스코드에서 27일 실패 작업을 다시 요청하면 보관 원�
       assert.equal(result.fileActions.create, false);
       assert.notEqual(result.runId, failedId);
       rematchedId = result.runId;
-      name = 'check_invoice_registration'; args = { runId: rematchedId, date };
+      name = 'check_invoice_registration'; args = { runId: rematchedId, date, includeCarryover: false };
     } else if (outputs.length === 3) {
       assert.equal(outputs[2].ok, true);
       assert.equal(outputs[2].fileActions.pendingCount, products.length);

@@ -78,7 +78,7 @@ test('일요일 작업의 등록 확인에서 토요일 보류 송장만 찾아 
   h.status(latest); h.status(noResponse);
   h.calls.length = 0;
   await h.bot('12월 13일 네이버 송장 등록 확인하고 아직 남은 이전 출고 주문도 확인해줘.', [
-    ['check_invoice_registration', { runId: null, date: sunday }],
+    ['check_invoice_registration', { runId: null, date: sunday, includeCarryover: true }],
     result => {
       assert.deepEqual(result.boxSummary, { complete: 2, pending: 0, conflict: 0, failed: 0 });
       assert.deepEqual(result.boxes.map(box => box.boxId).sort(), [latest.id, noResponse.id].sort());
@@ -110,29 +110,44 @@ test('토요일·일요일 상자를 같은 파일로 연결하면 주말 양쪽
 });
 
 test('열린 송장 작업은 자기 행을 확인하고 이월 요청 시 이전 상자도 별도로 확인한다', async t => {
-  const h = await weekend(t);
-  const [older] = await h.register(saturday, [8]);
-  const previous = await h.match(saturday, [older]);
-  const [newer] = await h.register(sunday, [9]);
-  h.advance(monday);
-  const current = await h.match(sunday, [newer]);
-  h.status(older);
-  h.status(newer, 'PAYED');
-  h.calls.length = 0;
+  for (const channel of ['웹', '디스코드']) await t.test(channel, async subtest => {
+    const h = await weekend(subtest);
+    const [older] = await h.register(saturday, [8]);
+    const previous = await h.match(saturday, [older]);
+    const [newer] = await h.register(sunday, [9]);
+    h.advance(monday);
+    const { run: { id: runId } } = await h.match(sunday, [newer]);
+    h.status(older);
+    h.status(newer, 'PAYED');
+    h.calls.length = 0;
 
-  const check = '/api/invoices/' + current.run.id + '/check';
-  const currentOnly = await h.read(check, json('POST', {}));
-  assert.equal(currentOnly.items[0].registrationPrecheck, 'pending');
-  assert.deepEqual(h.calls.flat(), [newer.order.productOrderId]);
-  assert.deepEqual((await h.board()).map(box => box.id).sort(), [older.id, newer.id].sort());
+    async function checkRun(includeCarryover) {
+      if (channel === '웹') return h.read('/api/invoices/' + runId + '/check', json('POST', { includeCarryover }));
+      let checked;
+      const request = includeCarryover ? '이 작업과 토요일 이월 상자의 네이버 등록 상태를 확인해줘.' : '이 작업의 네이버 등록 상태만 확인해줘.';
+      const reply = await h.bot(`송장 작업 #${runId} ${request}`, [
+        ['read_invoice', { runId }],
+        ['check_invoice_registration', { runId, date: sunday, includeCarryover }],
+        result => { checked = result; return '네이버 등록 상태를 확인했습니다.'; },
+      ]);
+      assert.match(reply.content, /네이버 등록 조회/);
+      return checked;
+    }
 
-  h.advance(monday, '09');
-  h.calls.length = 0;
-  const confirmed = await h.read(check, json('POST', { includeCarryover: true }));
-  assert.equal(confirmed.run.id, current.run.id);
-  assert.equal(confirmed.items[0].registrationPrecheck, 'pending');
-  assert.deepEqual(confirmed.registrationCheck.boxSummary, { complete: 1, pending: 1, conflict: 0, failed: 0 });
-  assert.ok(confirmed.registrationCheck.runIds.includes(previous.run.id));
-  assert.deepEqual(h.calls.flat().sort(), [older.order.productOrderId, newer.order.productOrderId].sort());
-  assert.deepEqual((await h.board()).map(box => box.id), [newer.id]);
+    const currentOnly = await checkRun(false);
+    assert.equal(currentOnly.registrationCheck, undefined);
+    assert.equal(currentOnly.items[0].registrationPrecheck, 'pending');
+    assert.deepEqual(h.calls.flat(), [newer.order.productOrderId]);
+    assert.deepEqual((await h.board()).map(box => box.id).sort(), [older.id, newer.id].sort());
+
+    h.advance(monday, '09');
+    h.calls.length = 0;
+    const confirmed = await checkRun(true);
+    assert.equal(confirmed.runId ?? confirmed.run.id, runId);
+    assert.equal(confirmed.items[0].registrationPrecheck, 'pending');
+    assert.deepEqual(confirmed.registrationCheck.boxSummary, { complete: 1, pending: 1, conflict: 0, failed: 0 });
+    assert.ok(confirmed.registrationCheck.runIds.includes(previous.run.id));
+    assert.deepEqual(h.calls.flat().sort(), [older.order.productOrderId, newer.order.productOrderId].sort());
+    assert.deepEqual((await h.board()).map(box => box.id), [newer.id]);
+  });
 });

@@ -201,6 +201,39 @@ test('업무 채널에서 다른 직원이 대화를 이어받아도 기존 승�
   assert.deepEqual(load('두 번째 걸로 적용해줘'), { status: 'ambiguous', conversationId: null, turns: [], pending: null, runIds: [26, 25] });
 });
 
+test('정확한 후보 번호로 오늘의 담당자 대화를 찾고 같은 번호가 여러 작업에 있으면 먼저 확인합니다', t => {
+  const s = setup(t), trackingNumber = '45621523006';
+  const productOrderId = '2026111900000001', groupKey = '2'.repeat(24);
+  const offered = { runId: 24, viewVersion: '1'.repeat(64), productOrderIds: [productOrderId], trackingGroupKeys: [groupKey],
+    trackingChoices: [{ groupKey, trackingNumber, mode: 'replace' }] };
+  const { conversationId } = s.save(1, { pending: offered });
+  const load = (text, userId = scope.userId, now = start + 10_000) => loadDiscordConversation(s.db,
+    { ...scope, userId, text, replyToId: null, useWorkHistory: true }, now);
+  assert.equal(load(trackingNumber).conversationId, conversationId);
+  assert.equal(load(`송장 ${trackingNumber}으로 연결해 주세요.`).conversationId, conversationId);
+  assert.equal(load(trackingNumber, '666666666666666666').status, 'none');
+  assert.equal(load(trackingNumber, scope.userId, start + day).status, 'none');
+
+  s.save(2, { pending: { ...offered, runId: 25, productOrderIds: ['2026111900000002'] } });
+  assert.deepEqual(load(trackingNumber).runIds, [25, 24]);
+  assert.equal(load(trackingNumber).status, 'ambiguous');
+});
+
+test('원송장 라벨 확인은 목록을 받은 한 직원의 현재 제안만 이어받습니다', t => {
+  const s = setup(t), trackingNumber = '45621523006';
+  const productOrderId = '2026111900000001', groupKey = '2'.repeat(24);
+  const offered = { runId: 24, viewVersion: '1'.repeat(64), productOrderIds: [productOrderId], trackingGroupKeys: [groupKey],
+    originalChoices: [{ groupKey, trackingNumber, productOrderIds: [productOrderId] }] };
+  const { conversationId } = s.save(1, { pending: offered });
+  const load = (text, replyToId = null, userId = scope.userId) => loadDiscordConversation(s.db,
+    { ...scope, userId, text, replyToId, useWorkHistory: true }, start + 10_000);
+  assert.equal(load(trackingNumber).conversationId, conversationId);
+  assert.deepEqual(load('맞아요').pending, offered);
+  assert.deepEqual(load(`실제 라벨에서 ${trackingNumber}을 확인했어요.`).pending, offered);
+  assert.equal(load(trackingNumber, botMessage(1), '666666666666666666').pending, null);
+  assert.equal(load('맞아요', botMessage(1), '666666666666666666').pending, null);
+});
+
 test('3일을 넘긴 메시지는 대화에 다시 들어오지 않고 남은 최근 5턴만 반환합니다', t => {
   const s = setup(t), privateUrl = 'https://cdn.discordapp.com/attachments/1/2/orders.xlsx';
   const { conversationId } = s.save(1, { userText: privateUrl }, start);

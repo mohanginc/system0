@@ -500,7 +500,7 @@ function matchClass(state) {
 }
 function matchLabel(state) {
   if (outsideLabels[state]) return outsideLabels[state];
-  return { ready: '송장 찾음', complete: '등록 확인 완료', hold: '충돌·판단 필요', excluded: '제외',
+  return { ready: '송장 연결', complete: '등록 확인 완료', hold: '충돌·판단 필요', excluded: '제외',
     invalid_id: '연결 번호 확인 필요', missing_courier: '대응 송장 없음', missing_naver: '네이버 자료 없음', outside_scope: '선택한 작업에 없음',
     missing_saved_order: '확인한 주문 자료 없음', unsupported_mall: '미지원 몰 확인 필요', source_deleted: '원본 자료 없음', not_matched: '송장 매칭 전', not_targeted: '최근 송장 처리 대상 아님', conflict: '충돌·판단 필요' }[state] || '확인 필요';
 }
@@ -566,7 +566,9 @@ function orderReviewStatuses(order, linked) {
     if (state === 'complete' && (item.registrationPrecheck === 'complete' || remote?.matches === true)) {
       return [{ label: '동일 송장 등록 완료', tone: 'is-registered', item }];
     }
-    return state === 'pending' && !order.latestStatus?.readonly ? [{ label: '송장 찾음', tone: 'is-unregistered', item }] : [];
+    const linkedForExport = item.trackingNumber && item.decision === 'include' && !item.blockingIssueKeys?.length;
+    return state === 'pending' && !order.latestStatus?.readonly && linkedForExport
+      ? [{ label: matchLabel('ready'), tone: 'is-linked', item }] : [];
   });
   if (!statuses.length && order.state === 'canceled') return [{ label: '취소 완료', tone: 'is-canceled' }];
   if (!statuses.length && order.state === 'returned') return [{ label: '반품 완료', tone: 'is-returned' }];
@@ -575,7 +577,7 @@ function orderReviewStatuses(order, linked) {
 function reviewControls(original) {
   const item = draftItem(original), group = element('div', undefined, 'item-review');
   const decision = element('select', undefined, 'item-decision'); decision.dataset.itemId = String(item.id); decision.setAttribute('aria-label', `${item.productOrderId} 처리 방법`);
-  for (const [value, text] of [['include', '송장 찾음'], ['hold', '확인·보류'], ['exclude', '이번 처리에서 제외']]) {
+  for (const [value, text] of [['include', '이번 처리에 포함'], ['hold', '확인·보류'], ['exclude', '이번 처리에서 제외']]) {
     const option = new Option(text, value);
     option.disabled = value === 'include' && (item.issues || []).some(key => current.issues.some(issue => issue.key === key && issue.kind === 'registration_recheck'));
     decision.add(option);
@@ -728,6 +730,9 @@ function displayedOrders() {
   }
   return rows;
 }
+function hasLinkedTracking(order) {
+  return order.state === 'ready' && order.trackingNumbers.length > 0;
+}
 function renderItems() {
   const query = $('search').value.trim().toLocaleLowerCase(), filter = $('item-filter').value;
   const allOrders = displayedOrders();
@@ -737,13 +742,15 @@ function renderItems() {
     return [order, reviews.filter(review => review.boxId && ids.has(review.boxId) || review.internalId && review.internalId === order.internalId)];
   }));
   const orders = allOrders.filter(order => {
-    const linked = current.items.filter(item => order.itemIds.includes(item.id)).map(draftItem);
+    const linked = current.items.filter(item => order.itemIds.includes(item.id));
     const readonly = readOnlyOrder(order);
     const orderCases = orderReviews.get(order);
+    const statuses = filter === 'include' ? orderReviewStatuses(order, linked) : [];
     const matches = filter === 'all' || (filter === 'attention' ? Boolean(matchClass(order.state)) || (!readonly && (orderCases.some(review => !resolvedReviews.has(review.key))
-      || linked.some(item => item.decision === 'hold' || ['conflict', 'failed'].includes(registrationPrecheck(item)))))
-      : filter === 'registered' ? ['complete', 'external_registered'].includes(order.state) : filter === 'include' ? order.trackingNumbers.length > 0
-      : readonly ? order.state === ({hold:'hold',exclude:'excluded'}[filter] || filter) : linked.some(item => item.decision === filter));
+      || linked.some(item => draftItem(item).decision === 'hold' || ['conflict', 'failed'].includes(registrationPrecheck(item)))))
+      : filter === 'registered' ? ['complete', 'external_registered'].includes(order.state) : filter === 'include'
+        ? statuses.length ? statuses.some(status => status.tone === 'is-linked') : hasLinkedTracking(order)
+      : readonly ? order.state === ({hold:'hold',exclude:'excluded'}[filter] || filter) : linked.some(item => draftItem(item).decision === filter));
     return matches && (!query || [order.recipient, order.phone, order.cleanedName, order.originalName, order.optionName, order.orderId, order.internalId,
       ...order.trackingNumbers, ...(order.productOrderIds || []), ...orderCases.map(review => review.trackingNumber), ...linked.map(item => item.productOrderId)]
       .join(' ').toLocaleLowerCase().includes(query));
@@ -798,10 +805,8 @@ function renderItems() {
       if (item?.registrationNote && item.registrationNote !== label) review.append(element('small', item.registrationNote, 'match-reason'));
       if (item?.naverRegistration?.matches === false) appendRegistrationComparison(review, item.trackingNumber, item.naverRegistration);
     }
-    if (!statuses.length && (linkedCases.length || order.nonNaverDispatch && order.state === 'ready')) {
-      review.append(element('span', '송장 연결', 'match-state address-linked'));
-    } else if (!statuses.length && order.state === 'ready' && order.trackingNumbers.length) {
-      review.append(element('span', '송장 찾음', 'match-state invoice-review-status is-unregistered'));
+    if (!statuses.length && hasLinkedTracking(order)) {
+      review.append(element('span', matchLabel('ready'), 'match-state invoice-review-status is-linked'));
     }
     if (readonly) {
       const latest = order.latestStatus || {};
@@ -931,7 +936,7 @@ function renderUnmatched() {
     recipient.append(element('strong', courier.recipient || '수취인 정보 없음')); if (courier.phone) recipient.append(element('small', courier.phone));
     recipient.append(element('small', salesChannels(courier.channels || courier.providers || [])));
     const internal = element('td', courier.internalId || '번호 없음'), tracking = element('td', courier.trackingNumber || '번호 없음'), status = element('td');
-    status.append(element('span', courier.trackingLinked ? '송장 연결' : matchLabel(state), `match-state ${matchClass(state)}`));
+    status.append(element('span', matchLabel(state), `match-state ${courier.trackingLinked ? 'invoice-review-status is-linked' : matchClass(state)}`));
     if (!courier.trackingLinked) {
       const warnings = warningsForCourier(courier);
       for (const text of new Set(warnings.length ? warnings.map(issue => issue.message) : [courier.reason])) {
@@ -1320,7 +1325,7 @@ function renderRegistrationResult() {
   }
   if (current?.currentSummary) {
     const summary = current.currentSummary;
-    result.textContent = `등록 확인 ${count(summary.complete)} · 송장 찾음 ${count(summary.ready)} · 취소 ${count(summary.canceled)} · 반품 ${count(summary.returned)} · 확인 필요 ${count((summary.unknown || 0) + (summary.attention || 0) + (summary.hold || 0))}`;
+    result.textContent = `등록 확인 ${count(summary.complete)} · 송장 연결 ${count(summary.ready)} · 취소 ${count(summary.canceled)} · 반품 ${count(summary.returned)} · 확인 필요 ${count((summary.unknown || 0) + (summary.attention || 0) + (summary.hold || 0))}`;
     return;
   }
   if (!current?.run.statusCheckedAt) { result.textContent = '이번 처리 대상은 아직 등록 상태를 조회하지 않았습니다.'; return; }

@@ -67,8 +67,10 @@ client.once(Events.ClientReady, async ready => {
   trace({ stage: 'gateway.ready', guildId: config.guildId });
   try {
     const guild = await ready.guilds.fetch(config.guildId);
-    await guild.commands.set(commands.map(command => command.toJSON()));
-    trace({ stage: 'gateway.commands_registered', guildId: config.guildId, commandCount: commands.length });
+    if (process.env.DISCORD_REGISTER_SLASH_COMMANDS !== '0') {
+      await guild.commands.set(commands.map(command => command.toJSON()));
+      trace({ stage: 'gateway.commands_registered', guildId: config.guildId, commandCount: commands.length });
+    }
     console.log('system0 디스코드 봇 연결 완료. 지정된 서버·채널·직원만 사용합니다.');
     if (config.plainMessageChannelIds.length) console.log('system0 디스코드 업무 채널 일반 메시지 처리 활성화.');
   } catch (error) {

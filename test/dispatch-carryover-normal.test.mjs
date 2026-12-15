@@ -158,7 +158,7 @@ async function desk(t, source, datasets) {
           assert.equal(result.targetSource, 'collected_orders');
           assert.equal(result.fileActions.pendingCount, 0);
           runId = result.runId;
-          return ['check_invoice_registration', { runId: null, date }];
+          return ['check_invoice_registration', { runId: null, date, includeCarryover: true }];
         },
         result => {
           assert.ok(result.runIds.includes(runId));

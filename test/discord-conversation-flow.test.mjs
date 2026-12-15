@@ -478,6 +478,23 @@ test('직원이 고른 송장과 모델이 고른 송장이 다르거나 조회�
 
 const trackingWrites = calls => calls.filter(call => /\/tracking$/.test(call.path) && call.body.validateOnly !== true);
 
+async function confirmOriginalSelection(s, runId, { productOrderId, trackingNumber }, text = trackingNumber) {
+  const writesBefore = trackingWrites(s.workerCalls).length;
+  const { output } = await s.invoke(text, [
+    (_result, transcript) => {
+      assert.equal(suppliedConversation(transcript).pending.originalChoices[0].trackingNumber, trackingNumber);
+      return ['read_invoice', { runId }];
+    },
+    ['confirm_invoice_original_tracking', { runId, productOrderId, trackingNumber }],
+    '실제 라벨을 확인한 원송장을 저장했습니다.',
+  ], plain);
+  const writes = trackingWrites(s.workerCalls);
+  assert.equal(writes.length, writesBefore + 1, output.content);
+  assert.deepEqual(writes.at(-1).body.choices.map(choice => [choice.trackingNumber, choice.mode, choice.acknowledgeOriginal]),
+    [[trackingNumber, 'replace', true]]);
+  assert.match(output.content, /송장 선택 저장/);
+}
+
 async function showReprints(s, runId) {
   return s.invoke(`송장 작업 #${runId}의 재출력 송장과 원송장을 보여줘`, [
     ['review_invoice_tracking', { runId, bulkReplacement: false }],
@@ -510,7 +527,7 @@ test('보여준 재출력 네 건에서 원송장을 무시하는 말만으로 �
       return ['read_invoice', { runId }];
     },
     ['apply_invoice_tracking', { runId, selections: [], all: 'reprint' }],
-    result => { assert.equal(result.changed, 4); return ['check_invoice_registration', { runId, date: view.run.sourceDate }]; },
+    result => { assert.equal(result.changed, 4); return ['check_invoice_registration', { runId, date: view.run.sourceDate, includeCarryover: false }]; },
     result => { assert.equal(result.fileActions.pendingCount, 4); return ['get_invoice_file', { runId, mode: 'export' }]; },
     result => { assert.equal(result.ok, true); return '이번 파일 송장 네 건을 저장하고 엑셀을 만들었습니다.'; },
   ], { ...plain, userId: otherUser });
@@ -527,32 +544,114 @@ test('목록 번호로 선택한 원송장은 실물 라벨 확인이 필요하�
   const s = await boot(t);
   const { view, reprints } = await s.startReprints([s.first, s.other]), runId = view.run.id;
   await showReprints(s, runId);
+  let selection;
   const earlier = await s.invoke('원송장으로 처리해줘', [
     ['read_invoice', { runId }], ['apply_invoice_tracking', { runId, selections: [], all: 'original' }],
-    result => { assert.equal(result.changed, 0); assert.equal(result.blockedSelections.length, 2); return '실제 라벨을 확인해 주세요.'; },
+    result => {
+      selection = result;
+      return '실제 라벨을 확인해 주세요.';
+    },
   ], plain);
+  assert.equal(selection.changed, 0);
+  assert.equal(selection.blockedSelections.length, 2);
+  assert.equal(selection.confirmationRequired, true);
   assert.match(earlier.output.content, /실제 상자/);
   assert.equal(trackingWrites(s.workerCalls).length, 0);
 
   const mixed = await s.invoke('1번은 원송장, 2번은 새 송장으로 처리해줘', [
     ['read_invoice', { runId }], ['apply_invoice_tracking', { runId, selections: [{ position: 1, role: 'original' }, { position: 2, role: 'reprint' }], all: null }],
     result => {
-      assert.equal(result.changed, 1);
-      assert.deepEqual(result.blockedSelections[0].productOrderIds, [s.first.productOrderId]);
+      selection = result;
       return '두 번째 건을 저장했습니다.';
     },
   ], plain);
+  assert.equal(selection.changed, 1);
+  assert.deepEqual(selection.blockedSelections[0].productOrderIds, [s.first.productOrderId]);
+  assert.equal(selection.confirmationRequired, true);
   assert.match(mixed.output.content, /완료/);
   assert.match(mixed.output.content, /미완료/);
+  assert.match(mixed.output.content, new RegExp(s.first.trackingNumber));
+  assert.equal(mixed.output.components, undefined);
   assert.equal((await s.get(runId)).items[1].trackingNumber, reprints[1].trackingNumber);
 
-  const original = await s.invoke('1번 실제 박스에 원송장 라벨이 붙어 있어. 1번을 원송장으로 처리해줘.', [
-    ['read_invoice', { runId }], ['apply_invoice_tracking', { runId, selections: [{ position: 1, role: 'original' }], all: null }],
-    result => { assert.equal(result.changed, 1); assert.equal(result.choices[0].acknowledgeOriginal, true); return '원송장을 적용했습니다.'; },
-  ], plain);
-  assert.match(original.output.content, /원송장을 적용/);
+  assert.equal(trackingWrites(s.workerCalls).length, 1);
+  await confirmOriginalSelection(s, runId, s.first);
   assert.deepEqual((await s.get(runId)).items.map(item => item.trackingNumber), [s.first.trackingNumber, reprints[1].trackingNumber]);
   assert.equal(trackingWrites(s.workerCalls).length, 2);
+});
+
+test('원송장 문장의 질문·부정이나 적용 요청만으로 실물 라벨 확인을 저장하지 않습니다', async t => {
+  const s = await boot(t);
+  const { view } = await s.startReprints([s.first, s.other]), runId = view.run.id;
+  const { productOrderId, trackingNumber } = s.first;
+  let requested;
+  for (const label of ['실제 상자에 원송장 안 붙였어.', '원송장 라벨이 실제 박스에 붙어 있나요?', '실제 상자에 원송장이 붙어 있어.']) {
+    let selection;
+    requested = await s.invoke(`${label} 상품주문번호 ${productOrderId} 원송장 ${trackingNumber}으로 교체해줘.`, [
+      ['read_invoice', { runId }], ['select_invoice_tracking', { runId, productOrderId, trackingNumber, mode: 'replace' }],
+      result => {
+        selection = result;
+        return '상자에 붙은 실제 라벨을 선택해 주세요.';
+      },
+    ], plain);
+    assert.equal(trackingWrites(s.workerCalls).length, 0, requested.output.content);
+    assert.equal(selection.changed, 0);
+    assert.equal(selection.confirmationRequired, true);
+    assert.equal((await s.get(runId)).viewVersion, view.viewVersion);
+  }
+  const questioned = await s.invoke(`실제 원송장 라벨이 ${trackingNumber}번인지 아직 몰라요.`, [
+    ['read_invoice', { runId }], ['confirm_invoice_original_tracking', { runId, productOrderId, trackingNumber }], '원송장 확인을 기다립니다.',
+  ], { ...plain, replyToId: requested.botMessageId });
+  assert.equal(trackingWrites(s.workerCalls).length, 0, questioned.output.content);
+  await confirmOriginalSelection(s, runId, s.first, `실제 상자 라벨이 ${trackingNumber}번인 걸 확인했어. 이 번호로 연결해줘.`);
+  assert.equal((await s.get(runId)).items.find(item => item.productOrderId === productOrderId).trackingNumber, trackingNumber);
+  assert.equal((await s.get(runId)).trackingReview.pendingCount, 1);
+});
+
+test('후보 중 정확한 번호만 답해도 해당 송장만 저장하고 모델이 고른 다른 번호는 거절합니다', async t => {
+  const s = await boot(t);
+  const { view, reprints } = await s.startReprints([s.first, s.other]), runId = view.run.id;
+  await showReprints(s, runId);
+  const wrong = await s.invoke(reprints[0].trackingNumber, [
+    ['read_invoice', { runId }], ['select_invoice_tracking', { runId, productOrderId: s.other.productOrderId,
+      trackingNumber: reprints[1].trackingNumber, mode: 'replace' }], '후보를 다시 확인합니다.',
+  ], plain);
+  assert.equal(trackingWrites(s.workerCalls).length, 0, wrong.output.content);
+  const selected = await s.invoke(reprints[0].trackingNumber, [
+    (_result, transcript) => {
+      assert.ok(suppliedConversation(transcript).pending.trackingChoices.some(choice => choice.trackingNumber === reprints[0].trackingNumber));
+      return ['read_invoice', { runId }];
+    },
+    ['select_invoice_tracking', { runId, productOrderId: s.first.productOrderId, trackingNumber: reprints[0].trackingNumber, mode: 'replace' }],
+    '직원이 답한 재출력 송장을 저장했습니다.',
+  ], plain);
+  assert.equal(trackingWrites(s.workerCalls).length, 1, selected.output.content);
+  const result = await s.get(runId);
+  assert.equal(result.items[0].trackingNumber, reprints[0].trackingNumber);
+  assert.equal(result.trackingReview.pendingCount, 1);
+});
+
+test('다른 직원의 답장과 웹에서 바뀐 원송장 확인은 저장하지 않습니다', async t => {
+  const s = await boot(t);
+  const { view } = await s.startReprints([s.first]), runId = view.run.id;
+  const { productOrderId, trackingNumber } = s.first;
+  const offered = await s.invoke(`상품주문번호 ${productOrderId}의 원송장 ${trackingNumber}으로 교체해줘.`, [
+    ['read_invoice', { runId }], ['select_invoice_tracking', { runId, productOrderId, trackingNumber, mode: 'replace' }],
+    '실제 라벨의 번호로 답해 주세요.',
+  ], plain);
+  const confirm = ['confirm_invoice_original_tracking', { runId, productOrderId, trackingNumber }];
+  const colleague = await s.invoke(trackingNumber, [
+    ['read_invoice', { runId }], confirm, '다른 직원의 확인은 저장하지 않았습니다.',
+  ], { ...plain, replyToId: offered.botMessageId, userId: otherUser });
+  assert.equal(trackingWrites(s.workerCalls).length, 0, colleague.output.content);
+
+  await s.webNote(view);
+  const stale = await s.invoke(trackingNumber, [
+    ['read_invoice', { runId }], confirm, '최신 후보를 확인해 주세요.',
+  ], { ...plain, replyToId: offered.botMessageId });
+  assert.match(stale.output.content, /작업이 바뀌었습니다/);
+  assert.equal(trackingWrites(s.workerCalls).length, 0);
+  assert.equal((await s.get(runId)).items[0].note, '웹에서 먼저 수정');
 });
 
 test('조회 문장과 오래된 목록은 정정을 실행하지 않고 정확한 상품주문번호별 송장 선택은 한 번에 저장합니다', async t => {
@@ -594,11 +693,16 @@ test('새 목록에서 곧바로 일괄 변경하지 않고 확인 후 현재 �
   assert.match(preview.output.content, /아래 목록/);
   assert.equal(trackingWrites(s.workerCalls).length, 0);
 
+  let selection;
   const first = await s.invoke('1번 상자에 붙인 원송장으로 적용해줘', [
     ['read_invoice', { runId }], ['apply_invoice_tracking', { runId, selections: [{ position: 1, role: 'original' }], all: null }],
-    result => { assert.equal(result.changed, 1); return '첫 번째 원송장을 적용했습니다.'; },
+    result => { selection = result; return '첫 번째 상자의 라벨을 확인해 주세요.'; },
   ], plain);
-  assert.match(first.output.content, /첫 번째 원송장/);
+  assert.equal(selection.changed, 0);
+  assert.equal(selection.confirmationRequired, true);
+  assert.match(first.output.content, new RegExp(s.first.trackingNumber));
+  await confirmOriginalSelection(s, runId, s.first, '맞아요');
+  await showReprints(s, runId);
 
   const second = await s.invoke('현재 연결된 송장으로 처리해줘', [
     ['read_invoice', { runId }], ['apply_invoice_tracking', { runId, selections: [], all: 'current' }],

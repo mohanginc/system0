@@ -360,12 +360,16 @@ test('같은 주문 목록에서 주소 검토를 하고 연결 후 같은 자�
   const list = h.nodes.get('item-rows');
   const orderRows = () => list.children[0].children.filter(row => row.children[0]?.tagName === 'td');
   const caseCard = () => childrenWith(orderRows()[0], 'article')[0];
+  const linkedBadges = row => childrenWith(row.children[3], 'span').filter(node => node.classList.contains('is-linked'));
   const expectRowOrder = () => {
     assert.equal(orderRows().length, 4);
     assert.deepEqual(orderRows().slice(1).map(row => row.children[0].children[0].textContent), ['전화 수취인', '네이버 수취인', '쿠팡 수취인']);
   };
   expectRowOrder();
   assert.equal(orderRows()[0].children.length, 1);
+  h.run("$('item-filter').value = 'include'; renderItems();");
+  assert.deepEqual(orderRows().map(row => row.children[0].children[0].textContent), ['전화 수취인', '네이버 수취인', '쿠팡 수취인']);
+  h.run("$('item-filter').value = 'all'; renderItems();");
   assert.equal(orderRows()[0].children[0].colSpan, 5);
   assert.deepEqual(childrenWith(caseCard(), 'dd').map(node => node.textContent), [review.dispatchAddress, review.courierAddress]);
   assert.ok(childrenWith(caseCard(), 'strong').some(node => node.textContent === `로젠 송장번호 ${review.trackingNumber}`));
@@ -399,7 +403,8 @@ test('같은 주문 목록에서 주소 검토를 하고 연결 후 같은 자�
     assert.equal(caseCard(), undefined);
     assert.equal(orderRows()[0].children.length, 5);
     assert.equal(orderRows()[0].children[0].children[0].textContent, '가상 수취인');
-    assert.equal(childrenWith(orderRows()[0].children[3], 'span')[0].textContent, '송장 연결');
+    const badges = orderRows().map(row => linkedBadges(row).map(badge => badge.textContent));
+    assert.deepEqual(badges, Array.from({ length: 4 }, () => ['송장 연결']));
     assert.ok(childrenWith(orderRows()[0].children[2], 'strong').some(node => node.textContent === review.trackingNumber));
     assert.deepEqual(childrenWith(orderRows()[0].children[1], 'dd').map(node => node.textContent), [review.dispatchAddress, review.courierAddress]);
     assert.deepEqual(childrenWith(h.nodes.get('unmatched-rows'), 'tr').map(row => row.children[4].children.at(-1).textContent), ['다른 원본 행']);
@@ -790,7 +795,7 @@ test('현재 작업 조회가 끝나면 같은 행에서 상품주문별 결과�
   assert.deepEqual(cells(rows()[0]), ['naver-1', '네이버 미등록', 'naver-2', '네이버 등록 확인 완료', 'naver-4', '반품 요청',
     'system0: 45500000001', '네이버: 송장 정보 없음']);
   const reviewBadges = rows()[0].children[3].children.filter(node => node.classList.contains('invoice-review-status'));
-  assert.deepEqual(reviewBadges.map(node => node.textContent), ['송장 찾음', '동일 송장 등록 완료', '반품 요청']);
+  assert.deepEqual(reviewBadges.map(node => node.textContent), ['송장 연결', '동일 송장 등록 완료', '반품 요청']);
   assert.ok(reviewBadges[1].classList.contains('is-registered'));
   assert.match(h.nodes.get('registration-result').textContent, /출고 상자 · 확인 완료 1 · 미등록 0 · 확인 필요 1 · 조회 실패 0/);
   assert.match(h.nodes.get('registration-result').textContent, /20261210-002 · 네이버 송장 불일치/);

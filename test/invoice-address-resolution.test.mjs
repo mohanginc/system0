@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
+import { createDiscordHandler } from '../lib/discord-bot.mjs';
 import { dispatchReference } from '../lib/dispatch-reference.mjs';
 import { days, destination, json, multipart, naverOrder, workbook, workbookRows } from './fixtures/dispatch-carryover.mjs';
 import { createApp } from '../server.mjs';
@@ -11,19 +12,47 @@ const invoicesPath = '/api/invoices';
 const boxesPath = '/api/dispatch-completion?date=' + date;
 const savedAddress = [destination.baseAddress, destination.detailedAddress].join(' ');
 const maskedAddress = '서울 가상구 가상길 **** (가상아파트)';
+const typedCourierAddress = '서울 가상구 실습대로 41 102호';
+const discordScope = { guildId: '111111111111111111', channelId: '222222222222222222', userId: '333333333333333333' };
+const discordConfig = { secret: 'invoice-address-review-test', guildId: discordScope.guildId, channelIds: [discordScope.channelId],
+  userIds: [discordScope.userId], plainMessageChannelIds: [discordScope.channelId], publicOrigin: 'https://system0.example' };
 
 function printedFile(boxes) {
   return workbook('가상 로젠 출력완료.xlsx', [
     ['운송장번호', '주문번호', '차수', '원송장번호', '발행횟수', '출력시간', '이름', '전화', '주소'],
-    ...boxes.map(box => [box.trackingNumber, dispatchReference(date, box.id), 1, '', 1, '10:00:00',
+    ...boxes.map(box => [box.trackingNumber, dispatchReference(date, box.id), 1, box.originalNumber || '', 1, '10:00:00',
       box.courierRecipient ?? destination.name, destination.tel1, box.courierAddress ?? maskedAddress]),
   ]);
 }
 
-async function scenario(t, naverOrders) {
+async function scenario(t, naverOrders, { discord = false } = {}) {
   t.mock.timers.enable({ apis: ['Date'], now: Date.parse(date + 'T01:00:00Z') });
   const addressCalls = [], sellerReads = [], sellerRegistered = new Map();
+  let modelSteps, modelFailure, previousBotMessageId, callId = 0, eventId = 666666666666666660n;
+  const addressReviewRequests = [];
   const client = { responses: { async create(request) {
+    if (!request.text?.format.name) {
+      try {
+        assert.equal(request.store, false);
+        const sent = JSON.stringify(request.input.filter(item => item.role !== 'user'));
+        assert.ok(!sent.includes(typedCourierAddress));
+        for (const value of [destination.name, destination.baseAddress, destination.tel1, maskedAddress]) {
+          assert.ok(!sent.includes(value), '업무 에이전트에게 배송지나 연락처 원문을 보내지 않습니다.');
+        }
+        const step = modelSteps.shift();
+        assert.ok(step, '예정된 도구 호출만 실행해야 합니다.');
+        const previous = request.input.findLast(item => item.type === 'function_call_output');
+        const next = typeof step === 'function' ? step(JSON.parse(previous.output)) : step;
+        if (typeof next === 'string') return { output_text: next };
+        const [name, args] = next;
+        assert.ok(request.tools.some(tool => tool.name === name), name);
+        const call_id = 'address_review_' + ++callId;
+        return { output: [{ type: 'function_call', call_id, id: 'fc_' + callId, name, arguments: JSON.stringify(args) }] };
+      } catch (error) {
+        modelFailure = error;
+        throw error;
+      }
+    }
     const rows = JSON.parse(request.input);
     if (request.text?.format.name === 'invoice_addresses') {
       addressCalls.push(...rows);
@@ -44,7 +73,7 @@ async function scenario(t, naverOrders) {
           address: destination.baseAddress, detailAddress: destination.detailedAddress };
       });
     } };
-  const app = createApp({ databasePath: ':memory:', client, model: 'fixture', naver, apiKey: '', discordConfig: null });
+  const app = createApp({ databasePath: ':memory:', client, model: 'fixture', naver, apiKey: '', discordConfig: discord ? discordConfig : null });
   const server = await new Promise(resolve => {
     const listener = app.listen(0, '127.0.0.1', () => resolve(listener));
   });
@@ -53,6 +82,24 @@ async function scenario(t, naverOrders) {
     app.locals.db.close();
   });
   const base = 'http://127.0.0.1:' + server.address().port;
+  const handleDiscord = discord && createDiscordHandler({ config: { ...discordConfig, baseUrl: base }, fetcher(url, options) {
+    const target = new URL(url);
+    assert.equal(target.origin, base);
+    if (target.pathname.endsWith('/address-reviews') && options.method === 'POST') {
+      addressReviewRequests.push({ path: target.pathname, body: JSON.parse(options.body) });
+    }
+    return fetch(url, options);
+  } });
+  async function bot(text, steps) {
+    modelSteps = [...steps];
+    modelFailure = null;
+    const id = String(eventId++), botMessageId = String(eventId++);
+    const reply = await handleDiscord({ ...discordScope, id, botMessageId, replyToId: previousBotMessageId, kind: 'message', text });
+    previousBotMessageId = botMessageId;
+    if (modelFailure) throw modelFailure;
+    assert.equal(modelSteps.length, 0, reply?.content);
+    return reply.content;
+  }
   async function request(path, input, status = 200) {
     const response = await fetch(base + path, input);
     assert.equal(response.status, status, response.status === status ? path : `${path} ${await response.clone().text()}`);
@@ -92,7 +139,8 @@ async function scenario(t, naverOrders) {
   const upload = boxes => read(invoicesPath + '/import', multipart({ sourceDate: date, deliveryCompanyCode: 'KGB' },
     [['courierFiles', printedFile(boxes)]]), 201);
   const dispatchBox = async id => (await read(boxesPath)).boxes.find(box => box.id === id);
-  return { request, read, collect, register, manual, coupang, upload, dispatchBox, addressCalls, sellerReads, sellerRegistered };
+  return { request, read, collect, register, manual, coupang, upload, dispatchBox, addressCalls, sellerReads, sellerRegistered,
+    bot, addressReviewRequests };
 }
 
 const runPath = view => invoicesPath + '/' + view.run.id;
@@ -229,4 +277,101 @@ test('다른 출고에서 같은 로젠 송장이 확인되면 이전 주소 확
   await resolve(read, latest, review.key, 'confirm', 409);
   assert.equal((await dispatchBox(first.id)).tracking?.number, undefined);
   assert.equal((await dispatchBox(other.id)).tracking?.number, undefined);
+});
+
+test('디스코드는 직원이 지정한 배송지 후보만 웹과 같은 API로 보류하거나 연결한다', async t => {
+  const [first, second, normal] = [naverOrder(11), naverOrder(12), naverOrder(13)];
+  const { bot, read, collect, register, upload, dispatchBox, addressReviewRequests, sellerReads } =
+    await scenario(t, [first, second, normal], { discord: true });
+  await collect();
+  const target = await register(first, { trackingNumber: '45689000201', courierAddress: typedCourierAddress });
+  const other = await register(second, { trackingNumber: '45689000202' });
+  const clean = await register(normal, { trackingNumber: '45689000203', courierAddress: savedAddress, originalNumber: '45689010203' });
+  const view = await upload([target, other, clean]);
+  const { id: runId } = view.run;
+  assert.ok(view.trackingReview.groups.some(group => group.originalTrackingNumber === clean.originalNumber));
+  const reviews = [target, other].map(box => view.addressReviews.find(candidate => candidate.boxId === box.id));
+  assert.ok(reviews.every(Boolean));
+  const [selected, wrong] = reviews;
+  const beforeReads = sellerReads.length;
+  const readInvoice = ['read_invoice', { runId }];
+  const runLabel = '송장 작업 #' + runId;
+  const targetLabel = '상품주문번호 ' + first.productOrderId;
+
+  await bot(runLabel + ' 배송지 확인이 필요한 상품주문 목록을 보여줘.', [readInvoice, result => {
+    assert.equal(result.ok, true);
+    assert.deepEqual(result.addressReviews.map(review => review.key).sort(), reviews.map(review => review.key).sort());
+    for (const review of result.addressReviews) {
+      const actual = reviews.find(candidate => candidate.key === review.key);
+      assert.equal(review.trackingNumber, actual.trackingNumber);
+      assert.equal(review.dispatchNumber, actual.dispatchNumber);
+      for (const key of ['dispatchAddress', 'courierAddress', 'recipient']) assert.ok(!Object.hasOwn(review, key));
+    }
+    return '두 상자의 배송지 확인이 필요합니다.';
+  }]);
+  assert.equal(addressReviewRequests.length, 0);
+
+  const correctRequest = runLabel + '의 ' + targetLabel + '에 대해 같은 배송지라고 확인했어. 송장 '
+    + target.trackingNumber + '만 연결해줘.';
+  await bot(correctRequest, [
+    readInvoice,
+    ['resolve_invoice_address_review', { runId, key: wrong.key, decision: 'confirm' }],
+    result => {
+      assert.equal(result.ok, false);
+      return '요청에 적힌 주문이 필요합니다.';
+    },
+  ]);
+  await bot(runLabel + '의 상품주문번호 ' + normal.productOrderId + ' 배송지는 같다고 확인했어. 이 주문에 로젠 송장 '
+    + target.trackingNumber + '을 연결해줘.', [
+    readInvoice,
+    ['resolve_invoice_address_review', { runId, key: selected.key, decision: 'confirm' }],
+    result => {
+      assert.equal(result.ok, false);
+      return '지정한 상품주문과 송장이 같은 후보인지 확인해 주세요.';
+    },
+  ]);
+  assert.equal(addressReviewRequests.length, 0);
+  assert.equal((await read(runPath(view))).viewVersion, view.viewVersion);
+
+  const holdReply = await bot(runLabel + '의 ' + targetLabel + '은 배송지 확인을 보류해줘.', [
+    readInvoice,
+    ['resolve_invoice_address_review', { runId, key: selected.key, decision: 'hold' }],
+    result => {
+      assert.equal(result.ok, true);
+      return '선택한 상자의 검토를 보류했습니다.';
+    },
+  ]);
+  assert.ok(holdReply.includes(destination.name + '(' + first.productOrderId + ')'), holdReply);
+  assert.ok(!holdReply.includes(savedAddress) && !holdReply.includes(maskedAddress));
+  assert.equal((await read(runPath(view))).viewVersion, view.viewVersion);
+  assert.equal((await dispatchBox(target.id)).tracking?.number, undefined);
+
+  const addressRequest = runLabel + '에서 ' + typedCourierAddress + ' 건은 내가 두 주소를 대조해 같은 배송지임을 확인했어. 이 송장을 연결해줘.';
+  const connected = await bot(addressRequest, [
+    readInvoice,
+    result => {
+      assert.deepEqual(result.addressReviews.filter(review => review.matchesAddressInRequest).map(review => review.key), [selected.key]);
+      return ['resolve_invoice_address_review', { runId, key: wrong.key, decision: 'confirm' }];
+    },
+    result => {
+      assert.equal(result.ok, false);
+      return ['resolve_invoice_address_review', { runId, key: selected.key, decision: 'confirm' }];
+    },
+    result => {
+      assert.equal(result.ok, true);
+      return '지정한 로젠 송장을 연결했습니다.';
+    },
+  ]);
+  assert.match(connected, /송장 연결/);
+  assert.doesNotMatch(connected, /송장 적용 내역|송장 선택 후보|45689000203/);
+  const updated = await read(runPath(view));
+  assert.deepEqual(updated.addressReviews.map(candidate => candidate.boxId), [other.id]);
+  assert.deepEqual(updated.resolvedAddressReviews.map(candidate => candidate.boxId), [target.id]);
+  assert.deepEqual(addressReviewRequests, ['hold', 'confirm'].map(decision => ({
+    path: runPath(view) + '/address-reviews', body: { key: selected.key, expectedVersion: view.viewVersion, decision },
+  })));
+  assert.equal((await dispatchBox(target.id)).tracking.number, target.trackingNumber);
+  assert.equal((await dispatchBox(other.id)).tracking?.number, undefined);
+  assert.equal(updated.items.find(item => item.productOrderId === first.productOrderId).registrationPrecheck, 'unchecked');
+  assert.equal(sellerReads.length, beforeReads);
 });

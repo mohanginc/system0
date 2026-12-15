@@ -80,7 +80,7 @@ async function match(session, source, file, verify = () => {}) {
       assert.equal(result.targetSource, 'collected_orders');
       assert.equal(result.sourceDate, days.d);
       runId = result.runId;
-      return ['check_invoice_registration', { runId: null, date: days.d }];
+      return ['check_invoice_registration', { runId: null, date: days.d, includeCarryover: true }];
     }, result => {
       assert.ok(result.runIds.includes(runId));
       return ['read_invoice', { runId }];
@@ -184,7 +184,7 @@ test('테스트12 네이버 전체 조회 실패는 웹·봇에서 엑셀을 막
       assert.equal(result.summary.succeeded, 1);
     } else {
       await session.bot('오늘 로젠 송장 작업의 네이버 조회를 다시 해줘.', [
-        ['check_invoice_registration', { runId: null, date: days.d }], result => {
+        ['check_invoice_registration', { runId: null, date: days.d, includeCarryover: true }], result => {
           assert.equal(result.ok, true);
           assert.deepEqual(result.runIds, [runId]);
           assert.equal(result.summary.succeeded, 1);

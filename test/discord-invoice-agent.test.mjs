@@ -166,7 +166,7 @@ test('두 상품·세 후보 예외를 대화에서 확정하고 웹과 동일�
   assert.deepEqual(webPreview.confirmations.map(row => [row.productOrderId, row.trackingNumber]), pairs([thirteen, fifteen]));
 
   const finished = await app.run('그대로 적용해줘', [tool('read_invoice', { runId }), tool('confirm_invoice_tracking_resolution', { runId }),
-    tool('check_invoice_registration', { date, runId }), tool('read_invoice', { runId }),
+    tool('check_invoice_registration', { date, runId, includeCarryover: false }), tool('read_invoice', { runId }),
     tool('create_invoice_export', { runId, mode: 'pending', productOrderIds: ids, validateOnly: false }), '추가 파일 두 건을 만들었습니다.'],
   { botMessageId: '777777777777777772' });
   assert.equal(finished.files?.length, 1, finished.content);
@@ -198,11 +198,11 @@ async function testCombinedRequest(t, live = false) {
   ], { botMessageId: '777777777777777773' });
   assert.match(review.content, /실제 송장 확정 미리보기/, review.content);
   const completed = await app.run('좋아, 그대로 진행해줘', [
-    tool('read_invoice', { runId }), tool('check_invoice_registration', { date, runId }),
+    tool('read_invoice', { runId }), tool('check_invoice_registration', { date, runId, includeCarryover: false }),
     output => {
       assert.equal(output.confirmationRequired, true);
       return tool('confirm_invoice_tracking_resolution', { runId });
-    }, tool('check_invoice_registration', { date, runId }),
+    }, tool('check_invoice_registration', { date, runId, includeCarryover: false }),
     tool('read_invoice', { runId }), tool('create_invoice_export', { runId, mode: 'pending', productOrderIds: ids, validateOnly: false }),
     '1건은 등록 완료입니다.',
   ], { botMessageId: '777777777777777774' });
@@ -275,8 +275,8 @@ test('날짜·수취인·원송장으로 지정한 한 건만 선택창에 표�
   ]);
   const menus = components(output).filter(component => component.type === 3);
   assert.equal(menus.length, 1, output.content);
-  assert.ok(output.content.includes(`${a.recipient} (${a.productOrderId})`), output.content);
-  assert.equal(menus[0].placeholder, `${a.recipient} 적용 송장 선택`);
+  assert.ok(output.content.includes(`${a.recipient}(${a.productOrderId})`), output.content);
+  assert.equal(menus[0].placeholder, `${a.recipient}(${a.productOrderId}) 적용 송장 선택`);
   assert.deepEqual(menus[0].options.map(option => option.value), [`original:${a.trackingNumber}`, `replace:${reprints[0].trackingNumber}`]);
   assert.equal(components(output).some(component => component.label === '이번 파일의 송장으로 교체'), false);
   assert.equal(s.webCalls.filter(call => call.route.endsWith('/tracking')).length, 0);
@@ -327,7 +327,7 @@ test('상품주문번호로 찾은 분리 배송 건을 비교·정정·재조�
       assert.equal(item(result, a).naverRegistration.matches, false);
       return tool('select_invoice_tracking', { runId, productOrderId: a.productOrderId, trackingNumber: a.trackingNumber, mode: 'assign' });
     },
-    result => { assert.equal(result.ok, true); return tool('check_invoice_registration', { date, runId }); },
+    result => { assert.equal(result.ok, true); return tool('check_invoice_registration', { date, runId, includeCarryover: false }); },
     result => { assert.equal(result.ok, true); return tool('read_invoice', { runId }); },
     result => { assert.equal(item(result, a).naverRegistration.matches, true); return '정정한 송장으로 등록을 확인했습니다.'; },
   ]);
@@ -353,7 +353,7 @@ test('네이버 발송 대상 밖의 같은 출고 건은 저장 주문과 로�
   assert.equal(before.unmatchedCouriers.find(row => row.trackingNumber === outside.trackingNumber)?.internalId, outside.internalId);
 
   const output = await s.run(`${date} 네이버 등록 상태를 조회하고 참고할 출고는 어느 파일에서 찾았는지 쉽게 알려줘`, [
-    tool('check_invoice_registration', { date, runId: null }),
+    tool('check_invoice_registration', { date, runId: null, includeCarryover: true }),
     result => { assert.deepEqual(result.runIds, [runId]); return tool('read_invoice', { runId }); },
     result => {
       const notes = result.sourceNotes.filter(note => note.orderId === outside.orderId || note.trackingNumbers.includes(outside.trackingNumber));
@@ -372,8 +372,8 @@ test('네이버 발송 대상 밖의 같은 출고 건은 저장 주문과 로�
   ]);
   assert.match(output.content, /저장 주문 엑셀.*3행의 체결번호.*로젠 송장 엑셀.*3행의 송장번호.*같은 출고 건/);
   assert.match(output.content, /등록 여부는 조회하지 않았습니다/);
-  assert.ok(output.content.includes(`가상참고인 (${outside.orderId})`));
-  assert.ok(output.content.includes(`가상택배인 (\`${courierOnly.trackingNumber}\`), \`${unnamed.trackingNumber}\``));
+  assert.ok(output.content.includes(`가상참고인(${outside.orderId})`));
+  assert.ok(output.content.includes(`가상택배인(\`${courierOnly.trackingNumber}\`), \`${unnamed.trackingNumber}\``));
   assert.ok(s.toolRequests.every(request => !/가상참고인|가상택배인/.test(JSON.stringify(request.input))));
   assert.deepEqual(s.naverCalls.flat(), [naverOrder.productOrderId]);
 });
@@ -386,7 +386,7 @@ test('조회와 대화에서 확인한 송장 작업은 날짜 링크로 표시�
   const archived = await s.file(await (await s.check(runId)).json(), 'export');
   registered = true;
   const output = await s.run(`${date} 네이버 송장 등록 상태를 알려줘`, [
-    tool('check_invoice_registration', { date, runId: null }),
+    tool('check_invoice_registration', { date, runId: null, includeCarryover: true }),
     result => {
       assert.deepEqual(result.runIds, [runId]);
       return `송장 작업 #${runId}에서 등록을 확인했습니다.\n`
@@ -437,13 +437,13 @@ test('누락을 확인해 보류·제외 사유를 저장하고 남은 주문만
       return tool('save_invoice_review', { runId, changes: decisions, warnings: [] });
     },
     result => { assert.equal(result.ok, true); return tool('read_invoice', { runId }); },
-    result => { assert.equal(item(result, hold).decision, 'hold'); return tool('check_invoice_registration', { date, runId }); },
+    result => { assert.equal(item(result, hold).decision, 'hold'); return tool('check_invoice_registration', { date, runId, includeCarryover: false }); },
     result => { assert.equal(item(result, ready).registrationPrecheck, 'pending'); return tool('get_invoice_file', { runId, mode: 'export' }); },
     result => { assert.equal(result.ok, true); return `남은 주문의 업로드용 엑셀입니다. ${hold.productOrderId} 보류, ${exclude.productOrderId} 제외.`; },
   ]);
   assert.equal(output.files?.length, 1, output.content);
-  assert.ok(output.content.includes(`가상보류인 (${hold.productOrderId})`));
-  assert.ok(output.content.includes(`가상제외인 (${exclude.productOrderId})`));
+  assert.ok(output.content.includes(`가상보류인(${hold.productOrderId})`));
+  assert.ok(output.content.includes(`가상제외인(${exclude.productOrderId})`));
   const view = await s.get(runId);
   for (const decision of decisions) {
     const saved = item(view, decision);
@@ -468,14 +468,14 @@ test('네이버 원본과 이름이 달라도 웹 표시 이름으로 보고하�
     tool('read_invoice', { runId }),
     () => `확인 필요\n|상품주문번호|상태|\n|---|---|\n|\`${id}\`|확인 필요|\nhttps://example.test/orders/${id}`,
   ], { botMessageId });
-  assert.ok(first.content.includes(`|${saved.recipient} (\`${id}\`)|확인 필요|`), first.content);
+  assert.ok(first.content.includes(`|${saved.recipient}(\`${id}\`)|확인 필요|`), first.content);
   assert.ok(first.content.includes(`https://example.test/orders/${id}`));
   assert.ok(!first.content.includes(naverOrder.recipient));
   const next = await s.run('이전 확인 항목을 짧게 정리해줘', [
     tool('read_invoice', { runId }),
     () => `확인 필요 ${id}`,
   ], { replyToId: botMessageId, botMessageId: '777777777777777112' });
-  assert.ok(next.content.includes(`${saved.recipient} (${id})`), next.content);
+  assert.ok(next.content.includes(`${saved.recipient}(${id})`), next.content);
   const modelInputs = JSON.stringify(s.toolRequests.map(request => request.input));
   assert.ok(modelInputs.includes('conversation'), '후속 요청에서 보관 대화도 검증합니다.');
   assert.ok(!modelInputs.includes(saved.recipient));
@@ -543,7 +543,7 @@ test('한 요청에서 기존 파일을 받고 보류를 저장한 뒤 남은 �
       return tool('save_invoice_review', { runId, changes: [{ productOrderId: b.productOrderId, decision: 'hold', note: '샘플 확인' }], warnings: [] });
     },
     tool('read_invoice', { runId }),
-    result => { assert.equal(item(result, b).hasReviewNote, true); return tool('check_invoice_registration', { date, runId }); },
+    result => { assert.equal(item(result, b).hasReviewNote, true); return tool('check_invoice_registration', { date, runId, includeCarryover: false }); },
     tool('get_invoice_file', { runId, mode: 'export' }),
     result => { assert.equal(result.ok, true); return '보관본과 남은 건의 새 파일입니다.'; },
   ]);

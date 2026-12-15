@@ -87,7 +87,7 @@ main.invoice-layout.history-collapsed { display: grid; grid-template-columns: 18
 .invoice-address-review { display: grid; gap: 10px; padding: 12px clamp(14px, 3vw, 20px); border-top: 1px solid #e5e5e2; }
 .invoice-address-review-header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; font-size: 13px; }
 .invoice-address-review-header small { color: #646b7c; font-size: 12px; overflow-wrap: anywhere; }
-.match-state.address-linked, .match-state.is-registered { background: var(--mint); color: var(--navy); }
+.match-state.is-registered { background: var(--mint); color: var(--navy); }
 .invoice-address-review-addresses { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr)); gap: 6px 16px; margin: 0; }
 .invoice-address-review-addresses dt { margin-bottom: 2px; color: #646b7c; font-size: 11px; }
 .invoice-address-review-addresses dd { margin: 0; font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
@@ -147,7 +147,7 @@ main.invoice-layout.history-collapsed { display: grid; grid-template-columns: 18
 .match-legend .needs-review, .match-state.needs-review { background: #f2ecfb; color: #6d448f; }
 .match-state.is-canceled, .registration-badge.is-canceled { background: #f6d5e2; color: #853252; }
 .match-state.is-returned, .registration-badge.is-returned { background: #dde4f2; color: var(--navy); }
-.match-state.is-unregistered { background: #f2edf7; color: var(--navy); }
+.match-state.is-linked { background: #e8edf5; color: var(--navy); }
 .invoice-review-status { font-weight: 600; }
 .tracking-review-controls { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; padding: 10px 20px; border-bottom: 1px solid #e5e5e2; font-size: 12px; }
 .tracking-review-choice { display: grid; gap: 6px; margin-bottom: 6px; }

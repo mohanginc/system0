@@ -102,7 +102,7 @@ async function matchAndExport(scenario, mode, date, carrierFile, targetFile) {
       assert.equal(result.fileActions.create, false);
       assert.ok(result.items.every(item => !item.statusFresh));
       view = result;
-      return ['check_invoice_registration', { runId: result.runId, date }];
+      return ['check_invoice_registration', { runId: result.runId, date, includeCarryover: false }];
     },
     result => { assert.equal(result.ok, true); return ['get_invoice_file', { runId: view.runId, mode: 'export' }]; },
     result => { assert.equal(result.attached, true); return '확인한 대상의 파일을 첨부했습니다.'; },

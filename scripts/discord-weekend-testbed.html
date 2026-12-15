@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>디스코드 주말 송장 실습 · system0</title>
+<style>
+:root{font:16px/1.55 system-ui,sans-serif;color:#0C1534;background:#f7f5f6}
+body{max-width:760px;margin:32px auto;padding:0 20px}
+h1{font-size:26px;margin-bottom:8px}
+p,ol{margin:8px 0}
+a{color:#0C1534;text-underline-offset:3px}
+section,form{background:#fff;border:1px solid #e3dde1;border-radius:10px;padding:14px;margin-top:16px}
+button,select,input[type=file]{color:inherit;font:inherit;min-height:40px}
+button,select{border:1px solid #92928f;border-radius:8px;background:#fff;padding:8px 12px}
+button[type=submit]{color:white;background:#0C1534}
+button:disabled{opacity:.55}
+textarea{display:block;box-sizing:border-box;width:100%;min-height:84px;padding:10px;font:inherit;color:inherit;border:1px solid #92928f;border-radius:8px;margin:8px 0}
+pre{font:inherit;white-space:pre-wrap;overflow-wrap:anywhere;margin:4px 0}
+.record+ .record{border-top:1px solid #e3dde1;margin-top:12px;padding-top:12px}
+.choices button,.choices select,.files a{display:inline-block;margin:8px 8px 0 0}
+#status{min-height:24px;color:#84284d}
+.heading{border-left:4px solid #E84D85;padding-left:12px}
+</style>
+</head>
+<body>
+<h1 class="heading">디스코드 주말 송장 실습</h1>
+<p id="dates"></p>
+<p><a href="/discord-practice/logen.xlsx" download>가상 로젠 출력완료 엑셀 받기</a> · <a href="/invoices.html">송장 처리</a> · <a href="/shipping-board.html">출고보드</a></p>
+<p id="discord"></p>
+<ol>
+<li>가상 엑셀을 첨부하고 <strong>이 로젠 파일에서 송장 매칭만 해줘</strong>라고 요청합니다.</li>
+<li><strong>방금 연결한 작업과 토요일 이월분까지 네이버 등록 상태를 확인해줘</strong>라고 요청합니다.</li>
+<li><strong>미등록으로 확인된 네이버 주문만 등록용 엑셀로 보내줘</strong>라고 요청합니다.</li>
+</ol>
+<p>처음 다운로드한 등록용 엑셀에는 가상 토요일 미등록 주문 1건이 들어갑니다. 배송지 보류와 재출력 후보는 이후에 추가로 검토할 수 있습니다.</p>
+<section id="transcript" aria-label="실습 대화" hidden></section>
+<form id="chat">
+<label for="text">봇에 보낼 메시지</label>
+<textarea id="text" name="text" maxlength="2000" autofocus required></textarea>
+<label for="upload">송장 엑셀 첨부</label>
+<input id="upload" type="file" name="files" accept=".xlsx,.xls" multiple>
+<button type="submit">보내기</button>
+<p id="status" role="status"></p>
+</form>
+<script type="module">
+const form = document.querySelector('#chat');
+const transcript = document.querySelector('#transcript');
+const status = document.querySelector('#status');
+const submit = form.querySelector('button');
+let busy = false, replyId;
+const info = await fetch('/discord-practice/info').then(response => response.json());
+document.querySelector('#dates').textContent = '가상 출고 등록 ' + info.saturday + ' · ' + info.sunday + ' / 송장 처리일 ' + info.today;
+if (info.discordUrl) {
+  const link = document.createElement('a');
+  link.href = info.discordUrl;
+  link.textContent = '실습 전용 Discord 채널 열기';
+  document.querySelector('#discord').append(link);
+}
+if (!info.modelReady) {
+  status.textContent = '모델 설정을 지정해 실습 서버를 실행하면 자연어 메시지를 보낼 수 있습니다.';
+  submit.disabled = true;
+}
+function addRecord(title, text) {
+  transcript.hidden = false;
+  const record = document.createElement('article');
+  record.className = 'record';
+  const label = document.createElement('strong');
+  label.textContent = title;
+  const content = document.createElement('pre');
+  content.textContent = text;
+  record.append(label, content);
+  transcript.append(record);
+  return record;
+}
+async function send(fields) {
+  if (busy) return;
+  busy = true;
+  submit.disabled = true;
+  status.textContent = '처리 중…';
+  try {
+    if (!fields.has('messageId') && replyId) fields.set('messageId', replyId);
+    const response = await fetch('/discord-practice/chat', { method: 'POST', body: fields });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error);
+    replyId = result.messageId;
+    const record = addRecord('system0', result.content);
+    const files = document.createElement('div');
+    files.className = 'files';
+    for (const file of result.files) {
+      const link = document.createElement('a');
+      link.textContent = file.name;
+      link.href = 'data:application/vnd.openxmlformats-officedocument.spreadsheetml.sheet;base64,' + file.data;
+      link.download = file.name;
+      files.append(link);
+    }
+    record.append(files);
+    const choices = document.createElement('div');
+    choices.className = 'choices';
+    for (const row of result.components) for (const component of row.components || []) {
+      if (component.style === 5) {
+        const link = document.createElement('a');
+        link.href = component.url;
+        link.textContent = component.label;
+        choices.append(link);
+      } else if (component.type === 2 || component.type === 3) {
+        const sendChoice = value => {
+          const update = new FormData();
+          update.set('buttonId', component.custom_id);
+          update.set('messageId', result.messageId);
+          if (value) update.set('value', value);
+          send(update);
+        };
+        if (component.type === 2) {
+          const button = document.createElement('button');
+          button.textContent = component.label;
+          button.disabled = Boolean(component.disabled);
+          button.addEventListener('click', () => sendChoice());
+          choices.append(button);
+        } else {
+          const select = document.createElement('select');
+          select.add(new Option(component.placeholder || '선택', ''));
+          select.setAttribute('aria-label', component.placeholder || '송장 선택');
+          select.disabled = Boolean(component.disabled);
+          for (const option of component.options) select.add(new Option(option.label, option.value, false, Boolean(option.default)));
+          select.addEventListener('change', () => { if (select.value) sendChoice(select.value); });
+          choices.append(select);
+        }
+      }
+    }
+    record.append(choices);
+    status.textContent = '';
+    record.scrollIntoView({ block: 'nearest' });
+  } catch (error) {
+    status.textContent = error.message;
+  } finally {
+    busy = false;
+    submit.disabled = false;
+  }
+}
+form.addEventListener('submit', event => {
+  event.preventDefault();
+  if (busy) return;
+  const fields = new FormData(form);
+  const filenames = [...document.querySelector('#upload').files].map(file => file.name);
+  if (!filenames.length) fields.delete('files');
+  addRecord('직원', [fields.get('text'), ...filenames].join('\n'));
+  form.reset();
+  send(fields);
+});
+</script>
+</body>
+</html>
