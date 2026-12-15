@@ -398,12 +398,14 @@ test('네이버 조회 후에도 김은영의 완료·충돌 두 상품을 각�
   s.assertSourceUntouched();
 });
 
-test('네이버 조회의 주소·수량·취소 불일치는 로컬 송장 정정으로 우회할 수 없다', async t => {
+test('발송 전 네이버 주문의 주소·수량·취소 불일치는 로컬 송장 정정으로 우회할 수 없다', async t => {
+  const waiting = { status: 'PAYED', trackingNumber: '', deliveryCompanyCode: '', deliveryStatus: '' };
   for (const [problem, changes] of [['recipient_changed', { address: '서울 다른로 99', detailAddress: '202호' }],
     ['quantity_changed', { remainQuantity: 2 }], ['claim', { status: 'CANCELED', remainQuantity: 0 }]]) {
     await t.test(problem, async t => {
       const byId = new Map([high, superHigh].map(order => [order.productOrderId, order]));
-      const s = await setup(t, { naver: { queryProductOrders: async ids => ids.map(id => registeredOrder(byId.get(id), id === high.productOrderId ? changes : {})) } });
+      const s = await setup(t, { naver: { queryProductOrders: async ids => ids.map(id => registeredOrder(byId.get(id),
+        id === high.productOrderId ? { ...waiting, ...changes } : {})) } });
       const initial = await s.start(), assigned = await s.select(initial, [choiceFor(initial, high), choiceFor(initial, superHigh)]);
       const response = await fetch(s.base + `/api/invoices/${assigned.run.id}/check`, { method: 'POST' });
       const checked = await response.json(); assert.equal(response.status, 200, JSON.stringify(checked));

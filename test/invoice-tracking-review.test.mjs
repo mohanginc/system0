@@ -213,15 +213,24 @@ test('중복·잘못된 묶음·이전 버전의 일괄 요청은 전체 취소�
 });
 
 test('실제 수취·저장 근거·네이버 주문 내용 충돌은 직원 교체 선택으로 우회하지 않는다', async t => {
-  for (const kind of ['recipient', 'source', 'registration']) await t.test(kind, async t => {
+  for (const kind of ['recipient', 'source', 'quantity', 'claim']) await t.test(kind, async t => {
     const { db, base, start, products } = setup(t);
     const next = start([base, order({ trackingNumber: second, round: 2,
       ...(kind === 'recipient' ? { address: '가상시 다른로 2 202호' } : {}) })]);
     if (kind === 'source') db.prepare("UPDATE rows SET is_deleted = 1 WHERE id = 1").run();
-    if (kind === 'registration') await invoices.refreshInvoiceStatus(db, next.run.id,
-      { queryProductOrders: async () => products.map(product => registeredOrder(product, { remainQuantity: 2 })) });
+    if (kind === 'quantity' || kind === 'claim') {
+      const changed = kind === 'quantity' ? { remainQuantity: 2 } : { claimStatus: 'CANCEL_REQUEST' };
+      const checked = await invoices.refreshInvoiceStatus(db, next.run.id,
+        { queryProductOrders: async () => products.map(product => registeredOrder(product, changed)) });
+      assert.ok(checked.items.every(item => item.registrationPrecheck === 'complete'));
+      const [item] = checked.items;
+      assert.equal(invoices.invoiceRegistrationExportSkip(item, true)[0], 'hold');
+      assert.throws(() => invoices.reviseInvoiceItems(db, next.run.id, { changes: [
+        { id: item.id, decision: 'include', note: '대표 송장 변경', selectedTrackingNumber: second },
+      ] }), /네이버 수량과 클레임/);
+    }
     const view = invoices.invoiceView(db, next.run.id), group = view.trackingReview.groups[0];
-    assert.equal(group.replacementEligible, false);
+    assert.equal(group.replaceEligible, false);
     assert.throws(() => invoices.applyInvoiceTrackingReview(db, next.run.id, { expectedVersion: view.viewVersion,
       choices: [{ key: group.key, trackingNumber: second, mode: 'replace' }] }), /근거|충돌|유효/);
     assert.ok(invoices.invoiceDetail(db, next.run.id).items.every(item => item.physicalShipments.find(parcel => parcel.trackingNumber === first).valid !== false));
