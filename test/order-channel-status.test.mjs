@@ -156,13 +156,14 @@ test('첫 네이버 확인이 발송 후 반품인 상자는 원송장과 반품
   assert.equal(before.dispatchState, 'hold');
   assert.equal(before.canCheckNaver, true);
   for (const mismatch of [{ status: 'PAYED' }, { trackingNumber: '45684000002' },
-    { deliveryCompanyCode: 'CJGLS' }, { remainQuantity: 0 }, { address: '다른 배송지' }]) {
+    { deliveryCompanyCode: 'CJGLS' }, { deliveryStatus: 'COLLECT_REQUEST' },
+    { deliveryMethod: 'RETURN_DELIVERY', deliveryStatus: 'DELIVERING' }, { isWrongTrackingNumber: true }]) {
     remote = { ...sameOutbound, ...claim, ...mismatch };
     assert.equal((await check()).completed, false);
     assert.equal((await board(date)).find(row => row.id === box.id).dispatchState, 'hold');
   }
   remote = { ...sameOutbound, ...claim, claimStatus: 'COLLECTING', status: 'DELIVERED',
-    deliveryStatus: 'DELIVERY_COMPLETION', claimRequestQuantity: 1 };
+    deliveryStatus: 'DELIVERY_COMPLETION', claimRequestQuantity: 1, remainQuantity: 0, address: '다른 배송지' };
   await bot('등록 확인이 필요한 이월 상자를 확인해줘.', [
     ['read_dispatch_boxes', { date: days.d1, query: null, offset: 0 }],
     result => { assert.equal(result.boxes[0].canCheckNaver, true); return ['check_dispatch_naver', { boxId: box.id }]; },

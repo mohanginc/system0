@@ -311,7 +311,7 @@ test('원본에 이미 같은 송장이 등록된 건은 중복 엑셀에서 제
   assert.equal(shipmentInvoiceStates(db, [internal])[internal], 'pending');
 });
 
-test('등록 상태는 전 상품의 ID·수량·수취정보·택배사·송장이 일치할 때만 완료하고 시각을 보존한다', async t => {
+test('상자의 모든 상품주문에 같은 택배사와 대표 송장이 등록돼야 보드를 완료하고 확인 시각을 보존한다', async t => {
   const db = database(t); seed(db);
   let detail = start(db, [product(), product({ productOrderId: '202610210000000002', quantity: 1 })]);
   const before = snapshot(db);
@@ -328,11 +328,10 @@ test('등록 상태는 전 상품의 ID·수량·수취정보·택배사·송장
   assert.deepEqual(snapshot(db), before);
 });
 
-test('wrong invoice·부분취소·주소변경·다른송장·다른주문은 conflict이고 불완전 응답/장애는 과거 완료를 무효화한다', async t => {
+test('잘못된 송장과 다른 주문·송장·택배사는 충돌이며 필수 응답 누락이나 조회 장애는 과거 완료를 무효화한다', async t => {
   const db = database(t); seed(db); let detail = start(db);
   for (const overrides of [{ isWrongTrackingNumber: true }, { deliveryStatus: 'WRONG_INVOICE' },
-    { claimStatus: 'CANCEL_REQUEST' }, { remainQuantity: 1 }, { recipient: '다른 수취인' },
-    { address: '다른 주소' }, { orderId: 'changed-order' }, { trackingNumber: '45333933363' }, { deliveryCompanyCode: 'CJGLS' }]) {
+    { orderId: 'changed-order' }, { trackingNumber: '45333933363' }, { deliveryCompanyCode: 'CJGLS' }]) {
     detail = await refreshInvoiceStatus(db, detail.run.id, query(detail.items.map(item => remote(item, overrides))));
     assert.equal(detail.items[0].registrationState, 'conflict');
     assert.ok(detail.items[0].registrationNote);
@@ -341,7 +340,7 @@ test('wrong invoice·부분취소·주소변경·다른송장·다른주문은 c
   }
   detail = await refreshInvoiceStatus(db, detail.run.id, query(detail.items.map(item => remote(item))));
   for (const responses of [[], [remote(detail.items[0]), remote(detail.items[0])],
-    [remote(detail.items[0], { address: undefined })], [remote(detail.items[0], { deliveryCompanyCode: undefined })]]) {
+    [remote(detail.items[0], { orderId: undefined })], [remote(detail.items[0], { deliveryCompanyCode: undefined })]]) {
     await assert.rejects(refreshInvoiceStatus(db, detail.run.id, { queryProductOrders: async () => responses }), /응답/);
     assert.equal(invoiceDetail(db, detail.run.id).items[0].registrationState, 'unchecked');
   }
@@ -351,23 +350,18 @@ test('wrong invoice·부분취소·주소변경·다른송장·다른주문은 c
   assert.equal(shipmentInvoiceStates(db, [internal])[internal], 'pending');
 });
 
-test('이미 등록된 동일 송장의 050 연락처 차이는 주의 문구로 남기고 일반 전화·주소 변경·미등록은 완료하지 않는다', async t => {
-  for (const [sourcePhone, checkedPhone] of [['050-1111-2222', telephone], [telephone, '050-1111-2222']]) {
-    const db = database(t); seed(db, { phone: sourcePhone });
-    const detail = start(db, [product({ phone: sourcePhone })]);
-    const result = await refreshInvoiceStatus(db, detail.run.id, query(detail.items.map(item => remote(item, { phone: checkedPhone }))));
-    assert.equal(result.items[0].registrationState, 'complete');
-    assert.equal(result.items[0].registrationNote, '송장 등록 일치. 원본/조회 연락처는 안심번호 등으로 직접 대조할 수 없습니다.');
-    assert.equal(shipmentInvoiceStates(db, [internal])[internal], 'complete');
-  }
-  for (const overrides of [{ phone: '010-9999-8888' },
-    { phone: '050-1111-2222', recipient: '다른 수취인' }, { phone: '050-1111-2222', address: '변경된 주소' },
-    { phone: '050-1111-2222', status: 'PAYED', trackingNumber: '', deliveryCompanyCode: '' }]) {
-    const db = database(t); seed(db); const detail = start(db);
+test('배송된 상품주문에 같은 송장이 있으면 수취정보·잔여 수량·클레임 차이로 업로드를 반복하지 않는다', async t => {
+  const db = database(t); seed(db);
+  const detail = start(db);
+  for (const overrides of [
+    { status: 'DELIVERING', deliveryStatus: 'COLLECT_REQUEST', phone: '050-1111-2222', detailAddress: '101호 (공동출입 1234*)' },
+    { status: 'DELIVERED', recipient: '다른 수취인', phone: '010-9999-8888', address: '다른 주소', remainQuantity: 1 },
+    { status: 'PURCHASE_DECIDED', recipient: '', phone: '', address: undefined, detailAddress: '', claimStatus: 'CANCEL_REQUEST' },
+  ]) {
     const result = await refreshInvoiceStatus(db, detail.run.id, query(detail.items.map(item => remote(item, overrides))));
-    assert.equal(result.items[0].registrationState, 'conflict');
-    assert.ok(!result.items[0].registrationNote.includes('송장 등록 일치'));
-    assert.equal(shipmentInvoiceStates(db, [internal])[internal], 'pending');
+    assert.equal(result.items[0].registrationPrecheck, 'complete');
+    assert.equal(shipmentInvoiceStates(db, [internal])[internal], 'complete');
+    assert.throws(() => exportInvoices(db, detail.run.id), /이미 등록/);
   }
 });
 

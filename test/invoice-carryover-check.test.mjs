@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { dispatchReference } from '../lib/dispatch-reference.mjs';
-import { destination, json, launchScenario, multipart, naverOrder, workbook } from './fixtures/dispatch-carryover.mjs';
+import { destination, json, launchScenario, multipart, naverOrder, workbook, workbookRows } from './fixtures/dispatch-carryover.mjs';
 
 const saturday = '2026-12-12', sunday = '2026-12-13', monday = '2026-12-14';
 const clock = (date, hour) => Date.parse(date + 'T' + hour + ':00:00+09:00');
@@ -39,17 +39,47 @@ async function weekend(t) {
     ])]);
     return h.read('/api/invoices/import', multipart({ sourceDate, deliveryCompanyCode: 'KGB' }, [['courierFiles', file]]), 201);
   }
-  function status(box, state = 'DELIVERING') {
+  function status(box, state = 'DELIVERING', overrides = {}) {
     const trackingNumber = state === 'PAYED' ? '' : box.number;
     remote.set(box.order.productOrderId, { ...box.order, status: state, remainQuantity: 1, trackingNumber,
       deliveryCompanyCode: trackingNumber ? 'KGB' : '', recipient: destination.name, phone: destination.tel1,
-      address: destination.baseAddress, detailAddress: destination.detailedAddress });
+      address: destination.baseAddress, detailAddress: destination.detailedAddress, ...overrides });
   }
   async function board() {
     return (await h.read('/api/shipping/board?date=' + monday)).fulfillment.boxes;
   }
   return { ...h, advance, register, match, status, board, calls };
 }
+
+test('이미 배송된 네이버 주문은 송장이 일치하면 수취 정보 차이와 관계없이 이월 목록과 업로드 엑셀에서 빠진다', async t => {
+  const h = await weekend(t);
+  const boxes = await h.register(sunday, [11, 12, 13, 14, 15, 16]);
+  const [entryMemo, privateContact, otherOrder, otherCarrier, otherNumber, pending] = boxes;
+  const matched = await h.match(sunday, boxes);
+  const run = '/api/invoices/' + matched.run.id;
+  h.advance(monday);
+  assert.equal((await h.board()).length, boxes.length);
+
+  h.status(entryMemo, 'DELIVERING', { detailAddress: destination.detailedAddress + ' (공동출입 1234*)' });
+  h.status(privateContact, 'DELIVERED', { recipient: '', phone: '', address: '', detailAddress: '' });
+  h.status(otherOrder, 'DELIVERED', { orderId: pending.order.orderId });
+  h.status(otherCarrier, 'DELIVERED', { deliveryCompanyCode: 'CJGLS' });
+  h.status(otherNumber, 'DELIVERED', { trackingNumber: '45699009999' });
+  h.status(pending, 'PAYED');
+
+  const checkedBox = await h.read('/api/dispatch-completion/' + entryMemo.id + '/naver-check', json('POST', {}));
+  assert.equal(checkedBox.completed, true);
+  assert.deepEqual(h.calls.at(-1), [entryMemo.order.productOrderId]);
+  const checked = await h.read(run + '/check', json('POST', {}));
+  const states = new Map(checked.items.map(item => [item.productOrderId, item.registrationPrecheck]));
+  assert.deepEqual(boxes.map(box => states.get(box.order.productOrderId)),
+    ['complete', 'complete', 'conflict', 'conflict', 'conflict', 'pending']);
+  assert.deepEqual((await h.board()).map(box => box.id).sort(), [otherOrder.id, otherCarrier.id, otherNumber.id, pending.id].sort());
+
+  const file = await h.web(run + '/file', json('POST', { mode: 'export', expectedVersion: checked.viewVersion }));
+  const rows = workbookRows(await file.arrayBuffer(), '발송처리').slice(1);
+  assert.deepEqual(rows.map(row => [row[0], row[3]]), [[pending.order.productOrderId, pending.number]]);
+});
 
 test('일요일 작업의 등록 확인에서 토요일 보류 송장만 찾아 조회하고 웹과 봇에 같은 결과를 남긴다', async t => {
   const h = await weekend(t);

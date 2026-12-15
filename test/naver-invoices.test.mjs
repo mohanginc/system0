@@ -162,11 +162,22 @@ test('송장 조회의 잘못된 입력은 외부 호출 전에 거부한다', a
   assert.equal(mock.requests.length, 0);
 });
 
-test('누락·중복·다른 주문·숫자형 송장·잔여수량 누락 응답은 완료 결과로 반환하지 않는다', async () => {
+test('송장 조회는 배송 이후의 잔여수량 생략을 허용하고 같은 주문 수집에는 수량을 요구한다', async () => {
+  for (const status of ['DELIVERING', 'DELIVERED', 'PURCHASE_DECIDED']) {
+    const id = '000000000000000001';
+    const data = [detail(id, { productOrder: { productOrderId: id, productOrderStatus: status } })];
+    const { client } = fixture(() => reply(200, { data }));
+    const [order] = await client.queryProductOrders([id]);
+    assert.deepEqual([order.status, order.trackingNumber, order.remainQuantity], [status, '001234567890', undefined]);
+    await assert.rejects(client.queryProductOrders([id], { includeIntake: true }), /잔여 수량/);
+  }
+});
+
+test('누락·중복·다른 주문·숫자형 송장·미발송 주문의 잔여수량 누락을 거부한다', async () => {
   const id = '000000000000000001';
   for (const data of [[], [detail(id), detail(id)], [detail('다른 주문')],
     [detail(id, { delivery: { trackingNumber: 123 } })],
-    [detail(id, { productOrder: { productOrderId: id, productOrderStatus: 'DELIVERING' } })]]) {
+    [detail(id, { productOrder: { productOrderId: id, productOrderStatus: 'PAYED' } })]]) {
     const mock = fixture(() => reply(200, { data }));
     await assert.rejects(mock.client.queryProductOrders([id]));
   }
