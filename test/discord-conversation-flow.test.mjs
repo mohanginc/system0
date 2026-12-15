@@ -631,6 +631,29 @@ test('후보 중 정확한 번호만 답해도 해당 송장만 저장하고 모
   assert.equal(result.trackingReview.pendingCount, 1);
 });
 
+test('봇이 조회 답변에 실제로 표시한 원송장 후보도 번호만 답해 선택할 수 있습니다', async t => {
+  const s = await boot(t);
+  const { view, reprints } = await s.startReprints([s.first, s.other]), runId = view.run.id;
+  const { productOrderId, trackingNumber } = s.first;
+  const offer = await s.invoke('상품주문번호 ' + productOrderId + '의 원송장과 재출력 번호를 알고 싶어요.', [
+    ['read_invoice', { runId }], '원송장 ' + trackingNumber + ', 재출력 ' + reprints[0].trackingNumber + '입니다.',
+  ], plain);
+  assert.doesNotMatch(offer.output.content, /송장 선택 후보|송장 적용 내역/);
+  const preview = await s.invoke(trackingNumber, [
+    ['read_invoice', { runId }], ['select_invoice_tracking', { runId, productOrderId, trackingNumber, mode: 'replace' }],
+    result => { assert.equal(result.confirmationRequired, true); return '실제 상자 라벨을 확인해 주세요.'; },
+  ], { ...plain, replyToId: offer.botMessageId });
+  assert.match(preview.output.content, /실제 상자에 이 원송장이 붙어 있으면/);
+  assert.equal(trackingWrites(s.workerCalls).length, 0);
+  const done = await s.invoke(trackingNumber, [
+    ['read_invoice', { runId }], ['confirm_invoice_original_tracking', { runId, productOrderId, trackingNumber }],
+    '확인한 원송장을 저장했습니다.',
+  ], { ...plain, replyToId: preview.botMessageId });
+  assert.equal(trackingWrites(s.workerCalls).length, 1, done.output.content);
+  assert.equal((await s.get(runId)).items.find(item => item.productOrderId === productOrderId).trackingNumber, trackingNumber);
+  assert.equal((await s.get(runId)).trackingReview.pendingCount, 1);
+});
+
 test('다른 직원의 답장과 웹에서 바뀐 원송장 확인은 저장하지 않습니다', async t => {
   const s = await boot(t);
   const { view } = await s.startReprints([s.first]), runId = view.run.id;
