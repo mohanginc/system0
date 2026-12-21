@@ -373,10 +373,30 @@ test('디스코드 포장 링크는 포장계획을 열고 저장하지 않는�
   assert.equal(get('save-packing-plan').hidden, false);
 });
 
+test('주문 검색은 오늘을 종료일로 채우고 날짜 범위와 단일 검색어를 보낸다', async () => {
+  const routes = [];
+  const { get, run } = render([], [], { fetch: async route => {
+    routes.push(route);
+    return { ok: true, json: async () => ({ orders: [], boxes: [], summary: {} }) };
+  } });
+  const today = run('koreaToday()');
+  run('setSearchFields()');
+  assert.equal(get('search-start-date').value, '');
+  assert.equal(get('search-end-date').value, today);
+  get('search-start-date').value = '2026-11-27';
+  get('search-keyword').value = '  아라  ';
+  await run('searchOrders()');
+  const query = new URL(routes[0], 'https://system0.example').searchParams;
+  assert.deepEqual(Object.fromEntries(query), { startDate: '2026-11-27', endDate: today, keyword: '아라', view: 'management' });
+  run("setSearchFields(new URLSearchParams('workDate=2026-11-26'))");
+  assert.equal(get('search-start-date').value, '2026-11-26');
+  assert.equal(get('search-end-date').value, '2026-11-26');
+});
+
 test('주문 수집과 파일 업로드는 검색 작업일을 보내지 않고 서버 기본 날짜를 사용한다', async t => {
   const html = read('order-intake.html');
   assert.doesNotMatch(html, /id="collection-date"/);
-  assert.match(html, /id="search-date"/);
+  assert.match(html, /id="search-start-date"/);
   for (const action of ['collect', 'naver-file', 'coupang']) {
     await t.test(action, async () => {
       const requests = [];
@@ -389,8 +409,8 @@ test('주문 수집과 파일 업로드는 검색 작업일을 보내지 않고 
           collection: { added: 0, updated: 0, unchanged: 0 } }) };
       } });
       get('collection-range').value = '7';
-      get('search-date').value = '2025-12-01';
-      run("activeSearch = 'workDate=2025-12-01'");
+      get('search-start-date').value = '2025-12-01';
+      run("activeSearch = 'startDate=2025-12-01&endDate=2025-12-03'");
       await run(`runIntake('${action}', ${isUpload ? "{ file: new File([], '가상주문.xlsx') }" : '{}'})`);
       assert.deepEqual(requests, [isUpload ? ['file'] : { lookbackDays: 7 }]);
     });

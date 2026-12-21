@@ -157,6 +157,39 @@ test('작업일로 네이버와 쿠팡 주문을 검색하며 재수집은 기�
   assert.ok(!(await request(route)).orders.some(order => order.id === canceled.id));
 });
 
+test('기간 검색은 양쪽 날짜를 포함하고 하나의 검색어로 수취인과 상품명을 찾는다', async t => {
+  let orders = [];
+  const { collect, management, request } = await setup(t, {
+    listNewOrders: async () => ({ orders }), queryProductOrders: async () => [],
+  });
+  const ids = response => response.orders.map(order => order.productOrderId).sort();
+  const matchingName = suffix => naverOrder(suffix, 1, { address: { ...originalAddress, name: 'NFC 아라' } });
+  const titleMatch = { ...naverOrder(62), productName: '아라 쿠션' };
+  const first = matchingName(61);
+  for (const [date, incoming] of [['2026-11-26', matchingName(60)], [workDate, first],
+    [otherDate, titleMatch], ['2026-11-29', matchingName(63)]]) {
+    orders.push(incoming);
+    await collect(date);
+  }
+  const filter = { startDate: workDate, endDate: otherDate, keyword: '  아라  ' };
+  assert.deepEqual(ids(await management(filter)), [first.productOrderId, titleMatch.productOrderId].sort());
+  assert.deepEqual(ids(await management({ ...filter, startDate: otherDate })), [titleMatch.productOrderId]);
+  assert.deepEqual(ids(await management({ startDate: workDate, keyword: '아라' })), [first.productOrderId]);
+  assert.equal(ids(await management({ ...filter, keyword: '없는 상품' })).length, 0);
+  await management({ ...filter, startDate: '2026-11-29' }, 400);
+  await management({ dispatch: 'pending', endDate: '2026-11-31' }, 400);
+
+  const dispatchDate = '2026-11-30';
+  t.mock.timers.setTime(Date.parse(dispatchDate + 'T03:00:00.000Z'));
+  const packing = await request(packingRoute);
+  const saved = (await management(filter)).orders.find(order => order.productOrderId === titleMatch.productOrderId);
+  await request(route + '/dispatch', json('POST', { expectedVersion: packing.version, boxIds: [], orderItemIds: [saved.id] }));
+  const dispatchOnWorkDay = await management({ dispatch: '1', startDate: dispatchDate, endDate: dispatchDate, keyword: '아라' });
+  assert.deepEqual(ids(dispatchOnWorkDay), [titleMatch.productOrderId]);
+  assert.equal(dispatchOnWorkDay.dispatchBoxes.length, 1);
+  assert.deepEqual(ids(await management({ ...filter, dispatch: '1', startDate: otherDate })), []);
+});
+
 test('주문 관리 첫 화면은 한국시간 오늘 주문과 이전 미처리 주문만 표시하고 검색으로 이력을 보여준다', async t => {
   const pastDone = naverOrder(40, 1, { address: { ...originalAddress, name: '완료 Older' } });
   const [pastPartial, pastOpen, pastHold, pastUnverified, pastClosed, pastManual] =

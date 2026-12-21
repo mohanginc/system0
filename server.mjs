@@ -21,7 +21,7 @@ import { orderStatusHistory } from './lib/order-status-history.mjs';
 import { createNaverDispatchSchedule } from './lib/naver-dispatch-schedule.mjs';
 import { previewShippingBoard } from './lib/shipping-preview.mjs';
 import { productCatalog, addProduct, linkProductName, productCostHistory, addProductCost, setProductShippingFee } from './lib/products.mjs';
-import { getOrderIntake, getOrderManagement, collectOrderIntake, normalizeOrderIntake, reviseOrderIntake, reviseOrderDelivery,
+import { getOrderIntake, getOrderManagement, orderManagementDateRange, collectOrderIntake, normalizeOrderIntake, reviseOrderIntake, reviseOrderDelivery,
   reviseManualCancellation, deleteIntakeOrder, importCoupangOrders, importNaverOrderFile, createManualOrder } from './lib/order-intake.mjs';
 import { getOrderPacking, reviseOrderPacking, reviseBoxDelivery, checkDispatchSelectionAddresses, confirmDispatchSelectionAddress,
   registerOrderDispatch, revertOrderDispatch } from './lib/order-packing.mjs';
@@ -692,16 +692,27 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
   });
   app.use('/api/order-intake', (_request, response, next) => { response.set('Cache-Control', 'no-store'); next(); });
   work('get', '/api/order-intake', 'order.search', {
-    when: request => Boolean(request.query.workDate || request.query.recipient || request.query.orderNumber),
+    when: ({ query }) => Boolean(query.workDate || query.startDate || query.endDate || query.keyword || query.recipient || query.orderNumber),
   }, (request, response) => {
-    const { view, workDate, recipient, orderNumber, dispatch } = request.query;
+    const { view, workDate, keyword, recipient, orderNumber, dispatch } = request.query;
+    const range = view === 'management' ? orderManagementDateRange(request.query.startDate, request.query.endDate) : {};
+    const hasRange = Boolean(range.startDate || range.endDate);
     let dispatchBoxIds;
-    if (view === 'management' && dispatch === 'pending') dispatchBoxIds = confirmationPendingBoxes(workDate);
-    else if (view === 'management' && dispatch === '1') {
+    if (view === 'management' && dispatch === 'pending') dispatchBoxIds = confirmationPendingBoxes(hasRange ? undefined : workDate);
+    else if (view === 'management' && dispatch === '1' && !hasRange) {
       dispatchBoxIds = listDispatchBoxes(db, workDate || undefined, { includeTracking: false }).boxes.map(box => box.id);
     }
-    const orders = view === 'management' ? getOrderManagement(db, { workDate: dispatchBoxIds === undefined ? workDate : undefined,
-      recipient, orderNumber, dispatchBoxIds }) : getOrderIntake(db);
+    if (hasRange && (dispatch === 'pending' || dispatch === '1')) {
+      const from = range.startDate ? shippingDayRange(range.startDate)[0] : null;
+      const to = range.endDate ? shippingDayRange(range.endDate)[1] : null;
+      const pendingIds = dispatchBoxIds === undefined ? null : JSON.stringify(dispatchBoxIds);
+      dispatchBoxIds = db.prepare(`SELECT id FROM active_dispatch_boxes
+        WHERE ($from IS NULL OR registered_at >= $from) AND ($to IS NULL OR registered_at < $to)
+        AND ($pendingIds IS NULL OR id IN (SELECT value FROM json_each($pendingIds)))`)
+        .all({ from, to, pendingIds }).map(box => box.id);
+    }
+    const dates = dispatchBoxIds === undefined ? { workDate, ...range } : {};
+    const orders = view === 'management' ? getOrderManagement(db, { ...dates, keyword, recipient, orderNumber, dispatchBoxIds }) : getOrderIntake(db);
     response.json({ ...orders, packing: getOrderPacking(db).summary, running: intakeRunning });
   });
   app.get('/api/order-intake/orders/:id/status-history', orderStatusRequest((request, response) => {
