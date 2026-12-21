@@ -11,7 +11,7 @@ import { unzipSync } from 'fflate';
 import { openDatabase, batchDetail, listBatches, deleteBatch, deleteRows } from '../lib/database.mjs';
 import { importFiles, parseFiles, splitTitle, exportWorkbook, exportDownload } from '../lib/excel.mjs';
 import { normalizeBatch, reviseRows } from '../lib/naming.mjs';
-import { createApp } from '../server.mjs';
+import { createApp } from './fixtures/business-app.mjs';
 
 const file = (data, name = '주문.xlsx') => {
   const workbook = XLSX.utils.book_new();

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createApp } from '../server.mjs';
+import { createApp } from './fixtures/business-app.mjs';
 
 const barcode = '8809538930160';
 

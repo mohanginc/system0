@@ -9,7 +9,7 @@ import { courierFile, naverFile, registeredOrder, sourceFile } from './fixtures/
 
 process.env.SYSTEM0_ENV_FILE = path.join(os.tmpdir(), 'absent-system0-' + randomUUID());
 process.env.DISCORD_ENV_FILE = path.join(os.tmpdir(), 'absent-discord-' + randomUUID());
-const { createApp } = await import('../server.mjs');
+const { createApp } = await import('./fixtures/business-app.mjs');
 
 const date = '2026-11-16';
 const scope = { guildId: '111111111111111111', channelId: '222222222222222222', userId: '333333333333333333' };

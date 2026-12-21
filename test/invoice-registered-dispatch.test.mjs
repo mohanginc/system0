@@ -10,6 +10,7 @@ import { getOrderPacking, registerOrderDispatch, reviseOrderPacking } from '../l
 import { checkDispatchCancellations } from '../lib/dispatch-cancellations.mjs';
 import { shippingDayRange } from '../lib/shipping.mjs';
 import { createApp } from '../server.mjs';
+import { setupCode, staffRequest } from './fixtures/staff-request.mjs';
 
 const recipient = '가상 수취인', phone = '010-0000-0012';
 const baseAddress = '서울 강남구 가상로 100', detailedAddress = '101호';
@@ -184,12 +185,13 @@ test('로젠 단독 매칭은 확인된 네이버 미등록만 새 엑셀에 담
 });
 
 async function boot(t, naver, { client = null, discordConfig = null } = {}) {
-  const app = createApp({ databasePath: ':memory:', naver, apiKey: '', client, discordConfig, model: 'local-mock' });
+  const adminSetupToken = setupCode();
+  const app = createApp({ databasePath: ':memory:', adminSetupToken, publicOrigin: '', naver, apiKey: '', client, discordConfig, model: 'local-mock' });
   const db = app.locals.db;
   const server = await new Promise(resolve => { const listener = app.listen(0, '127.0.0.1', () => resolve(listener)); });
   t.after(async () => { await new Promise(resolve => server.close(resolve)); db.close(); });
   const baseUrl = 'http://127.0.0.1:' + server.address().port;
-  const request = (route, options) => fetch(baseUrl + route, options);
+  const request = await staffRequest(baseUrl, adminSetupToken, discordConfig?.userIds[0]);
   return { db, request, baseUrl, scheduledNaverCheck: app.locals.runNaverDispatchSchedule };
 }
 

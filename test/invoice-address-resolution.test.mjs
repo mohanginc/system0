@@ -4,7 +4,7 @@ import test from 'node:test';
 import { createDiscordHandler } from '../lib/discord-bot.mjs';
 import { dispatchReference } from '../lib/dispatch-reference.mjs';
 import { days, destination, json, multipart, naverOrder, workbook, workbookRows } from './fixtures/dispatch-carryover.mjs';
-import { createApp } from '../server.mjs';
+import { createApp } from './fixtures/business-app.mjs';
 
 const date = days.d2;
 const intakePath = '/api/order-intake';

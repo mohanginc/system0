@@ -5,7 +5,7 @@ import { backup } from 'node:sqlite';
 import os from 'node:os';
 import path from 'node:path';
 import * as XLSX from 'xlsx';
-import { createApp } from '../server.mjs';
+import { createApp } from './fixtures/business-app.mjs';
 import { openDatabase, batchDetail } from '../lib/database.mjs';
 import { importFiles } from '../lib/excel.mjs';
 import { reviseRows, normalizePreviewNames } from '../lib/naming.mjs';

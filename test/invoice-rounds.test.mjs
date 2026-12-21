@@ -9,7 +9,7 @@ import { sourceFile, naverFile, courierFile, registeredOrder } from './fixtures/
 
 process.env.SYSTEM0_ENV_FILE = path.join(os.tmpdir(), `system0-rounds-absent-${randomUUID()}.env`);
 process.env.OPENAI_API_KEY = '';
-const { createApp } = await import('../server.mjs');
+const { createApp } = await import('./fixtures/business-app.mjs');
 const json = (method, body) => ({ method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
 const counts = rows => rows.reduce((out, row) => { out[row.state] = (out[row.state] || 0) + 1; return out; }, {});
 const hash = value => createHash('sha256').update(typeof value === 'string' ? value : JSON.stringify(value)).digest('hex');

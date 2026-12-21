@@ -252,7 +252,7 @@ test('다른 날짜의 파일 요청은 채널의 최근 작업을 대신 보내
 test('봇 요청부터 실제 업무 HTTP API·엑셀 생성·저장본 재다운로드까지 격리 DB에서 이어진다', async t => {
   process.env.SYSTEM0_ENV_FILE = path.join(os.tmpdir(), `discord-test-absent-${randomUUID()}.env`);
   process.env.DISCORD_ENV_FILE = path.join(os.tmpdir(), `discord-test-absent-${randomUUID()}.env`);
-  const { createApp } = await import('../server.mjs');
+  const { createApp } = await import('./fixtures/business-app.mjs');
   const productId = '202611130000000001', orderId = '202611130000000099', internal = '000001', tracking = '001234567890';
   const customer = ['검증 수취인', '010-0000-0000', '서울 검증로 1'];
   let remoteChecks = 0;

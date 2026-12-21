@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import * as XLSX from 'xlsx';
-import { createApp } from '../server.mjs';
+import { createApp } from './fixtures/business-app.mjs';
 import { initializeSkuCatalog } from '../lib/sku.mjs';
 import { listWorkAuditByRequest } from '../lib/work-audit.mjs';
 

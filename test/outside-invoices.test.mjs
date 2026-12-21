@@ -9,7 +9,7 @@ import { createWeekendScenario, sourceFile, naverFile, courierFile, registeredOr
 
 process.env.SYSTEM0_ENV_FILE = path.join(os.tmpdir(), `system0-outside-absent-${randomUUID()}.env`);
 process.env.OPENAI_API_KEY = '';
-const { createApp } = await import('../server.mjs');
+const { createApp } = await import('./fixtures/business-app.mjs');
 const { refreshOutsideInvoiceStatus, importInvoiceFiles } = await import('../lib/invoices.mjs');
 const json = (method, value) => ({ method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(value) });
 const pendingRegistration = { status: 'PAYED', deliveryStatus: '', trackingNumber: '', deliveryCompanyCode: '' };

@@ -8,7 +8,7 @@ import { createDiscordHandler } from '../lib/discord-bot.mjs';
 import { dispatchReference } from '../lib/dispatch-reference.mjs';
 import { destination, json, multipart, naverOrder, workbook, workbookRows } from './fixtures/dispatch-carryover.mjs';
 
-const { createApp } = await import('../server.mjs');
+const { createApp } = await import('./fixtures/business-app.mjs');
 const saturday = '2026-12-12', sunday = '2026-12-13', monday = '2026-12-14';
 const intake = '/api/order-intake';
 const invoices = '/api/invoices';

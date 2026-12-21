@@ -16,7 +16,7 @@ import { reportHandlers } from '../lib/discord-report-tools.mjs';
 // 서버 모듈의 환경 파일 로딩도 운영 설정을 읽지 않도록 격리합니다.
 process.env.SYSTEM0_ENV_FILE = path.join(os.tmpdir(), 'system0-shipping-absent-' + randomUUID() + '.env');
 process.env.OPENAI_API_KEY = '';
-const { createApp } = await import('../server.mjs');
+const { createApp } = await import('./fixtures/business-app.mjs');
 const date = '2026-10-14', stamp = '2026-10-14T01:00:00.000Z';
 const file = (data, headings = ['원상품명', '주문번호', '체결번호', '송화주', '전화번호', '주소', '수량']) => {
   const workbook = XLSX.utils.book_new();

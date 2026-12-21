@@ -126,7 +126,7 @@ const client = { responses: { create: async request => {
 const server = createServer();
 server.listen(port, '127.0.0.1');
 await once(server, 'listening');
-const app = createApp({ databasePath, naver, client, dispatchAddressClient: null,
+const app = createApp({ isolatedTest: true, databasePath, naver, client, dispatchAddressClient: null,
   apiKey: '', discordConfig: config, model, publicOrigin: '' });
 server.on('request', app);
 const upload = multer({ limits: { fileSize: 10 * 1024 * 1024, files: 2, fields: 6 } }).array('files', 2);

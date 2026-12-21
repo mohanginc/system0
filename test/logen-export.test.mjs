@@ -4,7 +4,7 @@ import * as XLSX from 'xlsx';
 import { collectOrderIntake, importCoupangOrders } from '../lib/order-intake.mjs';
 import { getOrderPacking, registerOrderDispatch, reviseOrderPacking } from '../lib/order-packing.mjs';
 import { listWorkAuditByRequest } from '../lib/work-audit.mjs';
-import { createApp } from '../server.mjs';
+import { createApp } from './fixtures/business-app.mjs';
 
 const headings = ['송화주', '핸드폰', '전화번호', '주소', '선착불', '원상품명', '비고', '우편번호', '수량',
   '택배비', '비고', '가격', '쇼핑몰', '주문번호', '공급처', '체결번호', '맞춤여부', '상담메모'];

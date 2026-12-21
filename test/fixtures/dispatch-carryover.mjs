@@ -7,7 +7,7 @@ import { createDiscordHandler } from '../../lib/discord-bot.mjs';
 
 process.env.SYSTEM0_ENV_FILE = join(tmpdir(), 'absent-system0-' + randomUUID());
 process.env.DISCORD_ENV_FILE = process.env.SYSTEM0_ENV_FILE;
-const { createApp } = await import('../../server.mjs');
+const { createApp } = await import('./business-app.mjs');
 
 export const days = { d2: '2026-12-03', d1: '2026-12-04', d: '2026-12-05' };
 export const destination = { name: '가상 수취인', tel1: '010-0000-1234', zipCode: '01234',

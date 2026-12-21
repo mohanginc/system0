@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import * as XLSX from 'xlsx';
-import { createApp } from '../server.mjs';
+import { createApp } from './fixtures/business-app.mjs';
 import { listWorkAuditByOrder } from '../lib/work-audit.mjs';
 
 const oldDate = '2026-11-30', date = '2026-12-02';

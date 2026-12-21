@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import * as XLSX from 'xlsx';
 import { collectOrderIntake } from '../lib/order-intake.mjs';
 import { getOrderPacking, registerOrderDispatch, reviseOrderPacking } from '../lib/order-packing.mjs';
-import { createApp } from '../server.mjs';
+import { createApp } from './fixtures/business-app.mjs';
 
 const naverOrder = (index, name) => ({
   productOrderId: '20261127123000' + index, orderId: '20261127133000' + index, quantity: 1, productName: '가상 쿠션',

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import test from 'node:test';
-import { createApp } from '../server.mjs';
+import { createApp } from './fixtures/business-app.mjs';
 import { json, naverOrder } from './fixtures/dispatch-carryover.mjs';
 
 const intake = '/api/order-intake';

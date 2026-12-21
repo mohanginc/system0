@@ -9,7 +9,7 @@ import { createWeekendScenario, sourceFile, naverFile, courierFile, registeredOr
 
 process.env.SYSTEM0_ENV_FILE = path.join(os.tmpdir(), `system0-weekend-absent-${randomUUID()}.env`);
 process.env.OPENAI_API_KEY = '';
-const { createApp } = await import('../server.mjs');
+const { createApp } = await import('./fixtures/business-app.mjs');
 const json = (method, value) => ({ method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(value) });
 const bodyFor = (files, field = 'files') => {
   const body = new FormData();

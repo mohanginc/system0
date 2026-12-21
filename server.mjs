@@ -40,6 +40,7 @@ import { initializeDiscordWorkflow, claimDiscordRequest, finishDiscordRequest, d
 import { initializeDiscordConversations, loadDiscordConversation, saveDiscordConversation, pruneDiscordConversations } from './lib/discord-conversations.mjs';
 import { discordAgentStep } from './lib/discord-invoice-agent.mjs';
 import { createWorkAudit, validDiscordConnection } from './lib/work-audit.mjs';
+import { installLogin } from './lib/auth.mjs';
 
 const projectRoot = path.dirname(fileURLToPath(import.meta.url));
 const envFile = process.env.SYSTEM0_ENV_FILE || path.join(projectRoot, '.env');
@@ -57,7 +58,7 @@ export function defaultDatabasePath() {
 export function createApp({ databasePath = process.env.DATABASE_PATH || defaultDatabasePath(),
   model = process.env.OPENAI_MODEL || 'gpt-6.1-sol', client, dispatchAddressClient, naver = createNaverClient(),
   apiKey = process.env.OPENAI_API_KEY, publicOrigin = process.env.SYSTEM0_PUBLIC_ORIGIN || '', discordConfig = readDiscordConfig(),
-  resolveWebActor, resolveStaffId } = {}) {
+  resolveWebActor, resolveStaffId, adminSetupToken, isolatedTest = false } = {}) {
   let publicHost = '';
   if (publicOrigin) {
     let url;
@@ -67,8 +68,12 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
     }
     publicHost = url.host;
   }
+  if (isolatedTest && [defaultDatabasePath(), process.env.DATABASE_PATH].filter(Boolean)
+    .some(file => file !== ':memory:' && path.resolve(file) === path.resolve(databasePath))) {
+    throw new Error('업무 테스트는 기본 DB와 분리해 실행해야 합니다.');
+  }
   const db = openDatabase(databasePath);
-  const audit = createWorkAudit(db, { discordConfig, resolveWebActor, resolveStaffId });
+  const publicRoot = path.join(projectRoot, 'public');
   if (discordConfig) {
     initializeDiscordWorkflow(db);
     initializeDiscordConversations(db);
@@ -101,6 +106,10 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
     response.set('X-Content-Type-Options', 'nosniff');
     next();
   });
+  const identity = isolatedTest ? { resolveWebActor, resolveStaffId }
+    : installLogin(app, db, { databasePath, adminSetupToken, publicOrigin, discordConfig, publicRoot });
+  if (isolatedTest) app.get('/api/auth/me', (_req, res) => res.json({ user: null }));
+  const audit = createWorkAudit(db, { discordConfig, ...identity });
   app.use('/api/discord', (request, response, next) => {
     if (!discordConfig) return response.status(404).json({ error: '지원하지 않는 API입니다.' });
     if (!validDiscordConnection(discordConfig, request)) {
@@ -111,7 +120,9 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
   const jsonBody = express.json({ limit: '2mb' });
   app.use('/api/discord', jsonBody);
   app.use('/api/discord', (request, response, next) => {
-    if (!discordScopeAllowed(discordConfig, request.method === 'GET' ? request.query : request.body || {})) {
+    const scope = request.method === 'GET' ? request.query : request.body || {};
+    if (!discordScopeAllowed(discordConfig, scope) || (request.discordScope &&
+        Object.keys(request.discordScope).some(key => scope[key] !== request.discordScope[key]))) {
       return response.status(403).json({ error: '이 서버·채널 또는 직원에게는 사용 권한이 없습니다.' });
     }
     next();
@@ -963,7 +974,6 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
     response.attachment(output.filename).type(output.contentType).send(output.buffer);
   });
   app.use('/api', (_request, response) => response.status(404).json({ error: '지원하지 않는 API입니다.' }));
-  const publicRoot = path.join(projectRoot, 'public');
   app.get('/', (request, response) => response.sendFile(
     Object.hasOwn(request.query, 'batch') ? 'index.html' : 'order-intake.html', { root: publicRoot }));
   app.get('/product-names', (_request, response) => response.sendFile('index.html', { root: publicRoot }));

@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>로그인 · system0</title>
+  <link rel="icon" type="image/svg+xml" href="/assets/brand-star.svg">
+  <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/intro.css">
+  <link rel="stylesheet" href="/login.css">
+  <script src="/intro.js" defer></script>
+  <script src="/login.js" defer></script>
+</head>
+<body class="login-page">
+  <main>
+    <div id="brand-intro" class="brand-intro" role="img" aria-label="베이비스텔라">babestellar</div>
+    <form id="login-form" method="post" aria-labelledby="title" hidden>
+      <h1 id="title">system0 로그인</h1>
+      <label class="setup-field" hidden>이름
+        <input id="name" name="name" autocomplete="name" required disabled>
+      </label>
+      <label>아이디
+        <input id="username" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="40" required>
+        <small class="setup-field" hidden>영문 또는 숫자로 시작하는 3~40자. 점(.), 밑줄(_), 하이픈(-)도 사용할 수 있습니다.</small>
+      </label>
+      <label>비밀번호
+        <input id="password" name="password" type="password" autocomplete="current-password" required>
+        <small class="setup-field" hidden>12~128자</small>
+      </label>
+      <label class="setup-field" hidden>비밀번호 확인
+        <input id="confirm-password" name="confirmation" type="password" autocomplete="new-password" required disabled>
+      </label>
+      <label class="setup-field" hidden>일회용 설정 코드
+        <input id="token" name="token" type="password" autocomplete="one-time-code" required disabled>
+      </label>
+      <p id="error" role="alert"></p>
+      <button type="submit" id="submit">로그인</button>
+    </form>
+    <noscript>로그인하려면 브라우저에서 자바스크립트를 켜 주세요.</noscript>
+  </main>
+</body>
+</html>

@@ -32,6 +32,22 @@ textarea { resize: vertical; line-height: 1.7; width: 100%; min-height: 69px; }
 a { color: inherit; text-decoration: none; }
 a:focus-visible { outline: 2px solid var(--navy); outline-offset: 4px; }
 [hidden] { display: none !important; }
+
+.user-menu { position: relative; margin-left: 6px; color: var(--navy); font-size: 13px; }
+.user-menu summary { cursor: pointer; list-style: none; display: flex; align-items: center; gap: 8px; padding: 0 14px; height: 40px; border-radius: 24px; background: #f0f2f6; max-width: 170px; overflow: hidden; white-space: nowrap; }
+.user-menu summary::-webkit-details-marker { display: none; }
+.user-menu summary::after { content: ''; width: 6px; height: 6px; border: solid currentColor; border-width: 0 1px 1px 0; transform: rotate(45deg); margin: -3px 1px 0 0; }
+.user-menu[open] summary::after { transform: rotate(225deg); margin-top: 3px; }
+.user-actions { display: grid; position: absolute; top: 46px; right: 0; width: 150px; z-index: 120; padding: 5px; border: 1px solid var(--border); border-radius: 12px; background: white; box-shadow: 0 5px 18px #0C153418; }
+.user-actions button, .user-actions a { text-align: left; justify-content: flex-start; display: flex; align-items: center; font-weight: 500; border: 0; border-radius: 7px; color: var(--navy); padding-inline: 12px; background: white; }
+.user-password { width: min(380px, 94vw); padding: 24px; border: 1px solid var(--border); border-radius: 16px; color: var(--navy); }
+.user-password::backdrop { background: #0C153466; }
+.user-password form, .user-password label { display: grid; gap: 12px; }
+.user-password label { gap: 5px; font-size: 13px; }
+.user-password h2 { margin: 0 0 6px; font-size: 19px; }
+.user-password span { color: #aa2850; font-size: 13px; }
+.user-password footer { display: flex; gap: 8px; justify-content: flex-end; padding: 0; margin: 0; border: 0; }
+@media (max-width: 760px) { .user-menu { margin-left: auto; } }
 .header {
   min-height: 88px; padding: 12px max(24px, calc((100vw - 1280px) / 2)); border-bottom: 1px solid var(--border);
   display: flex; align-items: center; justify-content: space-between; gap: 24px; background: #fff; color: var(--navy);

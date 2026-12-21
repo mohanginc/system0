@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createNaverClient } from '../lib/naver.mjs';
-import { createApp } from '../server.mjs';
+import { createApp } from './fixtures/business-app.mjs';
 
 const id = '202611270000000001', orderId = '202611270000000099';
 const paymentDate = '2026-11-27T09:10:00+09:00';

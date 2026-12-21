@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as XLSX from 'xlsx';
-import { createApp } from '../server.mjs';
+import { createApp } from './fixtures/business-app.mjs';
 
 const workDate = '2026-11-27', otherDate = '2026-11-28';
 const paidAt = '2026-11-26T03:00:00.000Z';

@@ -7,7 +7,7 @@ import { sourceFile, naverFile, courierFile, registeredOrder } from './fixtures/
 
 process.env.SYSTEM0_ENV_FILE = path.join(os.tmpdir(), `system0-current-absent-${randomUUID()}.env`);
 process.env.OPENAI_API_KEY = '';
-const { createApp } = await import('../server.mjs');
+const { createApp } = await import('./fixtures/business-app.mjs');
 const { invoiceDetail, invoiceView, invoiceDateRunIds, importInvoiceFiles, refreshInvoiceStatus } = await import('../lib/invoices.mjs');
 const json = (method, body) => ({ method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
 const order = index => ({ productOrderId: `202611070000000${index}`, orderId: `202611070001000${index}`, internalId: `CURRENT-${index}`,

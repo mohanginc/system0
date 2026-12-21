@@ -9,7 +9,7 @@ import { reviseRows } from '../lib/naming.mjs';
 
 process.env.SYSTEM0_ENV_FILE = path.join(os.tmpdir(), `system0-preview-absent-${randomUUID()}.env`);
 process.env.OPENAI_API_KEY = '';
-const { createApp } = await import('../server.mjs');
+const { createApp } = await import('./fixtures/business-app.mjs');
 const from = '2026-10-10T01:00:00.000Z', to = '2026-10-17T01:00:00.000Z';
 const order = (productOrderId, optionName = '옵션 A', quantity = 1) => ({ productOrderId, orderId: '202610170000000001',
   originalName: '원본 상품', productName: '원본 상품', optionName, quantity,

@@ -10,6 +10,7 @@ import { dispatchReference } from '../lib/dispatch-reference.mjs';
 process.env.SYSTEM0_ENV_FILE = join(tmpdir(), 'absent-system0-' + randomUUID());
 process.env.DISCORD_ENV_FILE = join(tmpdir(), 'absent-discord-' + randomUUID());
 const { createApp } = await import('../server.mjs');
+const { setupCode, staffRequest } = await import('./fixtures/staff-request.mjs');
 
 const date = '2026-11-27';
 const morning = date + 'T00:30:00.000Z';
@@ -59,7 +60,8 @@ async function launch(t) {
       });
     },
   };
-  const app = createApp({ databasePath: ':memory:', client: model, model: 'local-mock', naver, apiKey: '', discordConfig: config });
+  const adminSetupToken = setupCode();
+  const app = createApp({ databasePath: ':memory:', adminSetupToken, publicOrigin: '', client: model, model: 'local-mock', naver, apiKey: '', discordConfig: config });
   const server = await new Promise(resolve => { const listening = app.listen(0, '127.0.0.1', () => resolve(listening)); });
   t.after(async () => {
     await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
@@ -70,8 +72,9 @@ async function launch(t) {
     assert.equal(new URL(url).origin, baseUrl);
     return fetch(url, options);
   } });
+  const request = await staffRequest(baseUrl, adminSetupToken, scope.userId);
   const web = async (route, options, status = 200) => {
-    const response = await fetch(baseUrl + route, options);
+    const response = await request(route, options);
     assert.equal(response.status, status, route + ' ' + await response.clone().text());
     return response;
   };

@@ -1,36 +1,21 @@
 (() => {
   const intro = document.getElementById('brand-intro');
-  if (!intro || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
-  if (getComputedStyle(intro).position !== 'fixed') return;
+  if (!intro) return;
 
-  // 한국 날짜를 저장해 새로고침과 재실행에도 하루 한 번만 표시합니다.
+  // 로그인 양식은 애니메이션과 독립적으로 바로 사용할 수 있다.
   const today = new Date(Date.now() + 9 * 60 * 60 * 1000).toISOString().slice(0, 10);
   const storageKey = 'system0.intro.lastShownDate';
   try {
-    if (localStorage.getItem(storageKey) === today) { intro.remove(); return; }
-    localStorage.setItem(storageKey, today);
+    if (localStorage.getItem(storageKey) !== today) {
+      localStorage.setItem(storageKey, today);
+      intro.classList.add('is-playing');
+    }
   } catch {
-    // 저장소를 사용할 수 없으면 업무를 방해하지 않도록 인트로를 건너뜁니다.
-    intro.remove(); return;
+    // 저장소가 차단된 환경에서는 정적인 로고를 표시한다.
   }
-
-  const pageElements = [...document.querySelectorAll('body > header, body > main, body > footer')]
-    .map(element => [element, element.inert]);
-  let finished = false;
-  // 애니메이션이나 이미지 로드가 실패해도 업무 화면을 계속 가리지 않습니다.
-  const fallback = setTimeout(finish, 9000);
-  function finish() {
-    if (finished) return;
-    finished = true;
-    clearTimeout(fallback);
-    document.removeEventListener('keydown', skip);
-    document.body.classList.remove('intro-playing');
-    for (const [element, wasInert] of pageElements) element.inert = wasInert;
-    intro.remove();
-  }
-  function skip(event) {
-    if (event.key === 'Escape') finish();
-  }
+  document.addEventListener('keydown', event => {
+    if (event.key === 'Escape') intro.classList.remove('is-playing');
+  });
 
   // 교차점에서 다음 획까지 먼저 칠해지지 않도록 원본의 각 획 안으로 색칠을 제한합니다.
   const strokes = [
@@ -60,16 +45,7 @@
       </g>
     </g>
   </svg>`;
-  intro.addEventListener('animationend', event => {
-    if (event.target === intro && event.animationName === 'intro-exit') finish();
-  });
-  document.addEventListener('keydown', skip);
-  for (const [element] of pageElements) element.inert = true;
-  document.body.classList.add('intro-playing');
-  intro.hidden = false;
-
   const logo = new Image();
-  logo.onload = () => { if (!finished) intro.classList.add('is-playing'); };
-  logo.onerror = finish;
+  logo.onerror = () => { intro.textContent = 'babestellar'; };
   logo.src = '/assets/babestellar-logo.png';
 })();

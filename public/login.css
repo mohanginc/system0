@@ -1,0 +1,25 @@
+.login-page {
+  min-height: 100vh; min-height: 100svh;
+  display: grid; place-items: center;
+  background: radial-gradient(ellipse at center, rgba(12, 21, 52, .08), rgba(12, 21, 52, .3)),
+    #0C1534 url('/assets/intro-night-sky.png') center / cover no-repeat;
+  color: white;
+}
+.login-page main { width: min(100%, 420px); min-width: 0; padding: 36px 18px; }
+#login-form {
+  display: grid; gap: 16px; padding: 28px 32px 32px;
+  background: #fff; color: var(--navy); border-radius: 16px;
+  box-shadow: 0 14px 50px rgba(0, 0, 0, .22);
+}
+#title { margin: 0 0 4px; font-size: 22px; line-height: 1.35; letter-spacing: -.6px; }
+#login-form label { display: grid; gap: 6px; min-width: 0; font-size: 14px; font-weight: 600; }
+#login-form input { width: 100%; min-width: 0; font-size: 16px; font-weight: 400; color: var(--navy); }
+#login-form small { color: #555c70; font-size: 12px; font-weight: 400; line-height: 1.5; word-break: keep-all; }
+#error { margin: 0; font-size: 13px; color: #a11248; overflow-wrap: anywhere; }
+#error:empty { display: none; }
+#submit { margin-top: 4px; background: var(--navy); color: white; border-color: var(--navy); font-size: 14px; font-weight: 650; }
+#submit:hover:not(:disabled) { background: #243155; }
+@media (max-width: 420px), (max-height: 740px) {
+  .login-page main { padding-block: 20px; }
+  #login-form { padding: 22px; gap: 12px; }
+}

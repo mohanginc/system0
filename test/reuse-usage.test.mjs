@@ -9,7 +9,7 @@ import { openDatabase, batchDetail, deleteBatch, deleteRows } from '../lib/datab
 import { importFiles, exportDownload } from '../lib/excel.mjs';
 import { normalizeBatch, reviseRows, namingVersion } from '../lib/naming.mjs';
 import { callLlm, listLlmPurposes, llmUsage } from '../lib/llm.mjs';
-import { createApp } from '../server.mjs';
+import { createApp } from './fixtures/business-app.mjs';
 
 const file = (rows, headers = ['상품명', '옵션명', '수량'], name = '주문.xlsx') => {
   const workbook = XLSX.utils.book_new();

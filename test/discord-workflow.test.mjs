@@ -14,7 +14,7 @@ import { initializeDiscordWorkflow, claimDiscordRequest, finishDiscordRequest, d
 process.env.SYSTEM0_ENV_FILE = path.join(os.tmpdir(), `system0-discord-absent-${randomUUID()}.env`);
 process.env.DISCORD_ENV_FILE = path.join(os.tmpdir(), `system0-discord-absent-${randomUUID()}.env`);
 process.env.OPENAI_API_KEY = '';
-const { createApp } = await import('../server.mjs');
+const { createApp } = await import('./fixtures/business-app.mjs');
 const scope = { guildId: '111111111111111111', channelId: '222222222222222222', userId: '333333333333333333' };
 const otherUser = '444444444444444444', secret = 'isolated-discord-workflow-secret-32chars';
 const config = { secret, guildId: scope.guildId, channelIds: [scope.channelId], userIds: [scope.userId, otherUser] };

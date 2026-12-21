@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 // 실제 환경 파일과 운영 DB를 읽지 않습니다.
 const noEnvFile = path.join(os.tmpdir(), `system0-no-env-${process.pid}-${Date.now()}`);
 process.env.SYSTEM0_ENV_FILE = noEnvFile;
-const { createApp } = await import('../server.mjs');
+const { createApp } = await import('./fixtures/business-app.mjs');
 const publicOrigin = 'https://system0.babestellar.com';
 const publicHost = 'system0.babestellar.com';
 

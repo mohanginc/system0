@@ -24,5 +24,6 @@ node_modules/
 # 운영 데이터는 Git에 포함하지 않는다
 *.sqlite
 *.sqlite-*
+*.setup-code.txt
 *.db
 *.db-*

@@ -96,7 +96,7 @@ const disabledEnvFile = join(testbedDirectory, 'disabled.env');
 process.env.SYSTEM0_ENV_FILE = disabledEnvFile;
 process.env.DISCORD_ENV_FILE = disabledEnvFile;
 const { createApp } = await import('../server.mjs');
-const app = createApp({ databasePath, naver, client, apiKey: '', discordConfig: null, publicOrigin: '', model: 'testbed' });
+const app = createApp({ isolatedTest: true, databasePath, naver, client, apiKey: '', discordConfig: null, publicOrigin: '', model: 'testbed' });
 const db = app.locals.db;
 
 function workbook(rows) {

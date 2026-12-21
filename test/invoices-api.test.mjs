@@ -8,7 +8,7 @@ import officeCrypto from 'officecrypto-tool';
 
 process.env.SYSTEM0_ENV_FILE = path.join(os.tmpdir(), `system0-invoices-absent-${randomUUID()}.env`);
 process.env.OPENAI_API_KEY = '';
-const { createApp } = await import('../server.mjs');
+const { createApp } = await import('./fixtures/business-app.mjs');
 
 const productIds = ['202610210000000001', '202610210000000002'];
 const orderId = '202610210000000099', internalId = '000001', tracking = '001234567890';

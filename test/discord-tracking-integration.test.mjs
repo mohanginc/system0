@@ -9,7 +9,7 @@ import { sourceFile, naverFile, courierFile, registeredOrder } from './fixtures/
 
 process.env.SYSTEM0_ENV_FILE = path.join(os.tmpdir(), `absent-${randomUUID()}.env`);
 process.env.DISCORD_ENV_FILE = path.join(os.tmpdir(), `absent-${randomUUID()}.env`);
-const { createApp } = await import('../server.mjs');
+const { createApp } = await import('./fixtures/business-app.mjs');
 const scope = { guildId: '111111111111111111', channelId: '222222222222222222', userId: '333333333333333333' };
 const first = '45500000001', second = '45500000002', date = '2026-11-13';
 const orderId = '202611130000000099', productIds = ['202611130000000001', '202611130000000002'];

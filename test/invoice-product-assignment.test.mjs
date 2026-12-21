@@ -10,7 +10,7 @@ import { sourceFile, sourceHeaders, workbookFile, naverFile, courierFile, regist
 
 process.env.SYSTEM0_ENV_FILE = path.join(os.tmpdir(), `absent-${randomUUID()}.env`);
 process.env.DISCORD_ENV_FILE = path.join(os.tmpdir(), `absent-${randomUUID()}.env`);
-const { createApp } = await import('../server.mjs');
+const { createApp } = await import('./fixtures/business-app.mjs');
 const date = '2026-11-16', orderId = '2026111471898391';
 const sharedTitle = '면100수 누빔 새싹 High(쿠션높이 13cm)-[높이선택]듀얼사이드/고밀도 모션폼/직수를 하는 엄마를 위한 완전밀착 D타입 높은 수유쿠션';
 const common = { orderId, recipient: '김은영', phone: '010-0000-0000', address: '서울 검증로 1 101호', quantity: 1,
