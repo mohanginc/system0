@@ -11,13 +11,14 @@ test('네이버 미등록 30건에서 25건을 두 번 받고, 새로고침 후 
   const sunday = '2026-12-06', monday = '2026-12-07';
   t.mock.timers.enable({ apis: ['Date'], now: new Date(sunday + 'T07:41:00Z') });
   const orders = Array.from({ length: 30 }, (_, i) => naverOrder(i + 1, { date: sunday }));
-  const checks = [];
+  const checks = [], registered = new Map();
   const { baseUrl, read } = await launchScenario(t, { naver: {
     async listNewOrders() { return { orders }; },
     async queryProductOrders(ids) {
       checks.push(ids.length);
       return orders.filter(order => ids.includes(order.productOrderId)).map(({ productOrderId, orderId }) => ({
-        productOrderId, orderId, status: 'PAYED', remainQuantity: 1, trackingNumber: '', deliveryCompanyCode: '',
+        productOrderId, orderId, status: registered.has(productOrderId) ? 'DELIVERING' : 'PAYED', remainQuantity: 1,
+        trackingNumber: registered.get(productOrderId) || '', deliveryCompanyCode: registered.has(productOrderId) ? 'KGB' : '',
         recipient: destination.name, phone: destination.tel1, address: destination.baseAddress, detailAddress: destination.detailedAddress,
       }));
     },
@@ -92,4 +93,27 @@ test('네이버 미등록 30건에서 25건을 두 번 받고, 새로고침 후 
   const result = await read('/api/invoices/' + run.id);
   assert.equal(result.items.filter(item => item.registrationState === 'pending').length, 30);
   assert.equal((await read('/api/shipping/board?date=' + monday)).fulfillment.boxCount, 30);
+
+  for (const [id, number] of targets.slice(0, 25)) registered.set(id, number);
+  await page.locator('#check-button').click();
+  await page.locator('#check-button:enabled').waitFor();
+  const disabled = page.locator('input.invoice-export-check:disabled');
+  assert.equal(await disabled.count(), 25);
+  assert.equal(await selected.count(), 5);
+  const nameLeft = check => check.parentElement.querySelector('strong').getBoundingClientRect().left;
+  assert.equal(await disabled.first().evaluate(nameLeft), await selected.first().evaluate(nameLeft));
+  await all.uncheck();
+  assert.equal(await selected.count(), 0);
+  await all.check();
+  assert.equal(await selected.count(), 5);
+  assert.equal(await page.locator('input.invoice-export-check:disabled:checked').count(), 0);
+  await download(later);
+
+  for (const [id, number] of later) registered.set(id, number);
+  await page.locator('#check-button').click();
+  await page.locator('#check-button:enabled').waitFor();
+  assert.equal(await disabled.count(), 30);
+  assert.equal(await selected.count(), 0);
+  assert.ok(await all.isHidden());
+  assert.ok(await page.locator('#export-button').isDisabled());
 });

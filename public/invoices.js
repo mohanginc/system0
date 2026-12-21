@@ -76,12 +76,20 @@ function refreshExportSelection() {
 }
 function appendExportChoice(recipient, order, linked) {
   const ids = linked.filter(item => item.canExport).map(item => item.productOrderId);
-  if (!ids.length) return;
+  const registered = ['complete', 'external_registered'].includes(order.state) || linked.some(item => registrationPrecheck(item) === 'complete');
+  if (!ids.length && (!registered || order.nonNaverDispatch)) return;
   const check = element('input', undefined, 'invoice-export-check');
   check.type = 'checkbox';
-  check.setAttribute('aria-label', `${order.recipient || ''} ${ids.join(', ')} 등록용 엑셀 선택`);
-  check.addEventListener('change', () => setExportChecked(ids, check.checked));
-  exportChecks.set(check, ids);
+  if (ids.length) {
+    check.setAttribute('aria-label', `${order.recipient || ''} ${ids.join(', ')} 등록용 엑셀 선택`);
+    check.addEventListener('change', () => setExportChecked(ids, check.checked));
+    exportChecks.set(check, ids);
+  } else {
+    check.disabled = true;
+    check.dataset.locked = 'true';
+    check.title = '네이버 송장 등록 완료';
+    check.setAttribute('aria-label', `${order.recipient || ''} ${check.title}`);
+  }
   recipient.classList.add('invoice-export-recipient');
   recipient.append(check);
 }

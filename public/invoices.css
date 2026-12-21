@@ -101,6 +101,7 @@ main.invoice-layout.history-collapsed { display: grid; grid-template-columns: 18
 #export-select-all, .invoice-export-check { margin: 0 8px 0 0; vertical-align: middle; cursor: pointer; }
 .invoice-table td.invoice-export-recipient:first-child { position: relative; padding-left: 39px; }
 .invoice-export-check { position: absolute; left: 14px; top: 12px; }
+.invoice-export-check:disabled { cursor: default; }
 .invoice-table .invoice-download-time { color: #526078; font-size: 11px; font-variant-numeric: tabular-nums; }
 #dirty-note { margin-left: auto; color: #a33a63; font-size: 11px; }
 .invoice-table-wrap { overflow-x: auto; }
