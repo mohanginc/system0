@@ -98,7 +98,10 @@ main.invoice-layout.history-collapsed { display: grid; grid-template-columns: 18
 .result-toolbar { border-block: 1px solid #e5e5e2; background: #f5f5f3; display: flex; align-items: center; gap: 9px; padding: 11px 20px; }
 #search { width: 330px; min-width: 0; }
 #item-filter { font-size: 12px; }
-#pending-export-button { flex-shrink: 0; }
+#export-select-all, .invoice-export-check { margin: 0 8px 0 0; vertical-align: middle; cursor: pointer; }
+.invoice-table td.invoice-export-recipient:first-child { position: relative; padding-left: 39px; }
+.invoice-export-check { position: absolute; left: 14px; top: 12px; }
+.invoice-table .invoice-download-time { color: #526078; font-size: 11px; font-variant-numeric: tabular-nums; }
 #dirty-note { margin-left: auto; color: #a33a63; font-size: 11px; }
 .invoice-table-wrap { overflow-x: auto; }
 .invoice-table { table-layout: fixed; min-width: 1050px; width: 100%; font-size: 14px; }
@@ -216,10 +219,6 @@ main.invoice-layout.history-collapsed { display: grid; grid-template-columns: 18
 .invoice-action-fields:not(:empty) + .invoice-action-fields:not(:empty) { margin-top: 8px; }
 .invoice-action-fields label { display: grid; gap: 3px; min-width: 0; }
 .invoice-action-fields select { width: 100%; }
-.invoice-export-search { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 8px; }
-.invoice-export-search input { flex: 1; min-width: min(100%, 190px); }
-.invoice-export-target { display: flex; align-items: start; gap: 8px; border-bottom: 1px solid #e5e5e2; padding: 6px 2px; }
-.invoice-export-target input { flex-shrink: 0; }
 .invoice-action-footer { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 12px; }
 #invoice-action-error, #unpacked-boxes-error { margin: 8px 0 0; color: #983757; font-size: 12px; }
 .unpacked-boxes-table { width: 100%; min-width: 0; table-layout: auto; border-collapse: collapse; text-align: left; }
@@ -237,7 +236,10 @@ main.invoice-layout.history-collapsed { display: grid; grid-template-columns: 18
   .history-collapsed .result-section .invoice-table { min-width: 780px; }
   .history-collapsed .result-section .invoice-table th,
   .history-collapsed .result-section .invoice-table td { padding-inline: 10px; }
-  .history-collapsed .result-section .invoice-table th:nth-child(2) { width: 26%; }
+  .history-collapsed .result-section .invoice-table td.invoice-export-recipient { padding-left: 35px; }
+  .history-collapsed .invoice-export-check { left: 10px; }
+  .history-collapsed .result-section .invoice-table th:first-child { width: 21%; }
+  .history-collapsed .result-section .invoice-table th:nth-child(2) { width: 24%; }
   .history-collapsed .result-section .invoice-table th:last-child { width: 15%; }
 }
 @media (max-width: 1100px) {

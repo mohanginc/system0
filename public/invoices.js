@@ -36,6 +36,64 @@ function blockingKeys(item) { return item.blockingIssueKeys || (item.issues || [
 function canExportRegistration() {
   return Boolean(current?.fileActions?.create && current.fileActions.pendingCount > 0 && failedRegistrationRunId !== current.run.id);
 }
+// 합배송 행은 함께 선택하고, 분리배송으로 반복되는 상품주문은 한 번만 내보낸다.
+const omittedExports = new Set();
+const exportChecks = new Map();
+function visibleExportItems() {
+  const visible = new Set([...exportChecks.values()].flat());
+  return current.items.filter(item => item.canExport && visible.has(item.productOrderId));
+}
+function selectedExportIds() {
+  return visibleExportItems().map(item => item.productOrderId).filter(id => !omittedExports.has(id));
+}
+function setExportChecked(ids, checked) {
+  for (const id of ids) {
+    if (checked) omittedExports.delete(id);
+    else omittedExports.add(id);
+  }
+  refreshExportSelection();
+}
+function refreshExportSelection() {
+  const all = $('export-select-all'), ready = canExportRegistration();
+  const visible = ready ? visibleExportItems() : [];
+  const selected = new Set(visible.map(item => item.productOrderId).filter(id => !omittedExports.has(id)));
+  const locked = !ready || busy || isDirty();
+  all.hidden = !visible.length;
+  all.disabled = locked || !visible.length;
+  all.checked = selected.size > 0 && selected.size === visible.length;
+  all.indeterminate = selected.size > 0 && selected.size < visible.length;
+  for (const [check, ids] of exportChecks) {
+    check.disabled = locked;
+    check.checked = ids.every(id => selected.has(id));
+    check.indeterminate = !check.checked && ids.some(id => selected.has(id));
+  }
+  $('export-button').disabled = locked || !selected.size;
+  if (!current) return;
+  $('export-note').textContent = isDirty() ? '변경한 검토 내용을 먼저 저장하세요.'
+    : failedRegistrationRunId === current.run.id ? '등록 상태를 다시 확인해 주세요.'
+    : ready ? `${visible.length < current.fileActions.pendingCount ? '표시된 주문 중 ' : ''}등록용 엑셀 대상 ${count(visible.length)}건 · ${count(selected.size)}건 선택`
+    : current.fileActions?.reason || '등록 상태를 확인한 뒤 엑셀을 만들어 주세요.';
+}
+function appendExportChoice(recipient, order, linked) {
+  const ids = linked.filter(item => item.canExport).map(item => item.productOrderId);
+  if (!ids.length) return;
+  const check = element('input', undefined, 'invoice-export-check');
+  check.type = 'checkbox';
+  check.setAttribute('aria-label', `${order.recipient || ''} ${ids.join(', ')} 등록용 엑셀 선택`);
+  check.addEventListener('change', () => setExportChecked(ids, check.checked));
+  exportChecks.set(check, ids);
+  recipient.classList.add('invoice-export-recipient');
+  recipient.append(check);
+}
+function appendDownloadTime(cell, linked) {
+  for (const item of linked) {
+    if (!item.lastDownloadedAt) continue;
+    const time = formatTime(item.lastDownloadedAt);
+    const prefix = linked.length > 1 ? item.productOrderId + ' · ' : '';
+    const stamp = workDate(item.lastDownloadedAt) === workDate() ? time.slice(-5) : time;
+    cell.append(element('small', `${prefix}다운로드 ${stamp}`, 'invoice-download-time'));
+  }
+}
 function refreshControls() {
   const dirty = isDirty();
   const pendingTracking = current?.trackingReview?.pendingCount || 0;
@@ -53,7 +111,7 @@ function refreshControls() {
   $('rematch-saved-button').disabled = busy || dirty;
   $('saved-naver-password').disabled = busy || dirty || collected;
   $('save-button').disabled = busy || !dirty || scopeUnavailable() || current?.rematchRequired;
-  $('export-button').disabled = busy || dirty || !canExportRegistration();
+  refreshExportSelection();
   $('unpacked-boxes-action').hidden = !current?.items.some(item => item.sourceRows?.some(source => source.dispatchBoxId))
     || scopeUnavailable() || current.rematchRequired;
   $('unpacked-boxes-button').disabled = busy || dirty;
@@ -69,8 +127,7 @@ function refreshControls() {
   const replacements = replacementChoices();
   $('replace-tracking-button').hidden = !replacements.length;
   $('replace-tracking-button').disabled = busy || dirty || !replacements.length;
-  $('pending-export-button').hidden = $('full-export-button').hidden = !current || scopeUnavailable() || current.rematchRequired || !current.items.length;
-  $('pending-export-button').disabled = busy || dirty || !canExportRegistration();
+  $('full-export-button').hidden = !current || scopeUnavailable() || current.rematchRequired || !current.items.length;
   $('full-export-button').disabled = busy || dirty;
   for (const button of document.querySelectorAll('.manual-tracking-button')) button.disabled = busy || dirty;
   $('dirty-note').textContent = dirty ? '검토 내용이 변경되었습니다. 저장해 주세요.' : '';
@@ -80,10 +137,6 @@ function refreshControls() {
     $('run-state').classList.toggle('is-generated', generated); $('run-state').classList.toggle('is-dirty', dirty);
   }
   $('save-button').textContent = busy && dirty ? '저장 중…' : '검토 내용 저장';
-  if (current) $('export-note').textContent = dirty ? '변경한 검토 내용을 먼저 저장하세요.'
-    : failedRegistrationRunId === current.run.id ? '등록 상태를 다시 확인해 주세요.'
-    : canExportRegistration() ? `등록용 엑셀 대상 ${count(current.fileActions.pendingCount)}건 · 네이버 미등록 확인`
-    : current.fileActions?.reason || '등록 상태를 확인한 뒤 엑셀을 만들어 주세요.';
 }
 function setBusy(value) { busy = value; $('run-section').setAttribute('aria-busy', String(value)); refreshControls(); }
 function invoiceApiError(data, fallback) {
@@ -734,6 +787,7 @@ function hasLinkedTracking(order) {
   return order.state === 'ready' && order.trackingNumbers.length > 0;
 }
 function renderItems() {
+  exportChecks.clear();
   const query = $('search').value.trim().toLocaleLowerCase(), filter = $('item-filter').value;
   const allOrders = displayedOrders();
   const reviews = displayedAddressReviews(), resolvedReviews = new Set((current.resolvedAddressReviews || []).map(review => review.key));
@@ -768,6 +822,7 @@ function renderItems() {
     row.classList.toggle('combined-order', linked.length > 1);
     const recipient = cell(); recipient.append(element('strong', order.recipient || '수취인 정보 없음')); if (order.phone) recipient.append(element('small', order.phone));
     for (const number of order.nonNaverDispatch ? order.productOrderIds || [] : linked.map(item => item.productOrderId)) recipient.append(element('small', number));
+    if (!addressRow) appendExportChoice(recipient, order, linked);
     const product = cell(); product.append(element('strong', order.cleanedName || order.originalName || '상품명 미정리'));
     product.append(element('small', orderChannels(order)));
     if (['naver_only', 'saved_product'].includes(order.sourceType) && order.optionName && order.optionName !== order.cleanedName) product.append(element('small', `선택 옵션: ${order.optionName}`));
@@ -794,6 +849,7 @@ function renderItems() {
       button.setAttribute('aria-label', `${manual.recipient || order.recipient} 실제 송장 확인`);
       button.addEventListener('click', () => openManualTracking(manual)); tracking.append(button);
     }
+    appendDownloadTime(tracking, linked);
     const history = shipmentHistory(linked, order.courierRows); if (history) tracking.append(history);
     const review = cell();
     const statuses = orderReviewStatuses(order, linked);
@@ -879,6 +935,7 @@ function renderItems() {
     }
   }
   $('item-rows').replaceChildren(fragment); $('items-empty').hidden = Boolean(orders.length);
+  refreshExportSelection();
   $('visible-count').textContent = `표시 ${count(orders.length)} / ${count(allOrders.length)}행 · 원본 작업별 표시 · 합배송은 한 행에 여러 상품주문 표시`;
   renderOutsideTarget();
   renderUnmatched();
@@ -961,7 +1018,7 @@ function onlyKnownNonNaverBoxes(data) {
 
 function showRun(data, { keepAddressReviewDrafts = false } = {}) {
   data.rematchRequired ??= !data.run.matchingVersion;
-  if (current?.run.id !== data.run.id) heldAddressReviews.clear();
+  if (current?.run.id !== data.run.id) { heldAddressReviews.clear(); omittedExports.clear(); }
   if (keepAddressReviewDrafts) rebaseAddressReviewDrafts(data);
   else { itemChanges.clear(); issueChanges.clear(); trackingChanges.clear(); addressReviewFeedback(''); }
   current = data; $('upload-section').hidden = false; $('preview-section').hidden = true; $('run-section').hidden = false;
@@ -1110,11 +1167,21 @@ async function replaceCurrentTracking() {
 }
 async function downloadRegistrationExcel() {
   if (busy || isDirty() || !canExportRegistration()) return;
+  const productOrderIds = selectedExportIds();
+  if (!productOrderIds.length) return;
   let downloadStarted = false;
   setBusy(true); message('네이버 등록용 엑셀을 만들고 있습니다.');
   try {
-    const response = await fetch(`/api/invoices/${current.run.id}/file`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ mode: 'export', expectedVersion: current.viewVersion }), cache: 'no-store', signal: AbortSignal.timeout(60000) });
+    const base = `/api/invoices/${current.run.id}`, expectedVersion = current.viewVersion;
+    const options = { cache: 'no-store', signal: AbortSignal.timeout(60000) };
+    let response;
+    if (productOrderIds.length === current.fileActions.pendingCount) {
+      response = await fetch(base + '/file', { ...options, ...invoiceActionOptions({ mode: 'export', expectedVersion }) });
+    } else {
+      const result = await api(base + '/additional-files', invoiceActionOptions({ mode: 'pending', expectedVersion, productOrderIds }));
+      if (!result.file || result.skipped.length) throw new Error('선택한 주문의 상태가 변경됐습니다. 결과를 새로고침해 주세요.');
+      response = await fetch(`${base}/additional-files/${result.file.id}`, options);
+    }
     if (!response.ok) throw invoiceApiError(await response.json(), '엑셀을 만들지 못했습니다.');
     const blob = await response.blob(), url = URL.createObjectURL(blob), link = element('a');
     const disposition = response.headers.get('content-disposition') || '', match = disposition.match(/filename\*=UTF-8''([^;]+)/i);
@@ -1257,49 +1324,13 @@ async function loadArchivedFiles(run, open = false) {
     if (open) history.open = true;
   } catch { /* 보관 파일 목록 조회 오류는 송장 작업을 막지 않습니다. */ }
 }
-function openAdditionalExport(mode) {
-  if (busy || isDirty() || !current || (mode === 'pending' && !canExportRegistration())) return;
-  const runId = current.run.id, completeFile = mode === 'all', fields = document.createDocumentFragment();
-  const items = current.items.filter(item => !item.superseded), byId = new Map(items.map(item => [item.productOrderId, item]));
-  const entries = [];
-  if (completeFile) fields.append(element('p', '등록 완료 건도 포함하는 확인용 파일입니다.'));
-  else {
-    const toolbar = element('div', undefined, 'invoice-export-search'), search = element('input');
-    search.type = 'search'; search.placeholder = '수취인·상품주문번호 검색';
-    search.setAttribute('aria-label', '엑셀에 넣을 주문 검색'); search.value = $('search').value;
-    const selectResults = element('button', '검색 결과만 선택'), selectedCount = element('span');
-    selectResults.type = 'button'; selectedCount.setAttribute('role', 'status');
-    toolbar.append(search, selectResults, selectedCount); fields.append(toolbar);
-    const empty = element('p', '검색 결과가 없습니다.'); fields.append(empty);
-    const updateCount = () => { selectedCount.textContent = `${count(entries.filter(entry => entry.checkbox.checked).length)}건 선택`; };
-    for (const item of items) {
-      const label = element('label', undefined, 'invoice-export-target'), checkbox = element('input'); checkbox.type = 'checkbox';
-      const recipient = (current.currentOrders || current.orders).find(order => order.itemIds.includes(item.id))?.recipient || item.recipient;
-      const keywords = [recipient, item.productOrderId, item.orderId, item.trackingNumber, item.productName, item.optionName].join(' ').toLocaleLowerCase();
-      label.append(checkbox, element('span', [recipient, productActionLabel(item)].filter(Boolean).join(' · ')));
-      checkbox.addEventListener('change', updateCount);
-      fields.append(label); entries.push({ productOrderId: item.productOrderId, checkbox, label, keywords });
-    }
-    const filter = () => {
-      const query = search.value.trim().toLocaleLowerCase();
-      for (const entry of entries) entry.label.hidden = !entry.keywords.includes(query);
-      const hasResults = entries.some(entry => !entry.label.hidden);
-      empty.hidden = hasResults;
-      selectResults.hidden = !query || !hasResults;
-    };
-    search.addEventListener('input', filter);
-    selectResults.addEventListener('click', () => {
-      for (const entry of entries) entry.checkbox.checked = !entry.label.hidden;
-      updateCount();
-    });
-    filter(); updateCount();
-  }
-  invoiceActionDialog({ title: completeFile ? '전체 확인용 엑셀' : '선택 주문 등록용 엑셀', fields, path: 'additional-files',
-    getBody() {
-      const productOrderIds = completeFile ? null : entries.filter(entry => entry.checkbox.checked).map(entry => entry.productOrderId);
-      if (!completeFile && !productOrderIds.length) throw new Error('엑셀에 넣을 상품주문을 하나 이상 선택해 주세요.');
-      return { mode, productOrderIds };
-    },
+function openFullExport() {
+  if (busy || isDirty() || !current) return;
+  const runId = current.run.id;
+  const byId = new Map(current.items.map(item => [item.productOrderId, item]));
+  const fields = element('p', '등록 완료 건도 포함하는 확인용 파일입니다.');
+  invoiceActionDialog({ title: '전체 확인용 엑셀', fields, path: 'additional-files',
+    getBody() { return { mode: 'all', productOrderIds: null }; },
     preview(result) {
       const content = document.createDocumentFragment(), included = element('ul'), skipped = element('ul');
       for (const item of result.included) included.append(element('li', `${productActionLabel(byId.get(item.productOrderId) || item)} · ${item.trackingNumber}`));
@@ -1312,7 +1343,7 @@ function openAdditionalExport(mode) {
       document.body.append(link); link.click(); link.remove();
       loadArchivedFiles(current.run, true);
       loadHistory().catch(error => { $('history-message').textContent = error.message; });
-      message(`${completeFile ? '전체 확인용' : '등록용 추가'} 엑셀 ${count(result.included.length)}건의 다운로드를 요청했습니다.${result.skipped.length ? ` 미포함 ${count(result.skipped.length)}건` : ''}`);
+      message(`전체 확인용 엑셀 ${count(result.included.length)}건의 다운로드를 요청했습니다.${result.skipped.length ? ` 미포함 ${count(result.skipped.length)}건` : ''}`);
     },
   });
 }
@@ -1433,8 +1464,10 @@ for (const trigger of ['focus', 'pointerenter']) {
 }
 $('unpacked-boxes-close').addEventListener('click', () => $('unpacked-boxes-dialog').close());
 $('unpacked-boxes-dialog').addEventListener('cancel', event => { if (unpackedBoxWrites) event.preventDefault(); });
-$('pending-export-button').addEventListener('click', () => openAdditionalExport('pending'));
-$('full-export-button').addEventListener('click', () => openAdditionalExport('all'));
+$('export-select-all').addEventListener('change', event => {
+  setExportChecked(visibleExportItems().map(item => item.productOrderId), event.target.checked);
+});
+$('full-export-button').addEventListener('click', openFullExport);
 $('invoice-action-close').addEventListener('click', () => $('invoice-action-dialog').close());
 $('invoice-action-dialog').addEventListener('cancel', event => { if (busy) event.preventDefault(); });
 $('check-button').addEventListener('click', checkRegistration);

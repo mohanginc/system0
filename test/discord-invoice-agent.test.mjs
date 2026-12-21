@@ -154,6 +154,8 @@ test('두 상품·세 후보 예외를 대화에서 확정하고 웹과 동일�
   const { app, thirteen, fifteen, unknown, ordinary, runId, archive, post } = await heldAdditionalFileScenario(t);
   const ids = [thirteen.productOrderId, fifteen.productOrderId], resolutions = [trackingResolution(thirteen), trackingResolution(fifteen)];
   const original = await app.get(runId);
+  assert.deepEqual(original.items.filter(item => item.lastDownloadedAt).map(item => item.productOrderId),
+    ordinary.map(order => order.productOrderId));
   const note = `다음처럼 매치해서 가상확인수취인만 있는 네이버 등록 파일을 만들어줘\n${pairs([thirteen, fifteen]).map(pair => pair.join(', ')).join('\n')}`;
   const draft = await app.run(note, [tool('read_invoice', { runId }),
     tool('preview_invoice_tracking_resolution', { runId, resolutions, requestConfirmation: true }), '적용을 확인해 주세요.'],
@@ -173,6 +175,7 @@ test('두 상품·세 후보 예외를 대화에서 확정하고 웹과 동일�
   assert.deepEqual(rows(finished.files[0].attachment), pairs([thirteen, fifteen]));
   const latest = await app.get(runId);
   assert.deepEqual(latest.items.slice(0, 2).map(item => [item.productOrderId, item.trackingNumber]), pairs([thirteen, fifteen]));
+  assert.ok(latest.items.slice(0, 2).every(item => item.lastDownloadedAt && item.canExport));
   assert.equal(latest.items[0].physicalShipments.find(parcel => parcel.trackingNumber === unknown.trackingNumber).valid, null);
   assert.deepEqual(latest.items.slice(2).map(item => [item.productOrderId, item.trackingNumber]), pairs(ordinary));
   assert.deepEqual(await app.file(latest, 'saved'), archive);
@@ -235,6 +238,8 @@ async function testCombinedRequest(t, live = false) {
     ], { botMessageId: '777777777777777776' });
     assert.equal(rows(approved.files[0].attachment).length, 27);
   }
+  const downloadTimes = async () => (await app.get(runId)).items.map(item => item.lastDownloadedAt);
+  const beforeFull = await downloadTimes();
   const full = await app.run(`${date} 송장 작업의 등록 완료분까지 포함해 전체 확인용 엑셀도 별도로 줘.`, [
     tool('read_invoice', { runId }), tool('create_invoice_export', { runId, mode: 'all', productOrderIds: null, validateOnly: false }), '전체 확인용입니다.',
   ]);
@@ -243,6 +248,7 @@ async function testCombinedRequest(t, live = false) {
   const fromWeb = await post('additional-files', { expectedVersion: latest.viewVersion, mode: 'all', productOrderIds: null });
   const saved = await app.request(invoicePath(runId) + '/additional-files/' + fromWeb.file.id);
   assert.deepEqual(Buffer.from(await saved.arrayBuffer()), full.files[0].attachment);
+  assert.deepEqual(await downloadTimes(), beforeFull);
 }
 
 test('수취인·상품으로 찾은 합포장 확정과 등록 조회, 미등록 추가 파일과 전체 파일을 조합한다', async t => {

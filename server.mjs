@@ -29,7 +29,7 @@ import { createOrderExchange, getOrderExchange, listOrderExchanges, reviseExchan
   settleExchangeMovement, exchangeSettlement } from './lib/order-exchanges.mjs';
 import { attachExchangeTracking } from './lib/exchange-tracking.mjs';
 import { CARRIERS, unlockNaverFiles, classifyInvoiceFiles, prepareInvoiceFile, importInvoiceFiles, reviewInvoiceImportAddresses, savedInvoiceInputs, listInvoiceRuns, listInvoiceDrafts, reviseInvoiceItems,
-  exportInvoices, downloadInvoices, invoiceFileOrderIds, latestInvoice, refreshInvoiceStatus, refreshOutsideInvoiceStatus,
+  exportInvoices, downloadInvoices, invoiceFileRows, recordInvoiceDownload, latestInvoice, refreshInvoiceStatus, refreshOutsideInvoiceStatus,
   invoiceView, invoiceSourceView, invoiceDateCheckScope, checkInvoiceDate, applyInvoiceTrackingReview, confirmInvoiceTracking, lookupInvoiceOrder,
   checkNaverDispatchBox, confirmCoupangDispatchAddress, dispatchBoxTracking, findNaverDispatchRun,
   naverDispatchRecheckCandidateIds, pendingNaverAddressReviewBoxIds, linkManualDispatchTracking, resolveInvoiceAddressReview } from './lib/invoices.mjs';
@@ -133,9 +133,19 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
   const invoiceTargets = request => productOrderIds => audit.scope(request, { productOrderIds });
   const auditedInvoiceFile = (request, generate) => audit.write(request, () => {
     const output = generate();
-    invoiceTargets(request)(invoiceFileOrderIds(output));
-    return output;
+    const rows = invoiceFileRows(output);
+    invoiceTargets(request)(rows.map(row => row.productOrderId));
+    return { ...output, registrationRows: rows };
   });
+  const sendInvoiceFile = (request, response, id, output) => {
+    const rows = output.registrationRows;
+    if (rows?.length && request.method !== 'HEAD') response.once('finish', () => {
+      if (response.statusCode !== 200) return;
+      try { recordInvoiceDownload(db, id, rows); }
+      catch { console.error('등록용 엑셀 다운로드 시각 저장 실패', id); }
+    });
+    response.attachment(output.filename).type(output.contentType).send(output.buffer);
+  };
   const excelFileFilter = (_request, file, done) => {
       // Multipart filenames are transmitted as UTF-8 bytes by browsers.
       if ([...file.originalname].every(character => character.codePointAt(0) <= 255)) {
@@ -409,10 +419,11 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
     if (!id) return;
     try {
       const fileId = Number(request.params.fileId);
-      const file = db.prepare('SELECT product_order_ids_json FROM invoice_export_files WHERE run_id = ? AND id = ?').get(id, fileId);
+      const file = db.prepare('SELECT mode, product_order_ids_json FROM invoice_export_files WHERE run_id = ? AND id = ?').get(id, fileId);
       invoiceTargets(request)(file ? JSON.parse(file.product_order_ids_json) : []);
       const output = downloadInvoiceExportFile(db, id, fileId);
-      response.attachment(output.filename).type(output.contentType).send(output.buffer);
+      if (file.mode === 'pending') output.registrationRows = invoiceFileRows(output);
+      sendInvoiceFile(request, response, id, output);
     } catch (error) {
       if (error.status === 404) response.status(404).json({ error: error.message, code: error.code });
       else throw error;
@@ -424,7 +435,7 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
     if (!request.body || Object.keys(request.body).some(key => !['mode', 'expectedVersion'].includes(key))) throw new Error('파일 생성 방식과 현재 검토 버전만 전달해 주세요.');
     try {
       const output = auditedInvoiceFile(request, () => prepareInvoiceFile(db, id, request.body));
-      response.attachment(output.filename).type(output.contentType).send(output.buffer);
+      sendInvoiceFile(request, response, id, output);
     } catch (error) {
       if (error.status === 409 || error.code === 'saved_file_missing') response.status(409).json({ error: error.message, code: error.code });
       else throw error;
@@ -435,7 +446,7 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
     if (!id) return;
     const output = auditedInvoiceFile(request, () => request.query.expectedVersion === undefined ? exportInvoices(db, id)
       : prepareInvoiceFile(db, id, { mode: 'export', expectedVersion: request.query.expectedVersion }));
-    response.attachment(output.filename).type(output.contentType).send(output.buffer);
+    sendInvoiceFile(request, response, id, output);
   });
   work('get', '/api/invoices/:id/download', 'invoice.file.download', (request, response) => {
     const id = ensureInvoice(request, response, true);
@@ -445,7 +456,7 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
       const rebuild = request.query.rebuild === '1';
       const output = auditedInvoiceFile(request, () => rebuild && request.query.expectedVersion !== undefined
         ? prepareInvoiceFile(db, id, { mode: 'rebuild', expectedVersion: request.query.expectedVersion }) : downloadInvoices(db, id, { rebuild }));
-      response.attachment(output.filename).type(output.contentType).send(output.buffer);
+      sendInvoiceFile(request, response, id, output);
     } catch (error) {
       if (error.status === 409 || error.code === 'saved_file_missing') response.status(409).json({ error: error.message, code: error.code });
       else throw error;

@@ -56,7 +56,11 @@ function harness(initial = detail()) {
   vm.runInContext(`const renderItemsForTest = renderItems, renderOutsideTargetForTest = renderOutsideTarget, showRunForTest = showRun, apiForTest = api;
     current = fixture; busy = false;
     api = (...args) => mockApi(...args);
-    renderItems = () => {}; renderIssues = () => {}; loadHistory = async () => {};
+    renderItems = () => {
+      exportChecks.clear();
+      for (const item of current.items) appendExportChoice(element('td'), {}, [item]);
+    };
+    renderItems(); renderIssues = () => {}; loadHistory = async () => {};
     showRun = data => { current = data; itemChanges.clear(); issueChanges.clear(); trackingChanges.clear(); };`, context);
   return { context, calls, nodes, confirms, run: code => vm.runInContext(code, context),
     plain: code => JSON.parse(JSON.stringify(vm.runInContext(code, context))) };
@@ -147,53 +151,57 @@ test('잠긴 상품주문의 후보를 실제 송장 확인으로 미리보고 �
   assert.equal(h.nodes.get('invoice-action-dialog').open, false);
 });
 
-test('추가 엑셀에 지정한 주문만 넘기고 전체 엑셀은 독립된 방식과 다운로드 경로를 사용한다', async () => {
-  const initial = detail({ fileActions: readyToExport,
-    items: ['product-1', 'product-2'].map((productOrderId, index) => ({ id: index + 1, productOrderId, productName: `상품 ${index + 1}` })) });
-  const h = harness(initial);
-  const file = { id: 22, filename: '새_엑셀.xlsx', mode: 'pending', productOrderIds: ['product-2'] };
+test('선택한 합배송 상품주문만 등록용 엑셀로 요청하며 같은 주문이 두 행에 있어도 중복되지 않는다', async () => {
+  const items = [1, 2, 3].map(id => ({ id, productOrderId: 'product-' + id, trackingNumber: '00123456700' + id,
+    decision: 'include', registrationPrecheck: 'pending', canExport: true, issues: [] }));
+  const order = { state: 'ready', channels: ['naver'], trackingNumbers: ['001234567001'], source: {}, recipient: '모의 박수취인' };
+  const h = harness(detail({ items, fileActions: { create: true, pendingCount: 3 }, trackingReview: { groups: [] },
+    orders: [{ ...order, itemIds: [1, 2] }, { ...order, itemIds: [2] }, { ...order, itemIds: [3], recipient: '모의 김수취인' }] }));
+  h.run(`renderItems = renderItemsForTest; renderOutsideTarget = () => {}; renderUnmatched = () => {};
+    $('item-filter').value = 'all'; renderItems();`);
+  const checkboxes = () => childrenWith(h.nodes.get('item-rows'), 'input').filter(input => input.classList.contains('invoice-export-check'));
+  assert.deepEqual(h.plain('selectedExportIds()'), ['product-1', 'product-2', 'product-3']);
+  const first = checkboxes()[0];
+  first.checked = false; first.listeners.get('change')();
+  assert.equal(checkboxes()[1].checked, false);
+  assert.equal(h.nodes.get('export-select-all').indeterminate, true);
+  assert.deepEqual(h.plain('selectedExportIds()'), ['product-3']);
+  first.checked = true; first.listeners.get('change')();
+  h.run("$('search').value = '박수취인'; renderItems();");
+  assert.deepEqual(h.plain('selectedExportIds()'), ['product-1', 'product-2']);
+  h.context.mockApi = async (url, options) => {
+    h.calls.push({ url, body: JSON.parse(options.body) });
+    return { file: { id: 22 }, skipped: [] };
+  };
+  h.context.fetch = async url => {
+    h.calls.push({ url }); return { ok: false, json: async () => ({ error: '전송 실패' }) };
+  };
+  await h.nodes.get('export-button').listeners.get('click')();
+  assert.deepEqual(h.calls, [
+    { url: '/api/invoices/8/additional-files', body: { expectedVersion: 'version-1', mode: 'pending', productOrderIds: ['product-1', 'product-2'] } },
+    { url: '/api/invoices/8/additional-files/22' },
+  ]);
+  assert.equal(h.nodes.get('message').textContent, '전송 실패');
+  assert.equal(h.nodes.get('export-button').disabled, false);
+});
+
+test('전체 확인용 엑셀은 선택과 무관하게 미리보기 후 내려받는다', async () => {
+  const h = harness(detail({ items: [{ id: 1, productOrderId: 'product-1' }, { id: 2, productOrderId: 'product-2' }] }));
+  const file = { id: 22, filename: '확인.xlsx', mode: 'all', productOrderIds: ['product-2'] };
   h.context.mockApi = async (url, options) => {
     if (!options) return { files: [file] };
     const body = JSON.parse(options.body); h.calls.push({ url, body });
-    return { viewVersion: initial.viewVersion, file: body.validateOnly ? null : file,
+    return { viewVersion: 'version-1', file: body.validateOnly ? null : file,
       included: [{ productOrderId: 'product-2', trackingNumber: '001234567002' }],
-      skipped: body.mode === 'all' ? [{ productOrderId: 'product-1', code: 'pending', reason: '보류' }] : [] };
+      skipped: [{ productOrderId: 'product-1', code: 'hold', reason: '보류' }] };
   };
-  h.run("openAdditionalExport('pending');");
-  childrenWith(h.nodes.get('invoice-action-fields'), 'input').filter(input => input.type === 'checkbox')[1].checked = true;
-  await submit(h); await submit(h);
+  h.run('openFullExport()'); await submit(h);
+  assert.match(childrenWith(h.nodes.get('invoice-action-preview'), 'li')[1].textContent, /product-1.*\n보류/);
+  await submit(h);
   assert.deepEqual(h.calls, [true, false].map(validateOnly => ({ url: '/api/invoices/8/additional-files', body: {
-    expectedVersion: 'version-1', mode: 'pending', productOrderIds: ['product-2'], validateOnly } })));
+    expectedVersion: 'version-1', mode: 'all', productOrderIds: null, validateOnly } })));
   const link = h.nodes.get('body').children[0];
   assert.equal(link.href, '/api/invoices/8/additional-files/22'); assert.equal(link.clicked, true);
-  h.run("openAdditionalExport('all');"); await submit(h);
-  assert.deepEqual(h.calls[2].body, { expectedVersion: 'version-1', mode: 'all', productOrderIds: null, validateOnly: true });
-  assert.match(childrenWith(h.nodes.get('invoice-action-preview'), 'li')[1].textContent, /product-1.*\n보류/);
-});
-
-test('주문 목록에서 검색한 수취인의 상품주문만 추가 엑셀 대상으로 선택한다', async () => {
-  const initial = detail({
-    fileActions: readyToExport,
-    items: [1, 2, 3].map(id => ({ id, productOrderId: `product-${id}`, productName: `상품 ${id}`, recipient: '원본 수취인' })),
-    currentOrders: [{ itemIds: [1, 2], recipient: '모의 박수취인' }, { itemIds: [3], recipient: '모의 김수취인' }],
-  });
-  const h = harness(initial);
-  h.context.mockApi = async (url, options) => {
-    const body = JSON.parse(options.body); h.calls.push({ url, body });
-    return { viewVersion: initial.viewVersion, file: null, included: [], skipped: [] };
-  };
-  h.run("$('search').value = '박수취인'; refreshControls(); openAdditionalExport('pending');");
-  assert.equal(h.nodes.get('pending-export-button').hidden, false);
-  const fields = h.nodes.get('invoice-action-fields');
-  const search = childrenWith(fields, 'input').find(input => input.type === 'search');
-  assert.equal(search.value, '박수취인');
-  const labels = childrenWith(fields, 'label');
-  assert.deepEqual(labels.map(label => label.hidden), [false, false, true]);
-  childrenWith(labels[2], 'input')[0].checked = true;
-  const select = childrenWith(fields, 'button').find(button => button.textContent === '검색 결과만 선택');
-  select.listeners.get('click')();
-  await submit(h);
-  assert.deepEqual(h.calls[0].body.productOrderIds, ['product-1', 'product-2']);
 });
 
 test('화면의 송장 선택은 교체·분할 모드를 구분해 새 업무 API로 저장한다', async () => {
@@ -252,13 +260,14 @@ test('등록용 엑셀은 등록할 주문이 없으면 비활성화된다', () 
   const initial = detail({ run: { id: 8, generatedAt: '2026-11-23T00:53:00Z', savedFileAvailable: true },
     fileActions: readyToExport, trackingReview: { groups: [group], pendingCount: 0 } });
   initial.items[0].registrationState = 'complete';
+  Object.assign(initial.items[1], { canExport: true, productOrderId: 'product-2' });
   const h = harness(initial);
   h.run('refreshControls()');
   assert.equal(h.nodes.get('export-button').disabled, false);
   assert.match(h.nodes.get('export-note').textContent, /대상 1건/);
   h.run("current.items[1].registrationState = 'complete'; current.fileActions = { create: true, pendingCount: 0, reason: '동일 송장이 이미 등록되어 있습니다.' }; refreshControls();");
   assert.equal(h.nodes.get('export-button').disabled, true);
-  assert.equal(h.nodes.get('pending-export-button').disabled, true);
+  assert.equal(h.nodes.get('export-select-all').hidden, true);
   assert.equal(h.nodes.get('full-export-button').disabled, false);
   assert.match(h.nodes.get('export-note').textContent, /이미 등록/);
 });
@@ -266,7 +275,7 @@ test('등록용 엑셀은 등록할 주문이 없으면 비활성화된다', () 
 test('확인한 미등록 주문의 엑셀을 다운로드할 때 네이버를 다시 조회하지 않는다', async () => {
   const initial = detail({
     run: { id: 8, targetSource: 'collected_orders', createdAt: '2026-12-07T01:00:00Z' },
-    items: [{ id: 1, decision: 'include', registrationState: 'pending', statusFresh: true, registrationPrecheck: 'pending', blockingIssueKeys: [] }],
+    items: [{ id: 1, productOrderId: 'product-1', canExport: true, decision: 'include', registrationState: 'pending', statusFresh: true, registrationPrecheck: 'pending', blockingIssueKeys: [] }],
     fileActions: readyToExport, trackingReview: { groups: [], pendingCount: 0 }, rematchRequired: false,
   });
   const h = harness(initial);
@@ -283,7 +292,7 @@ test('확인한 미등록 주문의 엑셀을 다운로드할 때 네이버를 �
   h.run('refreshControls()');
   const button = h.nodes.get('export-button');
   assert.equal(button.disabled, false);
-  assert.equal(h.nodes.get('export-note').textContent, '등록용 엑셀 대상 1건 · 네이버 미등록 확인');
+  assert.equal(h.nodes.get('export-note').textContent, '등록용 엑셀 대상 1건 · 1건 선택');
   await button.listeners.get('click')();
   assert.deepEqual(h.calls, [
     { url: '/api/invoices/8/file', method: 'POST', body: { mode: 'export', expectedVersion: 'version-1' } },
@@ -302,7 +311,7 @@ test('이전 경고 확인과 실제 배송지 확인을 구분하고 체크한 
     items: [
       { id: 1, decision: 'hold', issues: [issue.key] },
       { id: 2, decision: 'hold', issues: ['address-2'] },
-      { id: 3, decision: 'include', issues: [], registrationState: 'pending' },
+      { id: 3, productOrderId: 'product-3', canExport: true, decision: 'include', issues: [], registrationState: 'pending' },
     ],
     issues: [issue, { ...issue, key: 'address-2', resolved: false }],
     trackingReview: { groups: [], pendingCount: 0 },
@@ -420,7 +429,7 @@ test('저장된 전화·쿠팡 상자만 있으면 네이버 등록 영역을 �
   const coupang = { state: 'unsupported_mall', providers: ['coupang'], dispatchBoxes: [{ id: 5 }] };
   const run = { id: 8, targetSource: 'collected_orders', matchingVersion: 'version-1' };
   const known = detail({ items: [], orders: [], summary: { total: 0 }, run, unmatchedCouriers: [manual, coupang] });
-  const mixed = { ...known, items: [detail().items[0]], summary: { total: 1 }, fileActions: { create: true, pendingCount: 1 } };
+  const mixed = { ...known, items: [{ ...detail().items[0], productOrderId: 'product-1', canExport: true }], summary: { total: 1 }, fileActions: { create: true, pendingCount: 1 } };
   for (const [name, input, hidden] of [
     ['저장된 전화·쿠팡 상자', known, true],
     ['연결된 저장 상자가 없는 행', { ...known, unmatchedCouriers: [{ ...manual, dispatchBoxes: [] }] }, false],
@@ -524,6 +533,7 @@ test('송장 선택과 메모를 함께 저장할 때 선택 전의 보류 상�
 test('네이버 등록용 버튼은 최신 매칭을 저장한 뒤에도 등록용 파일 모드만 요청한다', async () => {
   const initial = detail({ run: { id: 8, generatedAt: '2026-11-13T00:00:00Z', savedFileAvailable: true },
     fileActions: readyToExport, trackingReview: { groups: [reviewGroup({ mode: 'replace', needsSelection: false })], pendingCount: 0 } });
+  Object.assign(initial.items[0], { productOrderId: 'product-1', canExport: true });
   const h = harness(initial), calls = [];
   h.context.fetch = async (url, options) => {
     calls.push({ url, method: options.method, body: JSON.parse(options.body) });
@@ -764,7 +774,7 @@ test('현재 작업 조회가 끝나면 같은 행에서 상품주문별 결과�
     boxes: [{ dispatchNumber: '20261210-001', status: 'complete' },
       { dispatchNumber: '20261210-002', status: 'conflict', reason: '네이버 송장 불일치' }],
   }, items: [
-    { ...items[0], registrationPrecheck: 'pending', registrationState: 'pending', statusFresh: true },
+    { ...items[0], canExport: true, registrationPrecheck: 'pending', registrationState: 'pending', statusFresh: true },
     { ...items[1], registrationPrecheck: 'complete', registrationState: 'complete', statusFresh: true },
     { ...items[2], registrationPrecheck: 'failed', registrationNote: '네이버 응답에서 상품주문을 찾지 못했습니다.' },
     { ...items[3], registrationPrecheck: 'conflict', registrationState: 'conflict', statusFresh: true,
@@ -784,7 +794,7 @@ test('현재 작업 조회가 끝나면 같은 행에서 상품주문별 결과�
   };
   assert.deepEqual(cells(rows()[0]), ['naver-1', '등록 미조회', 'naver-2', '등록 미조회', 'naver-4', '등록 미조회']);
   assert.equal(h.nodes.get('export-button').disabled, true);
-  assert.equal(h.nodes.get('pending-export-button').disabled, true);
+  assert.equal(h.nodes.get('export-select-all').hidden, true);
   assert.equal(h.nodes.get('full-export-button').disabled, false);
   const check = h.nodes.get('check-button').listeners.get('click')();
   assert.equal(h.nodes.get('check-button').textContent, '조회 중…');
@@ -803,7 +813,8 @@ test('현재 작업 조회가 끝나면 같은 행에서 상품주문별 결과�
     ['네이버 조회 실패', '네이버 응답에서 상품주문을 찾지 못했습니다.']);
   assert.deepEqual(cells(rows().find(row => row.children[0].children[0].textContent === manual.recipient)), ['—']);
   assert.equal(h.nodes.get('export-button').disabled, false);
-  assert.equal(h.nodes.get('pending-export-button').disabled, false);
+  assert.equal(h.nodes.get('export-select-all').checked, true);
+  assert.deepEqual(h.plain('selectedExportIds()'), ['naver-1']);
 });
 
 test('조회 전체가 실패하면 서버가 반환한 실패 상태를 표시하고 새 등록용 엑셀을 다시 막는다', async () => {
@@ -819,7 +830,7 @@ test('조회 전체가 실패하면 서버가 반환한 실패 상태를 표시�
   assert.deepEqual(h.calls, [{ url: '/api/invoices/8/check', method: 'POST' }]);
   assert.equal(h.run('current.items[0].registrationPrecheck'), 'failed');
   assert.equal(h.nodes.get('export-button').disabled, true);
-  assert.equal(h.nodes.get('pending-export-button').disabled, true);
+  assert.equal(h.nodes.get('export-select-all').hidden, true);
   assert.equal(h.nodes.get('full-export-button').disabled, false);
   assert.match(h.nodes.get('registration-result').textContent, /네이버 API 응답 오류/);
 });
