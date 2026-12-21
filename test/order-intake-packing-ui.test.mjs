@@ -383,10 +383,15 @@ test('주문 검색은 오늘을 종료일로 채우고 날짜 범위와 단일 
   run('setSearchFields()');
   assert.equal(get('search-start-date').value, '');
   assert.equal(get('search-end-date').value, today);
-  get('search-start-date').value = '2026-11-27';
   get('search-keyword').value = '  아라  ';
   await run('searchOrders()');
-  const query = new URL(routes[0], 'https://system0.example').searchParams;
+  const defaultQuery = new URL(routes[0], 'https://system0.example').searchParams;
+  assert.deepEqual(Object.fromEntries(defaultQuery), { endDate: today, keyword: '아라', view: 'management' });
+  get('search-start-date').value = '2026-11-27';
+  await run('searchOrders()');
+  const searchRoutes = routes.filter(route => route.startsWith('/api/order-intake?'));
+  assert.equal(searchRoutes.length, 2);
+  const query = new URL(searchRoutes[1], 'https://system0.example').searchParams;
   assert.deepEqual(Object.fromEntries(query), { startDate: '2026-11-27', endDate: today, keyword: '아라', view: 'management' });
   run("setSearchFields(new URLSearchParams('workDate=2026-11-26'))");
   assert.equal(get('search-start-date').value, '2026-11-26');

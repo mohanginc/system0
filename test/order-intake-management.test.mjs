@@ -188,6 +188,33 @@ test('기간 검색은 양쪽 날짜를 포함하고 하나의 검색어로 수�
   assert.deepEqual(ids(dispatchOnWorkDay), [titleMatch.productOrderId]);
   assert.equal(dispatchOnWorkDay.dispatchBoxes.length, 1);
   assert.deepEqual(ids(await management({ ...filter, dispatch: '1', startDate: otherDate })), []);
+  const december = { dispatch: '1', endDate: '2026-12-29', keyword: '아라' };
+  assert.deepEqual(ids(await management(december)), [titleMatch.productOrderId]);
+  assert.deepEqual(ids(await management({ ...december, endDate: '2026-12-30' })), []);
+  assert.deepEqual(ids(await management({ ...december, startDate: dispatchDate, endDate: '2026-12-30' })), [titleMatch.productOrderId]);
+});
+
+test('시작일을 비운 주문 검색은 종료일을 포함한 최근 30일을 조회한다', async t => {
+  const orders = [];
+  const { collect, management } = await setup(t, {
+    listNewOrders: async () => ({ orders }), queryProductOrders: async () => [],
+  });
+  const older = { ...naverOrder(65), productName: '가상 기간 쿠션' };
+  const first = naverOrder(66, 1, { address: { ...originalAddress, name: '가상 기간' } });
+  const last = { ...naverOrder(67), productName: '가상 기간 커버' };
+  const later = naverOrder(68, 1, { address: { ...originalAddress, name: '가상 기간' } });
+  for (const [date, incoming] of [['2026-10-28', older], ['2026-10-29', first], [workDate, last], [otherDate, later]]) {
+    orders.push(incoming);
+    await collect(date);
+  }
+  const ids = response => response.orders.map(order => order.productOrderId).sort();
+  const filter = { keyword: '가상 기간', endDate: workDate };
+  const recent = [first.productOrderId, last.productOrderId];
+  assert.deepEqual(ids(await management(filter)), recent);
+  assert.deepEqual(ids(await management({ ...filter, startDate: '' })), recent);
+  assert.deepEqual(ids(await management({ keyword: filter.keyword })), recent);
+  assert.deepEqual(ids(await management({ ...filter, startDate: '2026-10-28' })), [older.productOrderId, ...recent]);
+  assert.deepEqual(ids(await management({ keyword: filter.keyword, workDate: '2026-10-28' })), [older.productOrderId]);
 });
 
 test('주문 관리 첫 화면은 한국시간 오늘 주문과 이전 미처리 주문만 표시하고 검색으로 이력을 보여준다', async t => {

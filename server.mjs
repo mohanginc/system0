@@ -695,7 +695,8 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
     when: ({ query }) => Boolean(query.workDate || query.startDate || query.endDate || query.keyword || query.recipient || query.orderNumber),
   }, (request, response) => {
     const { view, workDate, keyword, recipient, orderNumber, dispatch } = request.query;
-    const range = view === 'management' ? orderManagementDateRange(request.query.startDate, request.query.endDate) : {};
+    const keywordSearch = !workDate && typeof keyword === 'string' && keyword.trim() !== '';
+    const range = view === 'management' ? orderManagementDateRange(request.query.startDate, request.query.endDate, keywordSearch) : {};
     const hasRange = Boolean(range.startDate || range.endDate);
     let dispatchBoxIds;
     if (view === 'management' && dispatch === 'pending') dispatchBoxIds = confirmationPendingBoxes(hasRange ? undefined : workDate);
