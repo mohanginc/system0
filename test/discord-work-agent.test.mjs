@@ -885,6 +885,110 @@ test('봇이 등록 상품을 수동 주문으로 저장한 뒤 웹의 임의 �
   for (const value of Object.values(shipping)) assert.ok(!apiTrace.includes(value), '도구와 API 기록에 배송 정보를 쓰지 않습니다.');
 });
 
+test('기간별 판매 정산은 웹과 같은 집계만 읽고 수동 주문 등록 후 다시 조회합니다', async t => {
+  const session = await boot(t), startDate = '2026-11-29', endDate = '2026-11-30';
+  const period = { startDate, endDate }, route = '/api/settlement?' + new URLSearchParams(period);
+  const shipping = { recipient: '정산 검증용 수령인', phone: '010-9000-0001', baseAddress: '서울 가상구 검증로 1' };
+  const product = { name: '가상 정산 세트', quantity: 2 };
+  await session.web('/api/order-intake/manual', json('POST', {
+    requestId: randomUUID(), workDate: startDate, shipping, product, paymentAmount: 18000,
+  }));
+  const check = async (result, amount) => {
+    const web = await (await session.web(route)).json();
+    assert.deepEqual(result.channels, web.channels);
+    assert.deepEqual(result.total, web.total);
+    assert.equal(result.undatedCount, web.undatedCount);
+    assert.equal(result.channels.manual.paymentAmount, amount);
+    assert.equal(result.total.salesAmount, amount);
+    assert.equal(result.total.productCost, null);
+    assert.equal(result.channels.manual.shippingIncome, null);
+    assert.equal(result.channels.manual.commission, 0);
+    assert.equal(result.channels.manual.expectedSettlementAmount, amount);
+    assert.equal(result.total.expectedSettlementAmount, amount);
+    assert.ok(!Object.hasOwn(result, 'products'));
+    assert.deepEqual(result.webTarget, { page: 'settlement', ...period });
+    return `수집 주문 총 판매금액은 ${amount}원입니다.`;
+  };
+  const reply = await session.run(`${startDate}부터 ${endDate}까지 채널별 매출을 알려줘.`, [
+    tool('read_sales_settlement', period), result => check(result, 18000),
+  ]);
+  assert.ok(reply.content.includes('https://system0.example/settlement.html?' + new URLSearchParams(period)));
+  assert.ok(!JSON.stringify(session.modelRequests).includes(product.name));
+  const added = await session.run(`${endDate} 작업에 ${product.name} 2개, 입금 24000원으로 수동 주문을 등록해줘. `
+    + `${shipping.recipient} ${shipping.phone} ${shipping.baseAddress}. ${startDate}부터 ${endDate}까지 판매 정산에 반영됐는지도 확인해줘.`, [
+    tool('create_manual_order', { workDate: endDate, product, paymentAmount: 24000,
+      shipping: { ...shipping, detailedAddress: null, postalCode: null, memo: null } }),
+    result => {
+      assert.equal(result.paymentAmount, 24000);
+      return tool('read_sales_settlement', period);
+    },
+    result => check(result, 42000),
+  ]);
+  assert.match(added.content, /42000원/);
+  assert.deepEqual(session.calls.filter(call => call.route === '/api/settlement').map(call => call.method), ['GET', 'GET']);
+});
+
+test('봇이 쿠팡 수수료율을 조회·저장하고 웹과 같은 상품 결제액 기준으로 정산예정액을 읽습니다', async t => {
+  const session = await boot(t), date = '2026-12-01', period = { startDate: date, endDate: date };
+  const path = '/api/settlement/coupang-commission';
+  const read = tool('read_coupang_commission', {}), save = rate => tool('set_coupang_commission', { rate });
+  const form = new FormData();
+  form.append('file', new Blob([workbookBytes([
+    ['주문번호', '묶음배송번호', '옵션ID', '등록상품명', '등록옵션명', '구매수(수량)', '수취인이름', '수취인 주소', '운송장번호', '출고일(발송일)', '주문일', '결제액', '배송비'],
+    ['100', '200', '300', original[1][0], original[1][1], 2, '가상 고객', '가상 배송지', '', '', date, 24000, 3500],
+  ])]), 'DeliveryList.xlsx');
+  await session.web('/api/order-intake/coupang', { method: 'POST', body: form });
+  const reply = await session.run(`쿠팡 수수료율을 10.25%로 저장하고 ${date}의 예상 수수료와 정산액을 확인해줘.`, [
+    read,
+    result => { assert.equal(result.rate, null); return save(10.25); },
+    result => {
+      assert.deepEqual([result.rate, result.changed], [10.25, true]);
+      return tool('read_sales_settlement', period);
+    },
+    async result => {
+      const web = await (await session.web('/api/settlement?' + new URLSearchParams(period))).json();
+      assert.equal(result.coupangCommissionRate, 10.25);
+      assert.deepEqual(result.channels.coupang, web.channels.coupang);
+      assert.partialDeepStrictEqual(result.channels.coupang, { commission: 2460, expectedSettlementAmount: 21540 });
+      return '예상 수수료 2,460원, 정산예정액 21,540원입니다.';
+    },
+  ]);
+  assert.match(reply.content, /전체 기간 · 10\.25% 저장/);
+  assert.match(reply.content, /21,540원/);
+  const conflict = await session.run('쿠팡 수수료율 9%로 바꿔줘.', [
+    read,
+    async result => {
+      assert.equal(result.rate, 10.25);
+      await session.web(path, json('PUT', { rate: 0, expected: 10.25 }));
+      return save(9);
+    },
+    result => { assert.equal(result.status, 409); return read; },
+    result => { assert.equal(result.rate, 0); return save(9); },
+    result => { assert.equal(result.ok, false); return '다시 요청해 주세요.'; },
+  ]);
+  assert.match(conflict.content, /미완료/);
+  assert.equal((await (await session.web(path)).json()).rate, 0);
+  const reset = await session.run('쿠팡 수수료율을 초기화해줘.', [read, save(null), '초기화했습니다.']);
+  assert.match(reset.content, /전체 기간 · 초기화/);
+  assert.equal((await (await session.web(path)).json()).rate, null);
+  assert.deepEqual(session.calls.filter(call => call.route === path && call.method === 'PUT').map(call => call.status), [200, 409, 200]);
+});
+
+test('쿠팡 수수료율은 조회 요청이나 직원이 지정하지 않은 값으로 변경하지 않습니다', async t => {
+  const session = await boot(t), read = tool('read_coupang_commission', {});
+  for (const [text, actions] of [
+    ['쿠팡 수수료율 9% 맞아?', [read, tool('set_coupang_commission', { rate: 9 })]],
+    ['쿠팡 수수료율을 9%에서 11%로 변경해줘.', [read, tool('set_coupang_commission', { rate: 9 })]],
+    ['쿠팡 수수료율이 9%인지 확인하고 상품 원가를 저장해줘.', [read, tool('set_coupang_commission', { rate: 9 })]],
+    ['쿠팡 수수료율 9%로 저장해줘.', [read, tool('set_coupang_commission', { rate: 10 })]],
+    ['쿠팡 수수료율 9%로 변경해줘.', [tool('set_coupang_commission', { rate: 9 })]],
+  ]) {
+    const response = await session.run(text, [...actions, '저장할 수 없습니다.']);
+    assert.match(response.content, /미완료/);
+  }
+  assert.ok(!session.calls.some(call => call.method === 'PUT'));
+});
+
 test('봇이 등록 상품 배송비를 바꿔 로젠 엑셀에 적용하고 최신 웹 설정을 보존합니다', async t => {
   const session = await boot(t), barcode = '1234567890128', name = '배송비 테스트 라운지';
   const feePath = `/api/products/${barcode}/shipping-fee`;

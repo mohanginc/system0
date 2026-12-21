@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>판매 정산 · system0</title>
+  <link rel="icon" type="image/svg+xml" href="/assets/brand-star.svg">
+  <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/settlement.css">
+  <script defer src="/navigation.js"></script>
+  <script defer src="/settlement.js"></script>
+</head>
+<body>
+  <header class="header">
+    <a class="brand" href="/" aria-label="system0 홈"><img class="brand-mark" src="/assets/brand-star.svg" alt="베이비스텔라 별 로고" width="34" height="56"> system0</a>
+    <nav class="app-nav" aria-label="업무 메뉴"></nav>
+  </header>
+  <main>
+    <form id="period">
+      <h1>판매 정산</h1>
+      <div class="shortcuts">
+        <button type="button" data-range="today">오늘</button>
+        <button type="button" data-range="last">지난달</button>
+        <button type="button" data-range="month">이번 달</button>
+      </div>
+      <div class="dates">
+        <input id="start" aria-label="시작일" type="date" required>
+        <span>~</span>
+        <input id="end" aria-label="종료일" type="date" required>
+        <button type="submit" class="primary">조회</button>
+      </div>
+    </form>
+    <p class="message" id="message" role="status" hidden></p>
+    <div id="report" hidden>
+      <section class="review-card" aria-labelledby="summary-title">
+        <div class="section-head">
+          <h2 id="summary-title">채널별 판매</h2>
+          <select id="mobile-channel" aria-label="전체와 비교할 채널">
+            <option value="naver">네이버</option>
+            <option value="coupang">쿠팡</option>
+            <option value="manual">수동주문</option>
+          </select>
+          <span id="scope"></span>
+          <button id="rate-button" type="button" aria-haspopup="dialog">쿠팡 수수료율 설정</button>
+        </div>
+        <div class="table-wrap">
+          <table id="summary" data-channel="naver">
+            <thead><tr>
+              <th scope="col">항목 <small>단위 원</small></th>
+              <th scope="col">네이버 <small>결제일</small></th>
+              <th scope="col">쿠팡 <small>주문일</small></th>
+              <th scope="col">수동주문 <small>작업일</small></th>
+              <th scope="col">전체</th>
+            </tr></thead>
+            <tbody id="totals"></tbody>
+          </table>
+        </div>
+        <div class="notes">
+          <span>수동주문은 배송비를 포함할 수 있는 전체 입금액입니다. <b>—</b> 미입력·미확인</span>
+          <span id="coverage"></span>
+        </div>
+        <details id="review" hidden>
+          <summary id="review-title"></summary>
+          <ul id="review-items"></ul>
+        </details>
+      </section>
+      <section class="review-card" aria-labelledby="products-title">
+        <div class="section-head">
+          <h2 id="products-title">상품별 판매 <small id="count"></small></h2>
+          <div class="filters">
+            <select id="channel" aria-label="상품 판매채널">
+              <option value="">전체 채널</option>
+              <option value="naver">네이버</option>
+              <option value="coupang">쿠팡</option>
+              <option value="manual">수동주문</option>
+            </select>
+            <input type="search" id="search" placeholder="상품명 또는 바코드" aria-label="상품명 또는 바코드">
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table id="products">
+            <thead><tr><th>판매채널</th><th>상품명</th><th>바코드</th><th>판매 수량</th><th>결제·입금액</th><th>상품 원가</th></tr></thead>
+            <tbody id="items"></tbody>
+          </table>
+        </div>
+        <p id="empty" hidden>표시할 상품이 없습니다.</p>
+      </section>
+    </div>
+    <dialog id="rate-dialog" aria-labelledby="rate-title">
+      <form id="rate-form">
+        <h2 id="rate-title">쿠팡 수수료율 설정</h2>
+        <p>모든 기간에 같은 요율을 적용합니다. 배송비를 제외한 기간 내 상품 결제액에서 수수료를 차감합니다.</p>
+        <label for="rate">수수료율 (%)</label>
+        <input id="rate" type="number" min="0" max="100" step="0.01" inputmode="decimal" required autofocus>
+        <p id="rate-error" role="alert" hidden></p>
+        <div class="rate-actions">
+          <button type="button" id="reset-rate">설정 해제</button>
+          <button type="button" id="close-rate">취소</button>
+          <button type="submit" class="primary">저장</button>
+        </div>
+      </form>
+    </dialog>
+  </main>
+  <footer><span>system0 · 판매 정산</span></footer>
+</body>
+</html>

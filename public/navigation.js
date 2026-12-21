@@ -5,6 +5,7 @@
     ['/invoices.html', '송장 처리'],
     ['/product-names', '상품명 정리'],
     ['/products.html', '상품·바코드'],
+    ['/settlement.html', '판매 정산'],
     ['/llm-usage.html', 'AI 호출 내역'],
   ];
   const { pathname, search } = window.location;
