@@ -46,30 +46,37 @@
       </div>
       <div id="intake-message" class="message" role="status" hidden></div>
     </div>
-    <section class="review-card" aria-labelledby="intake-title" aria-busy="true" id="intake-results">
+    <section class="review-card" aria-label="주문 목록" aria-busy="true" id="intake-results">
       <div class="intake-sticky-results" id="intake-sticky-results">
-        <div class="review-heading intake-results-heading">
-          <div>
-            <h2 id="intake-title"><span id="intake-title-label">수집한 주문</span> <span id="row-count">—</span></h2>
-            <p id="intake-summary"></p>
+        <div class="intake-results-heading">
+          <div class="intake-views" role="group" aria-label="주문 목록 선택">
+            <button id="collected-order-list" type="button" aria-pressed="true" aria-controls="intake-table">
+              수집한 주문 <span id="row-count">—</span>
+            </button>
+            <button id="dispatch-pending-list" type="button" aria-pressed="false" aria-controls="intake-table">
+              판매채널 등록 확인 대기 <span id="pending-count"></span>
+            </button>
           </div>
-        <div class="intake-actions">
-          <button id="packing-plan-toggle" type="button" role="switch" aria-checked="false" aria-controls="packing-plan">
-            포장계획 <span class="pack-plan-switch-track" aria-hidden="true"></span>
-          </button>
-          <button id="exchange-settlement-button" type="button">교환 정산</button>
-          <button id="retry-button" type="button" hidden>상품명 정리 재시도</button>
+          <div class="intake-actions">
+            <button id="retry-button" type="button" hidden>상품명 정리 재시도</button>
+            <button id="packing-plan-toggle" type="button" role="switch" aria-checked="false" aria-controls="packing-plan">
+              포장계획 <span class="pack-plan-switch-track" aria-hidden="true"></span>
+            </button>
+            <button id="exchange-settlement-button" type="button">교환 정산</button>
+            <label class="intake-freeze-option"><input id="intake-freeze" type="checkbox"> 상단 틀 고정</label>
+          </div>
         </div>
-        </div>
+        <p id="intake-summary"></p>
         <form id="intake-search" class="intake-search" role="search" aria-label="저장된 주문 검색">
-          <label class="intake-range" for="search-start-date"><span id="search-start-date-label">작업 시작일</span> <input id="search-start-date" type="date"></label>
-          <label class="intake-range" for="search-end-date"><span id="search-end-date-label">작업 종료일</span> <input id="search-end-date" type="date"></label>
-          <label class="intake-range" for="search-keyword">수취인 또는 상품명 <input id="search-keyword" type="search" maxlength="100" autocomplete="off"></label>
-          <button type="submit">검색</button>
-          <button id="reset-search" type="button" hidden>기본 목록으로</button>
-          <label class="intake-dispatch-option"><input id="search-dispatch" type="checkbox"> 출고 상자만 보기</label>
-          <button id="dispatch-pending-list" type="button" aria-pressed="false">판매채널 등록 확인 대기</button>
-          <label class="intake-freeze-option"><input id="intake-freeze" type="checkbox"> 상단 틀 고정</label>
+          <div class="intake-search-period" role="group" aria-labelledby="search-period-label">
+            <span id="search-period-label">작업일</span>
+            <input id="search-start-date" type="date" aria-label="작업 시작일" title="시작일을 비우면 종료일을 포함한 최근 30일을 검색합니다.">
+            <span aria-hidden="true">~</span>
+            <input id="search-end-date" type="date" aria-label="작업 종료일">
+          </div>
+          <input id="search-keyword" type="search" placeholder="수취인 또는 상품명" aria-label="수취인 또는 상품명" maxlength="100" autocomplete="off">
+          <button class="primary" type="submit">검색</button>
+          <button id="reset-search" type="button">초기화</button>
         </form>
       </div>
       <section id="packing-plan" class="packing-plan" aria-label="포장계획" hidden>

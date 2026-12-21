@@ -518,13 +518,18 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
     }));
   });
   app.get('/api/shipping/dates', (request, response) => response.json(shippingDates(db, request.query.month)));
-  const pendingBoxes = date => pendingDispatchBoxIds(db, ...(date ? shippingDayRange(date) : []));
-  const recheckCandidates = date => naverDispatchRecheckCandidateIds(db, ...(date ? shippingDayRange(date) : []));
-  const confirmationPendingBoxes = date => {
-    const pending = new Set(pendingBoxes(date));
-    const candidates = [...new Set([...pending, ...recheckCandidates(date)])];
+  const confirmationPendingBoxes = (from, to) => {
+    // 완료 추적 도입 전 쿠팡 상자도 직원이 확인할 수 있도록 대기 목록에서만 조회한다.
+    const pending = pendingDispatchBoxIds(db, from, to, { includeLegacyCoupang: true });
+    const candidates = [...pending, ...naverDispatchRecheckCandidateIds(db, from, to)];
     const tracking = dispatchBoxTracking(db, candidates);
-    return candidates.filter(id => tracking.get(id)?.registrationRecheck || pending.has(id) && tracking.get(id)?.number);
+    const states = getDispatchCompletion(db, candidates);
+    return candidates.filter(id => {
+      const label = tracking.get(id);
+      if (label?.registrationRecheck) return true;
+      const actions = dispatchCompletionActions(states.get(id), label);
+      return actions.canComplete || actions.canConfirmAddress || actions.canCheckNaver;
+    });
   };
   async function checkDispatchRegistration(boxId, reference) {
     const runId = findNaverDispatchRun(db, boxId);
@@ -539,7 +544,9 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
   app.locals.runNaverDispatchSchedule = createNaverDispatchSchedule(db, {
     canRun: () => !scheduleStopped && !invoiceChecking.size,
     async runPending(date) {
-      const candidateIds = [...new Set([...pendingBoxes(), ...recheckCandidates(), ...pendingNaverAddressReviewBoxIds(db)])];
+      const candidateIds = [...new Set([
+        ...pendingDispatchBoxIds(db), ...naverDispatchRecheckCandidateIds(db), ...pendingNaverAddressReviewBoxIds(db),
+      ])];
       const candidates = [...getDispatchCompletion(db, candidateIds).values()]
         .filter(box => box.naverOnly && (!box.blocked || box.canCheckReturn));
       const tracking = dispatchBoxTracking(db, candidates.map(box => box.id), { forNaverRegistration: true });
@@ -588,7 +595,7 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
   };
   app.get('/api/dispatch-completion', (request, response) => {
     const { date, pending } = request.query;
-    const selectedBoxIds = pending === '1' ? confirmationPendingBoxes(date) : undefined;
+    const selectedBoxIds = pending === '1' ? confirmationPendingBoxes(...(date ? shippingDayRange(date) : [])) : undefined;
     response.set('Cache-Control', 'no-store').json(listDispatchBoxes(db, date, { selectedBoxIds }));
   });
   work('patch', '/api/dispatch-completion', 'dispatch.completion.edit', (request, response) => {
@@ -699,18 +706,16 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
     const range = view === 'management' ? orderManagementDateRange(request.query.startDate, request.query.endDate, keywordSearch) : {};
     const hasRange = Boolean(range.startDate || range.endDate);
     let dispatchBoxIds;
-    if (view === 'management' && dispatch === 'pending') dispatchBoxIds = confirmationPendingBoxes(hasRange ? undefined : workDate);
-    else if (view === 'management' && dispatch === '1' && !hasRange) {
-      dispatchBoxIds = listDispatchBoxes(db, workDate || undefined, { includeTracking: false }).boxes.map(box => box.id);
-    }
     if (hasRange && (dispatch === 'pending' || dispatch === '1')) {
-      const from = range.startDate ? shippingDayRange(range.startDate)[0] : null;
-      const to = range.endDate ? shippingDayRange(range.endDate)[1] : null;
-      const pendingIds = dispatchBoxIds === undefined ? null : JSON.stringify(dispatchBoxIds);
-      dispatchBoxIds = db.prepare(`SELECT id FROM active_dispatch_boxes
-        WHERE ($from IS NULL OR registered_at >= $from) AND ($to IS NULL OR registered_at < $to)
-        AND ($pendingIds IS NULL OR id IN (SELECT value FROM json_each($pendingIds)))`)
-        .all({ from, to, pendingIds }).map(box => box.id);
+      const [from] = shippingDayRange(range.startDate);
+      const [, to] = shippingDayRange(range.endDate);
+      dispatchBoxIds = dispatch === 'pending' ? confirmationPendingBoxes(from, to)
+        : db.prepare('SELECT id FROM active_dispatch_boxes WHERE registered_at >= ? AND registered_at < ?')
+          .all(from, to).map(box => box.id);
+    } else if (view === 'management' && dispatch === 'pending') {
+      dispatchBoxIds = confirmationPendingBoxes(...(workDate ? shippingDayRange(workDate) : []));
+    } else if (view === 'management' && dispatch === '1') {
+      dispatchBoxIds = listDispatchBoxes(db, workDate || undefined, { includeTracking: false }).boxes.map(box => box.id);
     }
     const dates = dispatchBoxIds === undefined ? { workDate, ...range } : {};
     const orders = view === 'management' ? getOrderManagement(db, { ...dates, keyword, recipient, orderNumber, dispatchBoxIds }) : getOrderIntake(db);

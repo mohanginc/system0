@@ -191,6 +191,44 @@ test('테스트7 쿠팡 송장 연결 여부와 웹·디스코드 완료·되돌
   assert.deepEqual((await queue()).filter(box => box.canComplete).map(box => [box.id, box.tracking.number]), [[linked.id, tracking]]);
 });
 
+test('완료 추적 이전 쿠팡 송장은 웹과 봇의 확인 대기에만 복원되고 확인하면 빠진다', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: dayStart(days.d2) });
+  const { app, read, bot } = await launchScenario(t, { naver: testNaver([naverOrder(45)]) });
+  const ids = ['19104535100045', '19104535100046', '19104535100047'];
+  await read(intake + '/collect', json('POST', { workDate: days.d2 }));
+  await read(intake + '/coupang', multipart({ workDate: days.d2 }, [['file', coupangFile(ids)]]));
+  await register(read, () => true);
+  const { boxes } = await read(completion + '?date=' + days.d2);
+  const [linked, canceled, unprinted] = boxes.filter(box => box.channels[0].provider === 'coupang');
+  const printed = boxes.filter(box => box !== unprinted);
+  await read(invoice + '/import', multipart({ sourceDate: days.d2, deliveryCompanyCode: 'KGB' }, [
+    ['courierFiles', printedFile(printed.map(box => [String(45682000500 + box.id), dispatchReference(days.d2, box.id)]))],
+  ]), 201);
+  const { orders } = await read(management + '&workDate=' + days.d2);
+  const cancelOrder = orders.find(order => order.productOrderId === canceled.productOrderIds[0]);
+  await read(intake + '/orders/' + cancelOrder.id + '/cancellation', json('PATCH', { expected: cancelOrder.reviewVersion, canceled: true }));
+  const db = app.locals.db;
+  db.prepare('DELETE FROM order_dispatch_completions').run();
+  t.mock.timers.setTime(dayStart(days.d));
+  const queue = async (query = '') => (await read(management + '&dispatch=pending' + query)).dispatchBoxes.map(box => box.id);
+  assert.deepEqual(await queue(), [linked.id]);
+  assert.deepEqual(await queue('&startDate=' + days.d2 + '&endDate=' + days.d1), [linked.id]);
+  assert.deepEqual(await queue('&startDate=' + days.d1 + '&endDate=' + days.d), []);
+  assert.deepEqual((await read(completion + '?pending=1&date=' + days.d1)).boxes, []);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM order_dispatch_completions').get().n, 0);
+  assert.deepEqual((await read(boardPath(days.d))).fulfillment.boxes, []);
+  await bot('예전 쿠팡 등록 확인 대기 상자를 찾아줘.', [
+    completionQuery(null), result => {
+      assert.deepEqual(result.boxes.map(box => box.id), [linked.id]);
+      assert.equal(result.boxes[0].canComplete, true);
+      return '쿠팡 등록 확인 대기 1상자입니다.';
+    },
+  ]);
+  await read(completion, json('PATCH', { boxIds: [linked.id], completed: true }));
+  assert.deepEqual(await queue(), []);
+  assert.deepEqual((await read(completion + '?pending=1')).boxes, []);
+});
+
 test('테스트8 미등록 주문과 등록한 이월 상자를 구분하고 당일 로젠 업로드 범위를 확인한다', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: dayStart(days.d2) });
   const [unregistered, carryover, current] = [51, 52, 53].map((id, index) => naverOrder(id, { date: index === 2 ? days.d : days.d2 }));

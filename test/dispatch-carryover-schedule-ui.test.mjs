@@ -378,7 +378,8 @@ test('쿠팡 이월 상자는 가려진 주소를 확인하고 송장과 등록 
   assert.equal(pending.tracking.addressReview.number, coupang.trackingNumber);
   await read(completionRoute, json('PATCH', { boxIds: [box.id], completed: true }), 409);
   await read(completionRoute, json('PATCH', { boxIds: [box.id], completed: true, addressReviewKey: '0'.repeat(64) }), 409);
-  await bot('12월 3일 쿠팡 상자의 송장 후보를 확인해줘.', [boxesTool(days.d2), result => {
+  assert.ok((await read(targetPath)).dispatchBoxes.some(entry => entry.id === box.id && entry.canConfirmAddress));
+  await bot('전체 등록 대기에서 쿠팡 상자의 송장 후보를 확인해줘.', [boxesTool(null), result => {
     const row = result.boxes.find(entry => entry.id === box.id);
     assert.equal(row.canConfirmAddress, true);
     assert.equal(row.tracking.addressReview.number, coupang.trackingNumber);
@@ -391,6 +392,28 @@ test('쿠팡 이월 상자는 가려진 주소를 확인하고 송장과 등록 
   t.after(() => browser.close());
   const page = await browser.newPage({ viewport: { width: 1080, height: 960 } });
   await page.clock.setFixedTime(new Date());
+  await page.goto(baseUrl + '/');
+  await page.locator('#dispatch-pending-list').click();
+  const queueSize = count => page.locator('#pending-count').filter({ hasText: `${count}상자` }).waitFor();
+  await queueSize(2);
+  await page.getByLabel('출고 등록 시작일').fill(days.d1);
+  await page.locator('#intake-search button[type=submit]').click();
+  await queueSize(0);
+  await page.locator('#reset-search').click();
+  await queueSize(2);
+  await page.getByLabel('수취인 또는 상품명').fill('쿠팡 상품');
+  await page.locator('#intake-search button[type=submit]').click();
+  await queueSize(1);
+  const reviewRow = page.getByRole('row').filter({ hasText: coupang.trackingNumber });
+  let dismissed;
+  page.once('dialog', dialog => { dismissed = dialog.message(); return dialog.dismiss(); });
+  await reviewRow.getByRole('button', { name: /배송지·등록 확인/ }).click();
+  assert.ok(dismissed.includes(fullAddress) && dismissed.includes(coupang.courierAddress));
+  await page.locator('#collected-order-list').click();
+  await page.locator('#dispatch-pending-list').click();
+  await queueSize(2);
+  await reviewRow.waitFor();
+
   await page.goto(baseUrl + `/shipping-board.html?date=${days.d}`);
   const dispatchNumber = page.getByText(`출고 상자 ${coupang.dispatchNumber}`, { exact: true });
   const card = page.locator('#registered-groups .shipment-card').filter({ has: dispatchNumber });
@@ -422,6 +445,7 @@ test('쿠팡 이월 상자는 가려진 주소를 확인하고 송장과 등록 
   const confirmed = (await read(`${completionRoute}?date=${days.d2}`)).boxes.find(entry => entry.id === coupang.id);
   assert.equal(confirmed.completionSource, 'manual');
   assert.equal(confirmed.tracking.number, coupang.trackingNumber);
+  assert.ok(!(await read(targetPath)).dispatchBoxes.some(entry => entry.id === box.id));
 });
 
 test('완료와 취소로 처리된 출고 상자는 상태별 수량을 표시한다', {

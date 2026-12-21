@@ -61,7 +61,7 @@ function setBusy(value, collectLabel = '네이버 수집·발주확인') {
   busy = value;
   $('intake-results').setAttribute('aria-busy', String(value));
   $('collect-button').textContent = collectLabel;
-  for (const control of document.querySelectorAll('.intake-heading button, .intake-heading input, .intake-heading select, #intake-search button, #intake-search input, #retry-button, #naver-password-dialog button, #naver-password-dialog input, #order-review button, #order-review select, #order-delivery button, #order-delivery input, #order-delivery textarea, .intake-name-edit, .intake-name-editor input, .intake-name-editor button, .intake-order-actions button, .intake-status-button, .dispatch-completion-action')) {
+  for (const control of document.querySelectorAll('.intake-heading button, .intake-heading input, .intake-heading select, #intake-search button, #intake-search input, .intake-views button, #retry-button, #naver-password-dialog button, #naver-password-dialog input, #order-review button, #order-review select, #order-delivery button, #order-delivery input, #order-delivery textarea, .intake-name-edit, .intake-name-editor input, .intake-name-editor button, .intake-order-actions button, .intake-status-button, .dispatch-completion-action')) {
     control.disabled = value;
   }
   editor.syncControls();
@@ -414,16 +414,17 @@ function renderOrders() {
   const { summary, orders, providers, updatedAt, from, to, dispatchBoxes = [] } = ordersData;
   const search = new URLSearchParams(activeSearch), dispatchMode = search.get('dispatch');
   const pending = dispatchMode === 'pending', dispatchOnly = pending || dispatchMode === '1';
-  $('intake-title-label').textContent = pending ? '판매채널 등록 확인 대기' : '수집한 주문';
-  $('row-count').textContent = pending ? `${count(dispatchBoxes.length)}상자` : `${count(orders.length)}건`;
+  $('row-count').textContent = pending ? '' : `${count(orders.length)}건`;
+  $('pending-count').textContent = pending ? `${count(dispatchBoxes.length)}상자` : '';
   $('packing-header').textContent = dispatchOnly ? '출고 상자' : '상자에 담기';
   const startDate = search.get('startDate') || search.get('workDate');
   const endDate = search.get('endDate') || search.get('workDate');
   const details = [];
   if (startDate || endDate) {
-    const period = startDate === endDate ? startDate : startDate ? `${startDate} ~ ${endDate || koreaToday()}` : `${endDate}까지`;
+    const period = startDate === endDate ? startDate : startDate ? `${startDate} ~ ${endDate || koreaToday()}` : `${endDate} 기준 최근 30일`;
     details.push(`${dispatchOnly ? '출고 등록일' : '작업일'} ${period}`);
-  } else if (dispatchOnly && !pending) details.push('오늘 출고 작업과 이전 미출고 상자');
+  } else if (pending) details.push('전체 기간');
+  else if (dispatchOnly) details.push('오늘 출고 작업과 이전 미출고 상자');
   else if (!activeSearch) details.push('오늘 작업 주문과 이전 미출고 주문');
   const requestedOrder = search.get('orderNumber');
   if (requestedOrder) details.push(`주문번호 ${requestedOrder}`);
@@ -604,7 +605,7 @@ function renderOrders() {
   $('intake-empty').hidden = Boolean(orders.length);
   $('intake-empty').textContent = pending ? '등록 확인을 기다리는 상자가 없습니다.'
     : dispatchOnly ? '표시할 출고 상자가 없습니다.' : activeSearch ? '검색 조건에 맞는 주문이 없습니다.'
-    : '오늘 작업 주문과 이전 미출고 주문이 없습니다. 지난 주문은 작업일이나 수취인으로 검색할 수 있습니다.';
+    : '오늘 작업 주문과 이전 미출고 주문이 없습니다. 지난 주문은 작업일, 수취인 또는 상품명으로 검색할 수 있습니다.';
   $('pack-actions').hidden = dispatchOnly || !orders.length;
 }
 
@@ -630,10 +631,12 @@ async function updateOrders(data) {
 }
 
 function syncDispatchSearch(mode) {
-  $('search-dispatch').checked = mode === '1';
+  $('collected-order-list').setAttribute('aria-pressed', String(mode !== 'pending'));
   $('dispatch-pending-list').setAttribute('aria-pressed', String(mode === 'pending'));
-  $('search-start-date-label').textContent = mode ? '출고 등록 시작일' : '작업 시작일';
-  $('search-end-date-label').textContent = mode ? '출고 등록 종료일' : '작업 종료일';
+  const dateType = mode ? '출고 등록' : '작업';
+  $('search-period-label').textContent = dateType + '일';
+  $('search-start-date').setAttribute('aria-label', dateType + ' 시작일');
+  $('search-end-date').setAttribute('aria-label', dateType + ' 종료일');
 }
 
 function setSearchFields(search = new URLSearchParams()) {
@@ -643,21 +646,27 @@ function setSearchFields(search = new URLSearchParams()) {
   $('search-keyword').value = search.get('keyword') || search.get('recipient') || '';
 }
 
-function searchOrders(mode = new URLSearchParams(activeSearch).get('dispatch'), submitted = true) {
-  if (!canUpdateOrders()) { syncDispatchSearch(new URLSearchParams(activeSearch).get('dispatch')); return; }
+async function openOrderList(pending) {
+  if (!canUpdateOrders()) return;
+  const search = pending ? 'dispatch=pending' : '';
+  await loadOrders(search);
+  if (activeSearch === search) setSearchFields();
+}
+
+function searchOrders() {
+  if (!canUpdateOrders()) return;
+  const mode = new URLSearchParams(activeSearch).get('dispatch');
   const search = new URLSearchParams();
   if (mode) search.set('dispatch', mode);
-  const today = koreaToday();
   const startDate = $('search-start-date').value;
-  const endDate = $('search-end-date').value || today;
+  const endDate = $('search-end-date').value || koreaToday();
   const keyword = $('search-keyword').value.trim();
   if (startDate && startDate > endDate) {
-    syncDispatchSearch(new URLSearchParams(activeSearch).get('dispatch'));
     message('시작일은 종료일보다 늦을 수 없습니다.', true);
     return;
   }
   if (startDate) search.set('startDate', startDate);
-  if (submitted || startDate || endDate !== today || keyword || new URLSearchParams(activeSearch).has('endDate')) search.set('endDate', endDate);
+  search.set('endDate', endDate);
   if (keyword) search.set('keyword', keyword);
   return loadOrders(search.toString());
 }
@@ -668,7 +677,6 @@ async function refreshOrders(search = activeSearch) {
   const data = await api(`/api/order-intake?${query}`);
   activeSearch = search;
   syncDispatchSearch(query.get('dispatch'));
-  $('reset-search').hidden = !search;
   return updateOrders(data);
 }
 
@@ -1181,19 +1189,9 @@ $('order-status-history').addEventListener('close', () => {
 });
 initIntakeFreeze();
 $('intake-search').addEventListener('submit', event => { event.preventDefault(); searchOrders(); });
-$('search-dispatch').addEventListener('change', () => searchOrders($('search-dispatch').checked ? '1' : null, false));
-$('dispatch-pending-list').addEventListener('click', async () => {
-  if (!canUpdateOrders()) return;
-  await loadOrders('dispatch=pending');
-  if (activeSearch === 'dispatch=pending') setSearchFields();
-});
-$('reset-search').addEventListener('click', () => {
-  if (!canUpdateOrders()) return;
-  $('intake-search').reset();
-  setSearchFields();
-  syncDispatchSearch(null);
-  loadOrders('');
-});
+$('collected-order-list').addEventListener('click', () => openOrderList(false));
+$('dispatch-pending-list').addEventListener('click', () => openOrderList(true));
+$('reset-search').addEventListener('click', () => openOrderList(new URLSearchParams(activeSearch).get('dispatch') === 'pending'));
 $('collect-button').addEventListener('click', () => runIntake('collect'));
 for (const [provider, action] of [['naver', 'naver-file'], ['coupang', 'coupang']]) {
   const input = $(`${provider}-file`);
