@@ -20,6 +20,7 @@ import { refreshOrderChannelStatus } from './lib/order-channel-status.mjs';
 import { orderStatusHistory } from './lib/order-status-history.mjs';
 import { createNaverDispatchSchedule } from './lib/naver-dispatch-schedule.mjs';
 import { previewShippingBoard } from './lib/shipping-preview.mjs';
+import { salesSettlement, coupangCommissionRate, setCoupangCommissionRate } from './lib/settlement.mjs';
 import { productCatalog, addProduct, linkProductName, productCostHistory, addProductCost, setProductShippingFee } from './lib/products.mjs';
 import { getOrderIntake, getOrderManagement, orderManagementDateRange, collectOrderIntake, normalizeOrderIntake, reviseOrderIntake, reviseOrderDelivery,
   reviseManualCancellation, deleteIntakeOrder, importCoupangOrders, importNaverOrderFile, createManualOrder } from './lib/order-intake.mjs';
@@ -930,6 +931,23 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
       else throw error;
     }
   });
+  app.get('/api/settlement', (request, response) => {
+    response.set('Cache-Control', 'no-store').json(salesSettlement(db, request.query));
+  });
+
+  const commissionPath = '/api/settlement/coupang-commission';
+  app.get(commissionPath, (_request, response) => {
+    response.set('Cache-Control', 'no-store').json({ rate: coupangCommissionRate(db) });
+  });
+  work('put', commissionPath, 'settlement.coupang_commission.update', orderStatusRequest((request, response) => {
+    const input = request.body || {};
+    response.json(audit.write(request, () => {
+      const result = setCoupangCommissionRate(db, input);
+      audit.scope(request, { unchanged: !result.changed, details: { previousRate: input.expected, rate: result.rate } });
+      return result;
+    }));
+  }));
+
   app.get('/api/llm/purposes', (_request, response) => response.json(listLlmPurposes(db)));
   app.get('/api/llm/usage', (request, response) => response.json(llmUsage(db, request.query.from, request.query.to, request.query.purpose)));
   app.get('/api/batches', (request, response) => response.json({ batches: listBatches(db, request.query.date).map(batch => ({ ...batch, running: running.has(batch.id) })) }));
