@@ -14,6 +14,14 @@ Node.js 24.7 이상에서 실행합니다. 계정이 없는 서버를 시작하�
 
 기존 평문 DB의 백업은 평문입니다. KMS로 암호화한 DB는 같은 설정으로 백업해야 하며, 백업도 암호화됩니다. 복구할 때는 `.sqlite`와 함께 생성된 `.sqlite-kms.json` 두 파일을 함께 복사하고 KMS 키에 대한 복호화 권한을 확인합니다. 기존 백업의 공유 권한과 보존 기한은 별도로 관리합니다.
 
+### 운영 정기 백업
+
+- `system0-backup-daily.timer`는 한국 시간 02시, `system0-backup-monthly.timer`는 월말 23시 59분에 실행합니다. 예약을 놓치면 부팅 후 실행합니다. 일일·배포본은 30일, 월말본은 12개월 동안 보관합니다.
+- **운영 배포 전** `sudo systemctl start system0-backup@deploy.service`를 먼저 실행합니다. 반환 코드와 `sudo journalctl -u system0-backup@deploy.service -n 10`에서 새 원격 백업 검증이 끝났는지 확인합니다. 자동 타이머와 배포 명령은 같은 잠금을 사용합니다.
+- 서비스는 운영 KMS 설정과 `/etc/system0-backup.env`의 `SYSTEM0_BACKUP_DIR`, `SYSTEM0_BACKUP_BUCKET`을 사용합니다. 백업 전용 디렉터리는 root 소유 0700입니다. 각 tar에는 암호화된 DB와 `.sqlite-kms.json`만 들어 있습니다. 원격 권한은 새 객체 생성만 허용합니다. Cloud Storage에서는 daily/·deploy/에 30일, monthly/에 365일 수명 주기를 적용합니다. 삭제 후 7일간 소프트 삭제 사본이 남습니다.
+- 실패 기록은 `journalctl -u 'system0-backup@*'`로 확인합니다. 전송·검증 실패 시 기존 사본은 유지됩니다. 같은 날 일일 작업을 다시 시작하면 이미 만들어 둔 사본을 재검증하여 업로드합니다. 최신 시점 사본이 필요하면 배포 전 명령을 사용합니다.
+- 복구 시 권한이 있는 운영자가 보관본을 격리 폴더에 받아 객체 무결성과 파일 목록을 확인한 뒤 풉니다. 운영과 같은 KMS 키 설정으로 `node scripts/verify-archive.mjs <복구용.sqlite>`를 실행합니다. 원본 대조 시 두 번째 인자로 격리된 단독 평문 원본을 지정할 수 있습니다. 복구에는 DB와 KMS 메타데이터, 해당 키 버전의 복호화 권한이 모두 필요합니다. 운영 DB를 직접 열거나 덮어쓰지 않습니다.
+
 ### 로컬 암호화 검증
 
 1. 동기화 폴더 밖에서 본인만 접근 가능한 폴더에 운영자 백업 복사본을 준비합니다. 실행 중인 DB 파일은 사용하지 않습니다.

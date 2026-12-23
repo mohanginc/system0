@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -9,6 +9,7 @@ import crc32c from 'crc-32/crc32c.js';
 import { encryptSnapshot } from '../scripts/encrypt-database.mjs';
 import { keyFile, kmsName, readDatabaseKey } from '../lib/database-key.mjs';
 import { connectDatabase } from '../lib/database-connection.mjs';
+import { archiveName, expired, restoreCheck, runBackup, uploadArchive } from '../scripts/backup-schedule.mjs';
 import { createBackup } from '../lib/backup.mjs';
 
 const name = 'projects/test/locations/test/keyRings/local/cryptoKeys/virtual';
@@ -108,4 +109,52 @@ test('작업 중인 DB와 KMS 실패는 변환을 중단하고 파일을 남기�
   await assert.rejects(encryptSnapshot(source, target, name, { encrypt: () => { throw new Error('denied'); } }));
   assert.equal(existsSync(target), false);
   assert.equal(existsSync(keyFile(target)), false);
+});
+
+test('일일·월말·배포 보관 기한은 한국 날짜 기준이며 관련 없는 파일은 보존한다', () => {
+  const now = Date.parse('2026-12-01T00:00:01+09:00');
+  assert.equal(archiveName('daily', now), 'daily/2026-12-01.tar');
+  assert.equal(archiveName('monthly', now), 'monthly/2026-11-30.tar');
+  assert.equal(archiveName('monthly', Date.parse('2028-02-29T23:59:00+09:00')), 'monthly/2028-02-29.tar');
+  assert.ok(expired('daily', '2026-11-01.tar', now));
+  assert.ok(!expired('daily', '2026-11-02.tar', now));
+  assert.ok(expired('monthly', '2025-11-30.tar', now));
+  assert.ok(!expired('monthly', '2025-12-31.tar', now));
+  assert.ok(!expired('monthly', '2024-12-01.tar', now));
+  assert.ok(!expired('daily', '2024-02-30.tar', now));
+  assert.ok(!expired('daily', 'other.sqlite', now));
+  assert.ok(expired('deploy', path.basename(archiveName('deploy', now - 31*86400000)), now));
+});
+
+test('암호화 DB와 키 묶음을 복원하고 원격 오류 시 기존 사본을 보존한다', async t => {
+  const { dir, source, target, kms } = fixture(t);
+  await encryptSnapshot(source, target, name, kms);
+  const now = Date.parse('2026-12-23T02:00:00+09:00');
+  const options = { directory: dir, databasePath: target, name, client: kms, now, bucket: 'test-backup' };
+  const daily = path.join(dir, 'daily');
+  mkdirSync(daily, { mode: 0o700 });
+  const old = path.join(daily, '2026-11-23.tar');
+  writeFileSync(old, 'old');
+  await assert.rejects(runBackup('daily', { ...options, name: null }), /암호화/);
+  await assert.rejects(runBackup('daily', { ...options, upload: async () => { throw Error('offline'); } }), /offline/);
+  assert.ok(existsSync(old));
+  const file = path.join(daily, '2026-12-23.tar');
+  assertEncrypted(file);
+  assert.equal((await restoreCheck(file, dir, { source, name, client: kms })).rows, 1);
+  const sender = wrong => async (url, {body}) => {
+    if (!body) return Response.json({ access_token: 'fake' });
+    assert.equal(url.searchParams.get('ifGenerationMatch'), '0');
+    const bytes = Buffer.concat(await Array.fromAsync(body));
+    assert.deepEqual(bytes, readFileSync(file));
+    const sum = Buffer.alloc(4);
+    sum.writeUInt32BE(crc32c.buf(bytes) >>> 0);
+    return Response.json({ size: String(bytes.length), bucket: options.bucket, name: url.searchParams.get('name'),
+      crc32c: wrong ? 'wrong' : sum.toString('base64') });
+  };
+  const uploader = wrong => (f, object, bucket) => uploadArchive(f, object, bucket, sender(wrong));
+  await assert.rejects(runBackup('daily', { ...options, upload: uploader(true) }), /대조/);
+  assert.ok(existsSync(old));
+  const { remote } = await runBackup('daily', { ...options, upload: uploader(false) });
+  assert.match(remote, /^daily\/2026-12-23-/);
+  assert.ok(!existsSync(old));
 });

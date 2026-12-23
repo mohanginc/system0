@@ -1,0 +1,11 @@
+[Unit]
+Description=system0 last day of month backup at 23:59 KST
+
+[Timer]
+OnCalendar=*-*~01 23:59:00 Asia/Seoul
+AccuracySec=1s
+Persistent=true
+Unit=system0-backup@monthly.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,11 @@
+[Unit]
+Description=system0 daily backup at 02:00 KST
+
+[Timer]
+OnCalendar=*-*-* 02:00:00 Asia/Seoul
+AccuracySec=1s
+Persistent=true
+Unit=system0-backup@daily.service
+
+[Install]
+WantedBy=timers.target

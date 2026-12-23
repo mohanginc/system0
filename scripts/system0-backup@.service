@@ -1,0 +1,27 @@
+[Unit]
+Description=system0 encrypted backup (%i)
+Wants=network-online.target
+After=network-online.target
+RequiresMountsFor=/var/backups/system0 /srv/system0/production
+
+StartLimitIntervalSec=1h
+StartLimitBurst=3
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/system0
+EnvironmentFile=/etc/system0-production-kms.env
+EnvironmentFile=/etc/system0-backup.env
+Environment=NODE_NO_WARNINGS=1
+ExecStart=/usr/bin/flock -w 600 /run/lock/system0-backup.lock /opt/node24/bin/node /opt/system0/scripts/backup-schedule.mjs %i
+TimeoutStartSec=20min
+Restart=on-failure
+RestartSec=10min
+UMask=0077
+Nice=10
+IOSchedulingClass=idle
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/backups/system0/scheduled /run/lock
