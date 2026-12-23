@@ -510,10 +510,12 @@ async function confirmDispatchRegistration(shipment, hasSalesChannel, feedback) 
   }
   setBusy(true); message('');
   feedback.textContent = '확인 중…';
+  let notice = hasSalesChannel ? '판매채널 송장 등록 완료' : '출고 완료';
   try {
     if (shipment.canCheckNaver) {
       const result = await api(`/api/dispatch-completion/${shipment.boxId}/naver-check`, { method: 'POST' });
-      if (!result.completed) {
+      if (result.dispatchState) notice = result.reason;
+      else if (!result.completed) {
         feedback.textContent = result.reason || '네이버의 송장 등록 상태를 확인해 주세요.';
         return;
       }
@@ -528,7 +530,7 @@ async function confirmDispatchRegistration(shipment, hasSalesChannel, feedback) 
     return;
   } finally { setBusy(false); }
   feedback.textContent = '';
-  await loadBoard({ notice: `${boxLabel} ${hasSalesChannel ? '판매채널 송장 등록 완료' : '출고 완료'}` });
+  await loadBoard({ notice: `${boxLabel} ${notice}` });
 }
 async function savePackingQuantity(group, editor, quantity, feedback) {
   if (busy || mode !== 'confirmed' || !allJobsSelected() || boardData?.date !== selectedDate) return;

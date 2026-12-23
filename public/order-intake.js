@@ -1108,12 +1108,12 @@ async function checkNaverBox(box, feedback) {
   setBusy(true); feedback.textContent = '네이버 송장 등록 상태를 확인하고 있습니다.'; message('');
   try {
     const result = await api(`/api/dispatch-completion/${box.id}/naver-check`, { method: 'POST' });
-    if (!result.completed) {
+    if (!result.completed && !result.dispatchState) {
       feedback.textContent = result.reason || '네이버의 송장 등록 상태를 확인해 주세요.';
       return;
     }
     const error = await refreshAfterWrite();
-    message([`${box.title} 네이버 송장 등록 완료`, error].filter(Boolean).join(' · '), Boolean(error));
+    message([`${box.title} ${result.dispatchState ? result.reason : '네이버 송장 등록 완료'}`, error].filter(Boolean).join(' · '), Boolean(error));
   } catch (error) { feedback.textContent = error.message; }
   finally { setBusy(false); }
 }

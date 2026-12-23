@@ -24,10 +24,10 @@ function newTestOrders(count, overrides = {}) {
   }));
 }
 
-async function prepare(t, orders, { states = new Map(), split = [], combined = [], shouldFail = () => false } = {}) {
+async function prepare(t, orders, { states = new Map(), split = [], combined = [], shouldFail = () => false, listOrders = () => orders } = {}) {
   t.mock.timers.setTime(atMorning(days.d2));
   const queried = [];
-  const client = { listNewOrders: async () => ({ orders }), async queryProductOrders(ids) {
+  const client = { listNewOrders: async () => ({ orders: listOrders() }), async queryProductOrders(ids) {
     queried.push(ids);
     if (shouldFail()) throw new Error('가상 네이버 연결 실패');
     return orders.filter(order => ids.includes(order.productOrderId)).flatMap(order => {
@@ -141,6 +141,11 @@ test('테스트11 네이버 등록 전·동일·불일치·취소·응답 누락
     assert.deepEqual(session.queried, [orders.map(order => order.productOrderId)]);
     const rows = formatNumbers(await download(session, source, runId));
     assert.deepEqual(rows, [[ready.productOrderId, labels[0]]]);
+    const canceledBox = session.boxes.find(box => box.productOrderIds.includes(canceled.productOrderId));
+    const today = await session.read('/api/shipping/board?date=' + days.d);
+    assert.ok(!today.fulfillment.boxes.some(box => box.id === canceledBox.id));
+    const original = await session.read('/api/shipping/board?date=' + days.d2);
+    assert.equal(original.fulfillment.boxes.find(box => box.id === canceledBox.id).dispatchState, 'canceled');
     assert.deepEqual(session.queried, [orders.map(order => order.productOrderId)]);
     outputs.push(rows);
   }
@@ -280,4 +285,109 @@ test('테스트15 웹과 봇에서 취소·복원 뒤 같은 로젠 원본을 �
     const { runs } = await session.read(`${invoices}?date=${days.d}`);
     assert.deepEqual(runs.map(run => run.id), [restored, blockedRun, originalRun]);
   });
+});
+
+test('출고보드 단건 등록 확인에서 전량 취소된 상자만 이월에서 제외하고 합배송 일부 취소는 보류한다', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: atMorning(days.d2) });
+  const orders = newTestOrders(3, { 2: { orderId: naverOrder(2).orderId } });
+  const canceled = { status: 'CANCELED', claimStatus: 'CANCEL_DONE', remainQuantity: 0 };
+  const states = new Map(orders.slice(0, 2).map(order => [order.productOrderId, canceled]));
+  const { read, refs, boxes } = await prepare(t, orders, { states, combined: [[1, 2]] });
+  const file = courier([[labels[0], refs[0][0]], [labels[1], refs[1][0]]]);
+  await read(invoices + '/import', multipart({ sourceDate: days.d, deliveryCompanyCode: 'KGB' }, [['courierFiles', file]]), 201);
+  const board = async date => (await read('/api/shipping/board?date=' + date)).fulfillment;
+  const check = box => read('/api/dispatch-completion/' + box.id + '/naver-check', json('POST', {}));
+  assert.equal((await board(days.d)).boxCount, 2);
+  const single = await check(boxes.find(box => box.productOrderIds.length === 1));
+  assert.equal(single.completed, false);
+  assert.equal(single.dispatchState, 'canceled');
+  const mixed = await check(boxes.find(box => box.productOrderIds.length === 2));
+  assert.equal(mixed.completed, false);
+  assert.equal(mixed.dispatchState, 'hold');
+  const current = await board(days.d);
+  assert.equal(current.boxCount, 0);
+  assert.deepEqual(current.boxes.map(box => box.dispatchState), ['hold']);
+  const original = await board(days.d2);
+  assert.equal(original.canceledBoxCount, 1);
+  assert.equal(original.heldBoxCount, 1);
+  assert.ok(original.boxes.every(box => !box.completedAt));
+});
+
+test('주문 상태 재확인은 분리된 전 상자에 전량 취소만 반영하고 같은 취소 이력을 중복 생성하지 않는다', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: atMorning(days.d2) });
+  const orders = newTestOrders(1, { 0: { quantity: 2 } });
+  const states = new Map();
+  const { read, orderItemIds: [id] } = await prepare(t, orders, { states, split: [0] });
+  const check = async state => {
+    states.set(orders[0].productOrderId, state);
+    await read(intake + '/orders/' + id + '/channel-status/check', json('POST', {}));
+    return (await read('/api/shipping/board?date=' + days.d)).fulfillment.boxes.length;
+  };
+  const completed = { status: 'PAYED', claimStatus: 'CANCEL_DONE', remainQuantity: 0 };
+  assert.equal(await check({ ...completed, claimStatus: 'CANCEL_REQUEST' }), 2);
+  assert.equal(await check({ ...completed, remainQuantity: 1, changedAt: days.d + 'T00:20:00Z' }), 2);
+  assert.equal(await check({ ...completed, changedAt: days.d + 'T00:10:00Z' }), 2);
+  assert.equal(await check(completed), 0);
+  assert.equal(await check(completed), 0);
+  assert.equal((await read('/api/shipping/board?date=' + days.d2)).fulfillment.canceledBoxCount, 2);
+  const history = await read(intake + '/orders/' + id + '/status-history');
+  assert.equal(history.entries.filter(event => event.label === '취소 완료').length, 1);
+});
+
+test('재수집에서 목록에 없던 주문은 상세 조회로 취소가 확정된 상자만 이월에서 제외한다', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: atMorning(days.d2) });
+  const orders = newTestOrders(3);
+  const [canceled, missing, other] = orders;
+  const states = new Map([[canceled.productOrderId, { status: 'CANCELED', remainQuantity: 0, claimStatus: 'CANCEL_DONE' }],
+    [missing.productOrderId, null], [other.productOrderId, { orderId: 'wrong', status: 'CANCELED', remainQuantity: 0 }]]);
+  let listed = orders;
+  const { read, boxes, queried } = await prepare(t, orders, { states, listOrders: () => listed });
+  listed = [];
+  await read(intake + '/collect', json('POST', { workDate: days.d }));
+  assert.equal(queried.length, 1);
+  const { fulfillment } = await read('/api/shipping/board?date=' + days.d);
+  const kept = boxes.filter(box => !box.productOrderIds.includes(canceled.productOrderId));
+  assert.deepEqual(fulfillment.boxes.map(box => box.id).sort(), kept.map(box => box.id).sort());
+});
+
+test('23시 55분에 전량 취소된 이월 상자는 재확인 대기와 다음 날 포장 대상에서 빠진다', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: atMorning(days.d2) });
+  const orders = newTestOrders(2);
+  const states = new Map([[orders[0].productOrderId, { status: 'CANCELED', remainQuantity: 0, claimStatus: 'CANCEL_DONE' }]]);
+  const { read, refs, scheduledNaverCheck, boxes } = await prepare(t, orders, { states });
+  const file = courier(refs.map(([ref], index) => [labels[index], ref]));
+  await read(invoices + '/import', multipart({ sourceDate: days.d, deliveryCompanyCode: 'KGB' }, [['courierFiles', file]]), 201);
+  t.mock.timers.setTime(Date.parse(days.d + 'T14:55:00Z'));
+  const summary = await scheduledNaverCheck();
+  assert.equal(summary.failed, 0);
+  assert.equal(summary.complete, 0);
+  assert.equal(summary.pending, 1);
+  const pending = await read(intake + '?view=management&dispatch=pending');
+  assert.deepEqual(pending.orders.map(row => row.productOrderId), [orders[1].productOrderId]);
+  t.mock.timers.setTime(atMorning(days.d) + 86400000);
+  const { fulfillment } = await read('/api/shipping/board?date=2026-12-06');
+  assert.deepEqual(fulfillment.boxes.map(box => box.id), [boxes.find(box => box.productOrderIds.includes(orders[1].productOrderId)).id]);
+});
+
+test('출고보드의 등록 확인은 취소와 출고 완료를 구분하여 바로 갱신한다', {
+  skip: !process.env.SYSTEM0_TEST_BROWSER_MODULE,
+}, async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: atMorning(days.d2) });
+  const orders = newTestOrders(1);
+  const states = new Map([[orders[0].productOrderId, { status: 'CANCELED', remainQuantity: 0, claimStatus: 'CANCEL_DONE' }]]);
+  const { read, refs, baseUrl } = await prepare(t, orders, { states });
+  const file = courier([[labels[0], refs[0][0]]]);
+  await read(invoices + '/import', multipart({ sourceDate: days.d, deliveryCompanyCode: 'KGB' }, [['courierFiles', file]]), 201);
+  const { chromium } = await import(process.env.SYSTEM0_TEST_BROWSER_MODULE);
+  const browser = await chromium.launch({ executablePath: process.env.SYSTEM0_TEST_CHROME_PATH || undefined });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  page.setDefaultTimeout(6000);
+  await page.clock.setFixedTime(new Date());
+  await page.goto(baseUrl + '/shipping-board.html?date=' + days.d);
+  const card = page.locator('#registered-groups .shipment-card');
+  await card.locator('summary').click();
+  await page.getByRole('button', { name: '판매채널 등록 확인', exact: true }).click();
+  await page.getByText(/네이버 주문 취소 완료/).waitFor();
+  assert.equal(await card.count(), 0);
 });
