@@ -537,9 +537,12 @@ function renderOrders() {
     const labels = element('div', '', 'intake-statuses');
     const addStatus = (text, style) => addStatusButton(labels, text, style, order, box);
     const external = order.channelStatus;
-    if (external?.label && external.highlight !== false) addStatus(external.label, 'attention');
+    const canceledInBox = box?.canceledProductOrderIds?.includes(order.productOrderId);
+    if (canceledInBox) addStatus('취소 완료', 'attention');
+    else if (external?.label && external.highlight !== false) addStatus(external.label, 'attention');
     else {
       if (box?.tracking?.registrationRecheck) addStatus('판매채널 송장 재확인 필요', 'attention');
+      else if (box?.completedAt && box.canceledProductOrderIds) addStatus('출고 완료', 'dispatch-complete');
       else if (box?.completedAt) addStatus(hasSalesChannel ? '판매채널 송장 등록 완료' : '출고 완료', 'dispatch-complete');
       else if (box?.tracking?.number) addStatus('송장 연결', 'tracking-recorded');
       else if (box?.canConfirmAddress) addStatus('배송지 확인 필요', 'attention');

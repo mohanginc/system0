@@ -168,7 +168,8 @@ function renderDispatchTracking(detail, shipment, ready) {
     detail.append(label);
   }
   if (shipment.completedAt) {
-    detail.append(element('small', hasSalesChannel ? '판매채널 송장 등록 완료' : '출고 완료', 'dispatch-meta'));
+    const label = shipment.partialCancellationCompleted ? '출고 완료 · 일부 취소 유지' : hasSalesChannel ? '판매채널 송장 등록 완료' : '출고 완료';
+    detail.append(element('small', label, 'dispatch-meta'));
     if (shipment.outboundReturn) detail.append(element('small', '발송 후 반품', 'dispatch-meta'));
   } else if (ready) {
     const status = addressReview ? '배송지 확인 필요' : shipment.tracking?.registrationRecheck ? '판매채널 송장 재확인 필요'
@@ -189,6 +190,39 @@ function renderDispatchTracking(detail, shipment, ready) {
     detail.append(button, feedback);
   }
 }
+function renderPartialCancellation(body, shipment) {
+  const { items, key } = shipment.partialCancellation;
+  const row = body.insertRow();
+  row.className = 'is-hold';
+  const cell = row.insertCell();
+  cell.colSpan = 5;
+  const content = element('div', undefined, 'partial-cancel-review');
+  const list = element('div');
+  for (const item of items) {
+    const line = element('div');
+    line.append(element('strong', item.canceled ? '취소 완료' : '송장 등록 완료', item.canceled ? 'canceled-product' : ''),
+      element('span', `${item.name} ×${item.quantity}`), element('small', item.productOrderId));
+    list.append(line);
+  }
+  const button = element('button', '출고 완료', 'dispatch-confirm');
+  button.type = 'button'; button.disabled = busy;
+  button.addEventListener('click', async () => {
+    if (busy || mode !== 'confirmed') return;
+    const label = `출고 상자 ${shipment.dispatchNumber || shipment.boxId}`;
+    const countCanceled = items.filter(item => item.canceled).length;
+    if (!window.confirm(`${label} · ${shipment.recipient}\n송장 ${shipment.tracking.number}\n\n취소 ${countCanceled}건은 그대로 두고 나머지 ${items.length - countCanceled}건을 출고 완료합니다.\n실제로 출고한 상자가 맞나요?`)) return;
+    setBusy(true); message('');
+    try {
+      await api(`/api/dispatch-completion/${shipment.boxId}/partial-cancellation`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ reviewKey: key, confirmed: true }),
+      });
+    } catch (error) { message(error.message, true); return; }
+    finally { setBusy(false); }
+    await loadBoard({ notice: `${label} 출고 완료 · 취소 ${countCanceled}건 유지` });
+  });
+  content.append(list, button);
+  cell.append(content);
+}
 function renderGroup(group, open, view = 'confirmed') {
   const registered = view === 'registered', preview = view === 'new';
   const canEnterStock = registered && group.boxCount > 0 && group.readyStock !== undefined;
@@ -200,7 +234,8 @@ function renderGroup(group, open, view = 'confirmed') {
   const details = element('details', undefined, 'shipment-card'); details.dataset.key = group.key;
   details.dataset.invoiceState = invoiceState(group.invoiceState); details.open = open;
   details.classList.toggle('is-complete', complete); details.classList.toggle('is-unprepared', Boolean(group.unprepared));
-  details.classList.toggle('is-attention', Boolean(group.needsAttention));
+  const partial = registered && group.shipments.some(shipment => shipment.partialCancellation);
+  details.classList.toggle('is-attention', Boolean(group.needsAttention || partial && !group.boxCount));
   details.classList.toggle('is-canceled', allCanceled);
   details.classList.toggle('is-awaiting-confirmation', awaiting);
   const summary = element('summary'), name = element('div', undefined, 'shipment-name');
@@ -223,6 +258,7 @@ function renderGroup(group, open, view = 'confirmed') {
   if (completedDispatch && group.shipments.every(shipment => shipment.dispatchDate && shipment.dispatchDate < selectedDate)) {
     dispatchLabels.push('이전 날짜 등록 · 당일 확인');
   }
+  if (partial) dispatchLabels.push('합배송 일부 취소 · 출고 확인 필요');
   if (mixedFinished) dispatchLabels.push(`취소 ${count(group.canceledBoxCount)}상자`);
   if (dispatchLabels.length) name.append(element('span', dispatchLabels.join(' · '), 'item-status'));
   if (showPackingQuantity) {
@@ -286,8 +322,13 @@ function renderGroup(group, open, view = 'confirmed') {
       renderDispatchTracking(detail, shipment, !canceled && !hold);
       if (canceled || hold) {
         row.classList.add(canceled ? 'is-canceled' : 'is-hold');
-        detail.append(element('small', canceled ? shipment.dispatchReason || '취소 완료' : '보류', 'dispatch-status'));
-        if (hold && shipment.dispatchReason) detail.append(element('small', shipment.dispatchReason, 'dispatch-meta'));
+        if (shipment.partialCancellation) {
+          detail.append(element('small', '합배송 일부 취소', 'dispatch-status'));
+          renderPartialCancellation(body, shipment);
+        } else {
+          detail.append(element('small', canceled ? shipment.dispatchReason || '취소 완료' : '보류', 'dispatch-status'));
+          if (hold && shipment.dispatchReason) detail.append(element('small', shipment.dispatchReason, 'dispatch-meta'));
+        }
       }
       if (shipment.canRevertDispatch) {
         const button = element('button', '출고 되돌리기', 'dispatch-revert');
@@ -334,6 +375,9 @@ function renderBoard(data) {
   $('unprepared-count').textContent = count(data.summary.unpreparedCount);
   if (!data.groups.length && registered?.invoiceUnpackedBoxCount) {
     $('invoice-status').textContent = '송장 입력 · 미포장';
+    $('invoice-description').textContent = '';
+  } else if (!data.groups.length && registeredGroups.some(group => group.shipments.some(row => row.partialCancellation))) {
+    $('invoice-status').textContent = '합배송 일부 취소 · 출고 확인 필요';
     $('invoice-description').textContent = '';
   } else if (!data.groups.length && registered?.completedBoxCount) {
     $('invoice-status').textContent = registered.completedBoxCount === totalRegistered && !waitingForConfirmation

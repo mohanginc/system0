@@ -33,7 +33,7 @@ import { attachExchangeTracking } from './lib/exchange-tracking.mjs';
 import { CARRIERS, unlockNaverFiles, classifyInvoiceFiles, prepareInvoiceFile, importInvoiceFiles, reviewInvoiceImportAddresses, savedInvoiceInputs, listInvoiceRuns, listInvoiceDrafts, reviseInvoiceItems,
   exportInvoices, downloadInvoices, invoiceFileRows, recordInvoiceDownload, latestInvoice, refreshInvoiceStatus, refreshOutsideInvoiceStatus,
   invoiceView, invoiceSourceView, invoiceDateCheckScope, checkInvoiceDate, applyInvoiceTrackingReview, confirmInvoiceTracking, lookupInvoiceOrder,
-  checkNaverDispatchBox, confirmCoupangDispatchAddress, dispatchBoxTracking, findNaverDispatchRun,
+  checkNaverDispatchBox, completePartialCancellation, confirmCoupangDispatchAddress, dispatchBoxTracking, findNaverDispatchRun,
   naverDispatchRecheckCandidateIds, pendingNaverAddressReviewBoxIds, linkManualDispatchTracking, resolveInvoiceAddressReview } from './lib/invoices.mjs';
 import { createInvoiceExportFile, listInvoiceExportFiles, downloadInvoiceExportFile } from './lib/invoice-export-files.mjs';
 import { expireInvoiceUnpacked, listInvoiceUnpackedBoxes, setInvoiceUnpacked } from './lib/invoice-unpacked.mjs';
@@ -655,6 +655,17 @@ export function createApp({ databaseKey, databasePath = process.env.DATABASE_PAT
     const result = audit.write(request, () => {
       const saved = linkManualDispatchTracking(db, boxId, request.body);
       audit.scope(request, { unchanged: !saved.changed, details: { boxId, carrierCode: saved.tracking.carrierCode } });
+      return saved;
+    });
+    response.set('Cache-Control', 'no-store').json(result);
+  }));
+  work('post', '/api/dispatch-completion/:boxId/partial-cancellation', 'dispatch.completion.partial_cancel', orderStatusRequest((request, response) => {
+    const boxId = Number(request.params.boxId);
+    if (Number.isSafeInteger(boxId) && boxId > 0) audit.scope(request, { dispatchBoxIds: [boxId] });
+    const result = audit.write(request, () => {
+      const saved = completePartialCancellation(db, boxId, request.body, { source: request.workAudit.source, name: request.user?.name });
+      const { runId, completedAt, clearedUnpacked, canceledProductOrderIds, shippedProductOrderIds } = saved;
+      audit.scope(request, { details: { runId, completedAt, clearedUnpacked, canceledProductOrderIds, shippedProductOrderIds } });
       return saved;
     });
     response.set('Cache-Control', 'no-store').json(result);

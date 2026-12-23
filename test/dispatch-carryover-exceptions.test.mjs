@@ -391,3 +391,125 @@ test('출고보드의 등록 확인은 취소와 출고 완료를 구분하여 �
   await page.getByText(/네이버 주문 취소 완료/).waitFor();
   assert.equal(await card.count(), 0);
 });
+
+async function mixedCancellation(t, normal = {}) {
+  t.mock.timers.enable({ apis: ['Date'], now: atMorning(days.d2) });
+  const orders = newTestOrders(2, { 1: { orderId: naverOrder(1).orderId } });
+  const states = new Map([
+    [orders[0].productOrderId, { status: 'DELIVERING', trackingNumber: labels[0], deliveryCompanyCode: 'KGB', ...normal }],
+    [orders[1].productOrderId, { status: 'CANCELED', claimStatus: 'CANCEL_DONE', remainQuantity: 0 }],
+  ]);
+  const session = await prepare(t, orders, { states, combined: [[0, 1]] });
+  const { read, refs, boxes: [box] } = session;
+  const file = courier([[labels[0], refs[0][0]]]);
+  await read(invoices + '/import', multipart({ sourceDate: days.d, deliveryCompanyCode: 'KGB' }, [['courierFiles', file]]), 201);
+  const url = '/api/dispatch-completion/' + box.id;
+  const board = async (day = days.d) => (await read('/api/shipping/board?date=' + day)).fulfillment;
+  const confirm = (key, status = 200) => read(url + '/partial-cancellation', json('POST', { reviewKey: key, confirmed: true }), status);
+  assert.equal((await read(url + '/naver-check', json('POST', {}))).dispatchState, 'hold');
+  return { ...session, orders, states, board, box, confirm };
+}
+
+test('합배송 일부 취소는 담당자 확인으로 한 번만 출고하고 정상·취소 주문에 각자의 이력을 남긴다', async t => {
+  const { app, read, orders, board, box, confirm, orderItemIds, queried } = await mixedCancellation(t);
+  await read(invoices + '/check-date', json('POST', { date: days.d }));
+  const before = await board();
+  assert.equal(before.heldBoxCount, 1);
+  const review = before.groups[0].shipments[0].partialCancellation;
+  assert.deepEqual(review.items.map(item => [item.productOrderId, item.canceled]), orders.map((order, i) => [order.productOrderId, i === 1]));
+  const calls = queried.length;
+  await confirm('0'.repeat(64), 409);
+  assert.equal((await board()).heldBoxCount, 1);
+  assert.equal((await confirm(review.key)).completed, true);
+  await confirm(review.key, 409);
+  assert.equal(queried.length, calls);
+  assert.equal((await board()).boxes.length, 0);
+  const original = await board(days.d2);
+  assert.equal(original.boxCount, 0);
+  assert.equal(original.heldBoxCount, 0);
+  assert.equal(original.completedBoxCount, 1);
+  assert.equal(original.boxes[0].tracking.number, labels[0]);
+  const history = id => read(intake + '/orders/' + id + '/status-history');
+  const [a, b] = await Promise.all(orderItemIds.map(history));
+  assert.ok(a.entries.some(e => e.label === '출고 완료' && e.dispatchNumber === box.dispatchNumber));
+  assert.ok(b.entries.some(e => e.label === '취소 완료'));
+  assert.ok(b.entries.some(e => e.label === '합배송 출고 처리 · 취소 유지' && e.dispatchNumber === box.dispatchNumber));
+  assert.ok(!b.entries.some(e => ['판매채널 송장 등록 완료', '출고 완료'].includes(e.label)));
+  assert.equal(b.channelStatus.code, 'canceled');
+  const rows = app.locals.db.prepare(`SELECT a.id, o.order_item_id FROM work_audit a JOIN work_audit_orders o ON o.event_id=a.id
+    WHERE a.action='dispatch.completion.partial_cancel' AND a.outcome='success'`).all();
+  assert.equal(new Set(rows.map(row => row.id)).size, 1);
+  assert.deepEqual(rows.map(row => row.order_item_id).sort(), orderItemIds.toSorted());
+  await read('/api/shipping/cancellations/check', json('POST', { date: days.d2 }));
+  await read(invoices + '/check-date', json('POST', { date: days.d }));
+  assert.equal((await board(days.d2)).completedBoxCount, 1);
+  assert.equal((await board(days.d2)).heldBoxCount, 0);
+  assert.equal((await board()).boxes.length, 0);
+});
+
+test('합배송 정상 주문의 송장이 다르거나 확인 뒤 상태가 바뀌면 완료할 수 없다', async t => {
+  const { read, orders, states, board, confirm } = await mixedCancellation(t, { trackingNumber: labels[3] });
+  assert.equal((await board()).boxes[0].partialCancellation, undefined);
+  const check = () => read(invoices + '/check-date', json('POST', { date: days.d }));
+  const a = states.get(orders[0].productOrderId);
+  a.trackingNumber = labels[0];
+  await check();
+  const review = (await board()).boxes[0].partialCancellation;
+  assert.ok(review?.key);
+  a.claimStatus = 'RETURN_REQUEST';
+  await check();
+  await confirm(review.key, 409);
+  assert.equal((await board()).heldBoxCount, 1);
+});
+
+test('합배송 보류 상자를 디스코드에서 확인하면 웹에서도 주문별 결과가 유지된다', async t => {
+  const { bot, box, board, orders } = await mixedCancellation(t);
+  await bot('취소 상품은 취소 유지하고 나머지는 실제 발송 확인했어. 이 합배송 상자를 완료해줘.', [
+    ['read_dispatch_boxes', { date: days.d, query: null, offset: 0 }],
+    result => {
+      assert.deepEqual(result.boxes[0].partialCancellation.items.map(item => item.canceled), [false, true]);
+      return ['confirm_partial_cancellation', { boxId: box.id, confirmed: true }];
+    },
+    result => {
+      assert.deepEqual(result.shippedProductOrderIds, [orders[0].productOrderId]);
+      assert.deepEqual(result.canceledProductOrderIds, [orders[1].productOrderId]);
+      return '출고 확인했습니다.';
+    },
+  ]);
+  assert.equal((await board()).boxes.length, 0);
+  assert.equal((await board(days.d2)).completedBoxCount, 1);
+});
+
+test('합배송 보류 카드에서 취소와 출고를 확인한 뒤 주문별 상태와 이력을 열어 본다', {
+  skip: !process.env.SYSTEM0_TEST_BROWSER_MODULE,
+}, async t => {
+  const { baseUrl, board, orders } = await mixedCancellation(t);
+  const { chromium } = await import(process.env.SYSTEM0_TEST_BROWSER_MODULE);
+  const browser = await chromium.launch({ executablePath: process.env.SYSTEM0_TEST_CHROME_PATH || undefined });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1040, height: 900 } });
+  page.setDefaultTimeout(6500);
+  await page.clock.setFixedTime(new Date());
+  await page.goto(baseUrl + '/shipping-board.html?date=' + days.d);
+  const card = page.locator('#registered-groups .shipment-card');
+  await card.locator('summary').click();
+  assert.match(await card.locator('.bundle-number').innerText(), /1\s*보류/);
+  assert.match(await page.locator('#invoice-status').innerText(), /합배송 일부 취소/);
+  const review = card.locator('.partial-cancel-review');
+  for (const order of orders) assert.ok((await review.innerText()).includes(order.productOrderId));
+  const complete = review.getByRole('button', { name: '출고 완료' });
+  page.once('dialog', dialog => dialog.dismiss());
+  await complete.click();
+  assert.equal((await board()).heldBoxCount, 1);
+  page.once('dialog', dialog => dialog.accept());
+  await complete.click();
+  await card.waitFor({ state: 'detached' });
+  await page.goto(baseUrl + '/?orderNumber=' + orders[0].orderId);
+  for (const [i, expected] of ['출고 완료', '취소 완료'].entries()) {
+    const status = page.locator('tr').filter({ hasText: orders[i].productOrderId }).locator('.intake-status-button').first();
+    assert.equal(await status.innerText(), expected);
+    await status.click();
+    await page.locator('#order-status-entries').getByText(i ? '합배송 출고 처리 · 취소 유지' : expected, { exact: true }).first().waitFor();
+    await page.locator('#close-order-status').click();
+  }
+});

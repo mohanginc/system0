@@ -138,6 +138,13 @@ main.board-layout { max-width: 1920px; margin: 0 auto; padding: 20px 28px; displ
 .shipment-table .is-completed td { background: #f0f0ef; }
 .shipment-table .is-awaiting-confirmation td { background: #fff; }
 .shipment-table .is-hold td { background: #f9f0de; }
+.partial-cancel-review { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
+.partial-cancel-review > div { flex: 1 1 320px; display: grid; gap: 6px; }
+.partial-cancel-review > div > div { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 10px; }
+.partial-cancel-review strong { min-width: 7em; }
+.partial-cancel-review .canceled-product { color: #963554; }
+.partial-cancel-review small { color: #655234; }
+.partial-cancel-review button { margin-left: auto; }
 .shipment-table .is-hold .dispatch-meta { color: #765923; }
 .shipment-card.is-canceled { background: #f0f0ef; border-color: #d9dbde; border-left-color: #a6aab2; }
 .shipment-card.is-canceled .shipment-name h2 { color: #626977; }

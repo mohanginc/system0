@@ -29,9 +29,11 @@ export function registeredCardState(group) {
     && group.shipments.every(shipment => shipment.completedAt || shipment.dispatchState === 'canceled');
   const completedDispatch = complete || mixedFinished;
   const completedCount = mixedFinished ? total - group.canceledBoxCount : group.completedBoxCount;
-  const quantity = awaiting ? group.awaitingConfirmationBoxCount : showPackingQuantity ? group.packingBoxCount
+  const held = !awaiting && !showPackingQuantity && !group.boxCount && group.heldBoxCount > 0
+    && group.shipments.some(row => row.partialCancellation);
+  const quantity = held ? group.heldBoxCount : awaiting ? group.awaitingConfirmationBoxCount : showPackingQuantity ? group.packingBoxCount
     : completedDispatch ? completedCount : group.boxCount;
-  const unit = awaiting ? '확인 대기' : showPackingQuantity ? '포장할 개수' : completedDispatch ? '출고 완료' : '상자';
+  const unit = held ? '보류' : awaiting ? '확인 대기' : showPackingQuantity ? '포장할 개수' : completedDispatch ? '출고 완료' : '상자';
   return { quantity, unit, hasReadyStock, hasAdditionalProduction, showPackingQuantity, awaiting, completedDispatch, mixedFinished };
 }
 
