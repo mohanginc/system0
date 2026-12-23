@@ -36,8 +36,8 @@ table thead th { font-weight: 600; padding-block: 11px; }
 #summary .unknown, #products .unknown { color: #797b81; font-weight: 400; }
 #summary .sales .unknown { color: white; }
 #coverage { color: var(--navy); }
-details { padding: 0 20px 14px; font-size: 12px; }
-summary { color: #92375a; cursor: pointer; font-weight: 600; }
+#review { padding: 0 20px 14px; font-size: 12px; }
+#review-title { color: #92375a; cursor: pointer; font-weight: 600; }
 ul { line-height: 1.8; padding-left: 18px; margin: 6px 0 0; }
 #products { min-width: 780px; }
 #products tr > :nth-child(2) { width: 38%; white-space: normal; overflow-wrap: anywhere; }
