@@ -12,4 +12,12 @@ Node.js 24.7 이상에서 실행합니다. 계정이 없는 서버를 시작하�
 
 서버 셸에서 DB 읽기 권한이 있는 운영자가 `node lib/backup.mjs <DB 파일> <전용 백업 폴더>`를 실행합니다. 백업 폴더는 앱과 동기화 폴더 밖에 미리 만듭니다. Linux에서는 실행자 소유의 권한 `0700` 폴더를, Windows에서는 운영자 계정만 접근하도록 NTFS 권한을 설정한 폴더를 사용합니다.
 
-명령이 출력하는 SQLite 파일은 전체 고객정보를 포함한 평문 백업입니다. 복구 검증은 접근이 제한된 격리 폴더의 복사본에서 진행합니다. 기존 백업의 공유 권한과 보존 기한은 별도로 관리합니다.
+기존 평문 DB의 백업은 평문입니다. KMS로 암호화한 DB는 같은 설정으로 백업해야 하며, 백업도 암호화됩니다. 복구할 때는 `.sqlite`와 함께 생성된 `.sqlite-kms.json` 두 파일을 함께 복사하고 KMS 키에 대한 복호화 권한을 확인합니다. 기존 백업의 공유 권한과 보존 기한은 별도로 관리합니다.
+
+### 로컬 암호화 검증
+
+1. 동기화 폴더 밖에서 본인만 접근 가능한 폴더에 운영자 백업 복사본을 준비합니다. 실행 중인 DB 파일은 사용하지 않습니다.
+2. Google Cloud ADC 로그인을 마치고 셸에 `SYSTEM0_DB_ENCRYPTION=kms`와 `SYSTEM0_KMS_KEY=projects/PROJECT/locations/LOCATION/keyRings/RING/cryptoKeys/KEY`를 설정합니다. CLI 명령은 셸의 환경 변수를 읽습니다. Google SDK와 gRPC 디버그 로그는 끕니다.
+3. `node scripts/encrypt-database.mjs <단독백업.sqlite> <새파일.sqlite>`를 실행합니다. SQLite3 Multiple Ciphers의 SQLCipher 4 설정으로 변환하고 내용 대조 후 결과를 저장합니다. 변환은 원본을 유지합니다. 비정상 종료 시 원본 폴더의 `.system0-convert-*`에 평문 임시 파일이 남을 수 있습니다.
+4. `DATABASE_PATH`를 새 파일로 지정합니다. 서버는 시작할 때 KMS로 DB 키를 복호화합니다. 원본 주문, 엑셀과 DB 파일은 KMS로 보내지 않습니다. 운영 복사본 실습은 외부 연동과 예약 작업을 끈 별도 실행 환경에서만 진행합니다.
+5. `node --test test/database-encryption.test.mjs`로 키 오류와 WAL 복원을 점검합니다. `SYSTEM0_TEST_ENCRYPTED=1`을 설정하고 `node --test test/invoice-registered-dispatch.test.mjs`를 실행하면 가상 주문 흐름이 암호화된 임시 DB를 사용합니다.

@@ -9,6 +9,7 @@ import { collectOrderIntake, importCoupangOrders } from '../lib/order-intake.mjs
 import { getOrderPacking, registerOrderDispatch, reviseOrderPacking } from '../lib/order-packing.mjs';
 import { checkDispatchCancellations } from '../lib/dispatch-cancellations.mjs';
 import { shippingDayRange } from '../lib/shipping.mjs';
+import { encryptedTestDatabase } from './fixtures/encrypted-test-db.mjs';
 import { createApp } from '../server.mjs';
 import { setupCode, staffRequest } from './fixtures/staff-request.mjs';
 
@@ -186,10 +187,11 @@ test('로젠 단독 매칭은 확인된 네이버 미등록만 새 엑셀에 담
 
 async function boot(t, naver, { client = null, discordConfig = null } = {}) {
   const adminSetupToken = setupCode();
-  const app = createApp({ databasePath: ':memory:', adminSetupToken, publicOrigin: '', naver, apiKey: '', client, discordConfig, model: 'local-mock' });
+  const storage = process.env.SYSTEM0_TEST_ENCRYPTED === '1' ? encryptedTestDatabase() : { databasePath: ':memory:' };
+  const app = createApp({ ...storage, adminSetupToken, publicOrigin: '', naver, apiKey: '', client, discordConfig, model: 'local-mock' });
   const db = app.locals.db;
   const server = await new Promise(resolve => { const listener = app.listen(0, '127.0.0.1', () => resolve(listener)); });
-  t.after(async () => { await new Promise(resolve => server.close(resolve)); db.close(); });
+  t.after(async () => { await new Promise(resolve => server.close(resolve)); db.close(); storage.dispose?.(); });
   const baseUrl = 'http://127.0.0.1:' + server.address().port;
   const request = await staffRequest(baseUrl, adminSetupToken, discordConfig?.userIds[0]);
   return { db, request, baseUrl, scheduledNaverCheck: app.locals.runNaverDispatchSchedule };

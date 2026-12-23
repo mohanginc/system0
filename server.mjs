@@ -6,6 +6,7 @@ import { loadEnvFile } from 'node:process';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { readDatabaseKey } from './lib/database-key.mjs';
 import { openDatabase, batchDetail, listBatches, deleteBatch, deleteRows } from './lib/database.mjs';
 import { importFiles, exportDownload } from './lib/excel.mjs';
 import { normalizeBatch, reviseRows } from './lib/naming.mjs';
@@ -56,7 +57,15 @@ export function defaultDatabasePath() {
   return path.join(directory, 'system0.sqlite');
 }
 
-export function createApp({ databasePath = process.env.DATABASE_PATH || defaultDatabasePath(),
+export async function createConfiguredApp(options = {}) {
+  const databasePath = options.databasePath || process.env.DATABASE_PATH;
+  const databaseKey = await readDatabaseKey(databasePath);
+  try {
+    return createApp({ ...options, databasePath, databaseKey });
+  } finally { databaseKey?.fill(0); }
+}
+
+export function createApp({ databaseKey, databasePath = process.env.DATABASE_PATH || defaultDatabasePath(),
   model = process.env.OPENAI_MODEL || 'gpt-6.1-sol', client, dispatchAddressClient, naver = createNaverClient(),
   apiKey = process.env.OPENAI_API_KEY, publicOrigin = process.env.SYSTEM0_PUBLIC_ORIGIN || '', discordConfig = readDiscordConfig(),
   resolveWebActor, resolveStaffId, adminSetupToken, isolatedTest = false } = {}) {
@@ -73,7 +82,7 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
     .some(file => file !== ':memory:' && path.resolve(file) === path.resolve(databasePath))) {
     throw new Error('업무 테스트는 기본 DB와 분리해 실행해야 합니다.');
   }
-  const db = openDatabase(databasePath);
+  const db = openDatabase(databasePath, databaseKey);
   const publicRoot = path.join(projectRoot, 'public');
   if (discordConfig) {
     initializeDiscordWorkflow(db);
@@ -1022,7 +1031,7 @@ export function createApp({ databasePath = process.env.DATABASE_PATH || defaultD
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const port = Number(process.env.PORT || 3000);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('PORT는 1~65535 사이여야 합니다.');
-  const app = createApp();
+  const app = await createConfiguredApp();
   const server = app.listen(port, '127.0.0.1', () => {
     console.log(`system0: http://127.0.0.1:${port}`);
     app.locals.startNaverDispatchSchedule();
