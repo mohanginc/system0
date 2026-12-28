@@ -123,7 +123,10 @@
       </section>
     </div>
     <section id="dispatch-section" class="review-card dispatch-section" aria-labelledby="dispatch-title" hidden>
-      <div class="pack-section-heading"><h2 id="dispatch-title">출고 등록</h2><span id="dispatch-available"></span></div>
+      <div class="pack-section-heading">
+        <h2 id="dispatch-title">출고 등록</h2><span id="dispatch-available"></span>
+        <strong id="dispatch-selected" aria-live="polite" hidden></strong>
+      </div>
       <div id="dispatch-exclusions" class="dispatch-exclusions" aria-live="polite" hidden>
         <strong id="dispatch-excluded-count"></strong>
         <ul id="dispatch-excluded-orders"></ul>
@@ -132,7 +135,6 @@
         <button id="open-dispatch" type="button" class="primary" disabled>출고 등록</button>
       </div>
       <fieldset id="dispatch-preview" hidden>
-        <p id="dispatch-selected" class="pack-summary" aria-live="polite"></p>
         <ul id="dispatch-choices" class="pack-list"></ul>
         <div class="pack-actions">
           <button id="cancel-dispatch" type="button">닫기</button>

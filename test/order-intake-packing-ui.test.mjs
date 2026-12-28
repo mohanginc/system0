@@ -825,6 +825,43 @@ test('출고가 막힌 주문의 상태 바로 아래에 해당 주문의 사유
   assert.match(notices[2][0].textContent, /수취인과 기본 주소/);
 });
 
+test('출고 등록은 상자별 실제 수취인을 먼저 표시하고 합배송 상품별 수량과 주문번호를 구분한다', async () => {
+  const orders = [
+    { ...order(1, 2, 2), recipient: '원래 수취인' },
+    { ...order(2, 2, 2), cleanedName: '추가 커버' },
+    { ...order(3, 2, 0), provider: 'coupang', orderId: '쿠팡주문-33', availableQuantity: 2, recipient: '김가상' },
+  ];
+  const shipping = { recipient: '김가상', phone: '010-0000-1001', baseAddress: '서울 가상구 한길 1', detailedAddress: '301호', memo: '출입 안내 5678*' };
+  const boxes = [
+    { ...box(4, [1, 1], [2, 2]), shipping },
+    { ...box(5, [1, 1]), hasDeliveryOverride: true, shipping: {
+      recipient: '이실습', phone: '010-0000-2002', baseAddress: '서울 가상구 두길 2', detailedAddress: '302호' } },
+  ];
+  const listed = orders.map(item => ({ ...item, shipping: { ...shipping, phone: '010-0000-3003' } }));
+  let request;
+  const { get } = render(listed, boxes, { packingOrders: orders, version: 'current', fetch: async (url, options) => {
+    request = [url, JSON.parse(options.body)];
+    return { ok: false, json: async () => ({ error: '테스트 종료' }) };
+  } });
+  await get('open-dispatch').listeners.click();
+  const [combined, separate, single] = get('dispatch-choices').children;
+  const firstStrong = row => descendants(row, node => node.tagName === 'strong')[0].textContent;
+  assert.deepEqual([combined, separate, single].map(firstStrong), ['김가상', '이실습', '김가상']);
+  assert.match(combined.textContent, /010-0000-1001.*301호.*합배송.*분리배송.*상자 4 · 3개/);
+  assert.match(combined.textContent, /상품 1.*네이버.*test-order-1.*1개.*추가 커버.*test-order-2.*2개/);
+  assert.match(separate.textContent, /010-0000-2002.*서울 가상구 두길 2 302호.*분리배송/);
+  assert.doesNotMatch(separate.textContent, /원래 수취인|한길 1/);
+  assert.match(single.textContent, /010-0000-3003.*서울 가상구 한길 1.*상품 3.*쿠팡.*쿠팡주문-33.*2개/);
+  assert.doesNotMatch(get('dispatch-choices').textContent, /5678|test-order-3/);
+  assert.equal(get('dispatch-selected').textContent, '선택 3상자 · 상품 6개');
+  const [check] = descendants(combined, node => node.type === 'checkbox');
+  check.checked = false;
+  check.listeners.change();
+  assert.equal(get('dispatch-selected').textContent, '선택 2상자 · 상품 3개');
+  await get('confirm-dispatch').listeners.click();
+  assert.deepEqual(request, ['/api/order-intake/dispatch', { expectedVersion: 'current', boxIds: [5], orderItemIds: [3] }]);
+});
+
 test('검색에서 일부만 보이는 상자와 숨겨진 주문은 출고 선택에서 제외한다', () => {
   const first = { ...order(1, 2, 1), availableQuantity: 1 };
   const second = { ...order(2, 1, 1), availableQuantity: 0 };

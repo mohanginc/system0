@@ -52,6 +52,22 @@ test('최초 관리자 설정, 로그아웃과 재로그인, 직원 생성 및 �
   await signIn(admin, 'test.owner', ownerPassword, '/shipping-board.html?date=2026-12-01');
 
   await admin.goto(base + '/accounts.html');
+  const owner = admin.locator('#account-rows tr').filter({ hasText: '가상 관리자' });
+  for (const [discordId, label] of [['222222222222222222', '가상 담당자 A'], ['333333333333333333', '가상 담당자 B']]) {
+    await owner.locator('input[name=discordId]').fill(discordId);
+    await owner.locator('input[name=label]').fill(label);
+    await owner.locator('.discord-form button').click();
+    await owner.locator('.discord-links li').filter({ hasText: label }).waitFor();
+  }
+  await admin.setViewportSize({ width: 390, height: 844 });
+  await admin.reload();
+  await owner.locator('.discord-links li').nth(1).waitFor();
+  assert.ok(await admin.evaluate(() => document.body.scrollWidth <= window.innerWidth));
+  admin.once('dialog', dialog => dialog.accept());
+  await owner.locator('.discord-links button').first().click();
+  await owner.locator('.discord-links li').filter({ hasText: '가상 담당자 A' }).waitFor({ state: 'detached' });
+  assert.match(await owner.locator('.discord-links').innerText(), /333333333333333333 · 가상 담당자 B/);
+  await admin.setViewportSize({ width: 1280, height: 800 });
   await admin.locator('#new-account').click();
   const form = admin.locator('#account-form');
   await form.locator('#account-name').fill('가상 직원');

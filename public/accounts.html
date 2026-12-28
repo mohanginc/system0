@@ -29,14 +29,17 @@
         </table>
       </div>
     </section>
+    <datalist id="discord-ids"></datalist>
     <template id="account-row">
       <tr>
         <td><strong></strong><small></small></td>
         <td></td>
         <td><span class="account-status"></span></td>
         <td>
-          <form class="discord-form" method="post">
-            <input type="text" inputmode="numeric" pattern="[0-9]{17,20}" title="숫자 17~20자리" placeholder="연결 안 됨" autocomplete="off">
+          <ul class="discord-links"></ul>
+          <form class="discord-form" method="post" autocomplete="off">
+            <input name="discordId" list="discord-ids" inputmode="numeric" pattern="[0-9]{17,20}" title="숫자 17~20자리" placeholder="사용자 ID (17~20자리)" required>
+            <input name="label" maxlength="50" placeholder="표시명 (선택)">
             <button type="submit" disabled>연결</button>
           </form>
         </td>
@@ -57,7 +60,7 @@
         <label for="account-confirm">비밀번호 확인</label>
         <input id="account-confirm" type="password" autocomplete="new-password" required>
         <label for="account-discord">디스코드 사용자 ID (선택)</label>
-        <input id="account-discord" name="discordId" inputmode="numeric" pattern="[0-9]{17,20}" title="숫자 17~20자리" placeholder="숫자 17~20자리">
+        <input id="account-discord" name="discordId" list="discord-ids" inputmode="numeric" pattern="[0-9]{17,20}" title="숫자 17~20자리" placeholder="숫자 17~20자리">
         <p id="account-error" role="alert" hidden></p>
         <div class="account-actions">
           <button type="button" id="cancel-account">취소</button>

@@ -30,16 +30,31 @@
     status.textContent = user.active ? '사용 중' : '중지됨';
     status.classList.toggle('inactive', !user.active);
 
-    const form = row.querySelector('form'), input = form.querySelector('input'), save = form.querySelector('button');
-    const previous = user.discordId || '';
-    input.value = previous;
-    input.setAttribute('aria-label', `${user.name}(${user.username}) 디스코드 사용자 ID`);
-    function refreshSave() {
-      save.disabled = input.value === previous;
-      save.textContent = !previous ? '연결' : input.value ? '저장' : '연결 해제';
+    const account = `${user.name}(${user.username})`;
+    const links = row.querySelector('.discord-links');
+    for (const { discordId, label } of user.discordLinks) {
+      const item = document.createElement('li'), identity = document.createElement('span');
+      identity.textContent = label ? `${discordId} · ${label}` : discordId;
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.textContent = '해제';
+      remove.setAttribute('aria-label', `${account} 디스코드 ${identity.textContent} 연결 해제`);
+      remove.addEventListener('click', () => {
+        if (confirm(`${account}에서 디스코드 ${identity.textContent} 연결을 해제할까요?`)) {
+          update({ removeDiscord: discordId }, '디스코드 연결을 해제했습니다.');
+        }
+      });
+      item.append(identity, remove);
+      links.append(item);
     }
-    refreshSave();
-    input.addEventListener('input', refreshSave);
+    const form = row.querySelector('.discord-form'), save = form.querySelector('button');
+    const { discordId, label } = form.elements;
+    discordId.setAttribute('aria-label', `${account} 디스코드 사용자 ID`);
+    label.setAttribute('aria-label', `${account} 디스코드 표시명 (선택)`);
+    function refreshSave() {
+      save.disabled = !discordId.value;
+    }
+    discordId.addEventListener('input', refreshSave);
 
     async function update(change, resultText) {
       const controls = row.querySelectorAll('button, input');
@@ -58,9 +73,7 @@
     form.addEventListener('submit', event => {
       event.preventDefault();
       if (save.disabled) return;
-      const discordId = input.value;
-      if (previous && !confirm(`${user.name}(${user.username})의 디스코드 연결을 ${discordId ? '변경' : '해제'}할까요?`)) return;
-      update({ discordId }, discordId ? '디스코드 계정을 연결했습니다.' : '디스코드 연결을 해제했습니다.');
+      update({ addDiscord: { discordId: discordId.value, label: label.value.trim() } }, '디스코드 계정을 연결했습니다.');
     });
     if (user.role === 'staff') {
       const button = document.createElement('button');
@@ -113,6 +126,7 @@
 
   request().then(data => {
     currentUserId = data.currentUserId;
+    for (const id of data.discordUserIds) $('discord-ids').append(new Option(id, id));
     data.users.forEach(addRow);
     $('new-account').disabled = false;
   }).catch(error => message(error.message, true));

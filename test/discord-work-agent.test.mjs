@@ -454,6 +454,36 @@ test('봇은 지정 작업일에 넣고 수취인으로 저장 주문을 찾은 
   assert.ok(!JSON.stringify(session.modelRequests).includes(formerAddress));
 });
 
+test('봇에서 보류된 네이버 배송지를 재조회해도 출입 안내는 노출하거나 자동 승인하지 않는다', async t => {
+  const workDate = '2026-12-14', productOrderId = '202612140100000013';
+  const item = { productOrderId, orderId: '202612140100000014', productName: original[1][0], optionName: original[1][1],
+    quantity: 1, status: 'PAYED', placeOrderStatus: 'NOT_YET' };
+  let calls = 0;
+  const session = await boot(t, { naver: {
+    listNewOrders: async () => ({ orders: [item] }),
+    confirmProductOrders: async ids => ({ confirmedIds: ids, addressChangedIds: ids }),
+    queryProductOrders: async () => ++calls === 1 ? [] : [{ ...item, placeOrderStatus: 'OK',
+      sourcePayload: { productOrder: { shippingAddress: { name: '가상 수취인', tel1: '010-0000-1111',
+        baseAddress: '서울 가상구 배송로 123', detailedAddress: '2층 (출입 안내 5678*)' } } } }],
+  } });
+  await session.web('/api/order-intake/collect', json('POST', { workDate }));
+  await session.run(`${productOrderId} 네이버 최신 배송지를 다시 조회해 줘`, [
+    tool('read_order_management', { workDate, recipient: null, orderNumber: productOrderId, offset: 0 }),
+    found => {
+      assert.equal(found.rows[0].naverAddressRefreshPending, true);
+      return tool('refresh_naver_delivery', { rowId: found.rows[0].id });
+    },
+    result => {
+      assert.equal(result.doorEntryConfirmable, true);
+      assert.doesNotMatch(JSON.stringify(result), /5678|배송로/);
+      return '웹에서 확인해 주세요.';
+    },
+  ]);
+  assert.equal(calls, 2);
+  const { orders } = await (await session.web('/api/order-intake/packing')).json();
+  assert.equal(orders[0].destinationReady, false);
+});
+
 test('봇은 직원이 확인한 주문의 출입 안내만 배송 메모로 옮긴다', async t => {
   const workDate = '2026-12-14', productOrderId = '202612140100000013';
   const baseAddress = '서울 가상구 주소검증로 31', entrance = '공동현관 비밀번호 1234*';

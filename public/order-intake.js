@@ -19,7 +19,7 @@ const deliveryFields = {
 let busy = false, editedName = null, barcodeOrder = null, editedDelivery = null, ordersData = null, activeSearch = '', dispatchNavigation = false;
 let pendingNaverFile = null, manualOrder = null, manualSubmission = null;
 let statusInspection = null;
-const editor = createPackingEditor({ api, isBusy: () => busy, setBusy, message, renderOrders, reloadOrders: () => loadOrders(),
+const editor = createPackingEditor({ api, providerNames, isBusy: () => busy, setBusy, message, renderOrders, reloadOrders: () => loadOrders(),
   getOrders: () => ordersData ? [...new Set(orderListEntries(ordersData).map(({ order }) => order))] : [],
   onPlanDelivery: (order, box) => openDelivery(order, box),
   onExcludedDelivery: (order, box, addressReview) => openDelivery(order, box, {
@@ -79,7 +79,7 @@ function orderStatus(order) {
   if (order.state === 'closed') return ['판매채널 처리 완료', 'closed'];
   if (order.exchangeAwaitingReturn) return ['회수 확인 후 발송', 'attention'];
   if (order.dispatchHeld) return ['system0 출고 보류', 'attention'];
-  if (order.naverAddressRefreshPending) return ['배송지 확인 필요', 'attention'];
+  if (order.naverAddressRefreshPending || order.doorEntrySuggestion) return ['배송지 확인 필요', 'attention'];
   if (order.state === 'hold') return ['판매채널 보류', 'attention'];
   if (order.state === 'unverified') return ['주문 상태 미확인', 'attention'];
   if (order.namingStatus === 'pending') return ['상품명 미정리', 'pending'];
@@ -204,7 +204,8 @@ function saveManualTracking(event) {
 
 function dispatchBlockReason(order, box, destinationReady) {
   if (order.canceled || order.manuallyCanceled || order.state === 'closed' || order.dispatchHeld || order.exchangeAwaitingReturn) return '';
-  if (order.naverAddressRefreshPending) return '네이버에서 변경된 배송지를 아직 확인하지 못했습니다. 주문을 다시 가져오면 재조회합니다.';
+  if (order.naverAddressRefreshPending) return '네이버에서 변경된 배송지를 아직 확인하지 못했습니다. ‘최신 배송지 확인’을 눌러 주세요.';
+  if (order.doorEntrySuggestion) return '상세주소의 별표가 출입 안내인지 확인해 주세요.';
   if (order.state === 'unverified') return '판매채널의 최신 주문 상태를 확인하지 못했습니다.';
   if (order.state === 'hold' && order.giftReceivingStatus === 'WAIT_FOR_RECEIVING') return '선물 수령인이 배송지를 입력하기 전입니다.';
   if (order.state === 'hold') return '판매채널의 주문 상태와 송장·취소·교환·반품 내역을 확인해 주세요.';
@@ -557,7 +558,11 @@ function renderOrders() {
     if (registered && !dispatched && reviewHere) status.append(element('small', `등록 ${count(order.registeredQuantity)}개 · 남음 ${count(order.quantity)}개`));
     if (!dispatched && order.namingNote) status.append(element('small', order.namingNote));
     const actions = [];
-    if (canReview && order.canEditDelivery) actions.push({ label: split || box?.canEditDelivery ? '주문 배송 정보' : '배송 정보', run: openDelivery });
+    if (canReview && order.canEditDelivery) {
+      const deliveryLabel = order.naverAddressRefreshPending ? '최신 배송지 확인' : order.doorEntrySuggestion ? '배송지 확인'
+        : split || box?.canEditDelivery ? '주문 배송 정보' : '배송 정보';
+      actions.push({ label: deliveryLabel, run: openDelivery });
+    }
     if (canReview) actions.push({ label: '바코드 연결', run: openBarcode });
     if (orderActionHere && order.canManuallyCancel) actions.push({ label: order.manuallyCanceled ? '취소 되돌리기' : '수동 취소', run: saveCancellation });
     if (orderActionHere && order.reviewVersion != null) actions.push({ label: '삭제', run: deleteOrder, danger: true });
@@ -944,7 +949,29 @@ async function saveBarcode(event) {
   finally { setBusy(false); }
 }
 
+async function refreshPendingDelivery(order) {
+  if (!canUpdateOrders()) return;
+  setBusy(true);
+  message('');
+  let current;
+  try {
+    const { order: updated } = await api(`/api/order-intake/orders/${order.id}/delivery/refresh`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ expected: order.reviewVersion }),
+    });
+    const error = await refreshAfterWrite();
+    if (error) return message(error, true);
+    if (!updated || updated.state !== 'pending' || !updated.canEditDelivery) {
+      return message('네이버 조회 결과 이 주문은 출고 대기 상태가 아닙니다. 주문 상태를 확인해 주세요.', true);
+    }
+    current = updated;
+  } catch (error) { message(error.message, true); }
+  finally { setBusy(false); }
+  if (current) openDelivery(current);
+}
+
 function openDelivery(order, box = null, { fromDispatchExclusion = false, addressReview } = {}) {
+  if (order.naverAddressRefreshPending) return refreshPendingDelivery(order);
   const editingBox = box?.canEditDelivery ? box : null;
   const canEdit = box ? Boolean(editingBox || (addressReview && !box.hasDeliveryOverride && order.canEditDelivery))
     : order.canEditDelivery;
@@ -961,9 +988,10 @@ function openDelivery(order, box = null, { fromDispatchExclusion = false, addres
   $('confirm-dispatch-address').hidden = !addressReview;
   $('save-delivery').hidden = !canEdit;
   const suggestion = !addressReview && !box && order.doorEntrySuggestion;
+  if (suggestion) $('delivery-title').textContent = '배송지 확인';
   $('delivery-entry-preview').hidden = !suggestion;
   $('delivery-entry-preview').textContent = suggestion
-    ? `확인할 상세 주소는 ‘${suggestion.detailedAddress}’입니다. 나머지 출입 안내는 배송 메모에 보존합니다.` : '';
+    ? `별표가 출입 안내에 쓰인 것이 맞는지 확인해 주세요. 확인하면 상세주소에 ‘${suggestion.detailedAddress}’만 남기고 출입 안내는 배송 메모로 옮깁니다.` : '';
   $('confirm-door-entry').hidden = !suggestion;
   for (const [field, id] of Object.entries(deliveryFields)) {
     $(id).value = shipping?.[field] || '';
@@ -1050,7 +1078,8 @@ async function saveDelivery(event, { confirmDoorEntry = false } = {}) {
     }
     const error = await refreshAfterWrite(search.toString());
     $('order-delivery').close();
-    const result = '주문 변경을 저장했습니다.' + (addressReview && !error ? ' 출고 등록할 때 주소를 다시 확인합니다.' : '');
+    const result = confirmDoorEntry ? '배송지를 확인하고 출입 안내를 배송 메모로 옮겼습니다.'
+      : '주문 변경을 저장했습니다.' + (addressReview && !error ? ' 출고 등록할 때 주소를 다시 확인합니다.' : '');
     message([result, error].filter(Boolean).join(' '), Boolean(error));
   } catch (error) { $('delivery-error').textContent = error.message; $('delivery-error').hidden = false; }
   finally { setBusy(false); }

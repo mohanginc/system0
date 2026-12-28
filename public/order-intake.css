@@ -113,8 +113,9 @@
 .intake-name-controls { display: flex; flex-wrap: wrap; gap: 4px; }
 .intake-table .intake-name-error { margin: 0; color: #8c293e; font-size: 11px; }
 .intake-table .box-allocation { color: var(--navy); font-weight: 600; word-break: keep-all; }
-.intake-table .pack-kind { display: block; width: fit-content; margin-bottom: 4px; padding: 2px 6px; border-radius: 4px; background: rgb(12 21 52 / 8%); color: var(--navy); font-size: 11px; font-weight: 700; line-height: 1.4; }
-.intake-table .pack-kind-split { background: rgb(232 77 133 / 15%); }
+:is(.intake-table, .dispatch-choice) .pack-kind { display: block; width: fit-content; padding: 2px 6px; border-radius: 4px; background: rgb(12 21 52 / 8%); color: var(--navy); font-size: 11px; font-weight: 700; line-height: 1.4; }
+.intake-table .pack-kind { margin-bottom: 4px; }
+:is(.intake-table, .dispatch-choice) .pack-kind-split { background: rgb(232 77 133 / 15%); }
 .intake-table .destination-attention { color: #8c293e; }
 .intake-statuses { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
 .intake-table .status { white-space: normal; word-break: keep-all; padding: 4px 8px; }

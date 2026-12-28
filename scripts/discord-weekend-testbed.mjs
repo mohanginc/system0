@@ -114,15 +114,15 @@ const naver = {
   confirmProductOrders: async ids => ({ confirmedIds: ids }),
   queryProductOrders: async ids => ids.map(id => remote.get(id)).filter(Boolean),
 };
-const client = { responses: { create: async request => {
+const fixtureClient = { responses: { create: async request => {
   const task = request.text?.format?.name;
   if (task === 'product_names') return { output_text: JSON.stringify({ items: JSON.parse(request.input).map(({ id, originalName }) =>
     ({ id, cleanedName: originalName, needsAttention: false, note: '' })) }) };
   if (task === 'invoice_addresses') return { output_text: JSON.stringify({ items: JSON.parse(request.input).map(({ id }) =>
     ({ id, verdict: 'uncertain' })) }) };
-  if (!liveModel) throw new Error('자연어 실습을 실행하려면 --model-env로 OpenAI 모델 설정을 지정해 주세요.');
-  return liveModel.responses.create(request);
+  throw new Error('자연어 실습을 실행하려면 --model-env로 OpenAI 모델 설정을 지정해 주세요.');
 } } };
+const client = purpose => purpose === 'discord_requests' && liveModel ? liveModel : fixtureClient;
 const server = createServer();
 server.listen(port, '127.0.0.1');
 await once(server, 'listening');

@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { createAccounts } from '../lib/accounts.mjs';
+import { createDiscordHandler } from '../lib/discord-bot.mjs';
 import { createApp } from '../server.mjs';
 
 const guild = '111111111111111111', common = '222222222222222222', privateRoom = '333333333333333333';
@@ -9,10 +11,12 @@ const secret = () => randomBytes(24).toString('base64url');
 const credentials = () => ({ name: '가상 운영자', username: 'test.account', password: secret() });
 const cookieOf = result => result.headers.get('set-cookie').split(';')[0];
 
-async function boot(t) {
+async function boot(t, modelClient) {
   const key = secret(), token = secret(), owner = credentials();
+  const discordConfig = { secret: key, guildId: guild, channelIds: [common, privateRoom], adminChannelId: privateRoom,
+    userIds: [adminId, staffId], plainMessageChannelIds: [common] };
   const app = createApp({ databasePath: ':memory:', adminSetupToken: token, publicOrigin: '', naver: {}, apiKey: '',
-    discordConfig: { secret: key, guildId: guild, channelIds: [common, privateRoom], adminChannelId: privateRoom, userIds: [adminId, staffId] } });
+    client: modelClient, discordConfig });
   const server = await new Promise(resolve => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
   const db = app.locals.db;
   t.after(async () => {
@@ -31,8 +35,92 @@ async function boot(t) {
   const guest = client();
   const setup = () => guest('/api/auth/setup', 200, { ...owner, token });
   const login = async user => client(cookieOf(await guest('/api/auth/login', 200, user)));
-  return { db, client, guest, discord, owner, setup, login, token };
+  return { db, client, guest, discord, owner, setup, login, token, config: { ...discordConfig, baseUrl: base, publicOrigin: base } };
 }
+
+test('기존 ID를 보존하고 두 번째 ID를 별도로 연결한다. 중복과 타 계정 해제를 막고 재시작해도 해제를 유지한다', async t => {
+  const { db, client, setup, discord } = await boot(t);
+  const admin = client(cookieOf(await setup()));
+  db.prepare('UPDATE staff_accounts SET discord_id=? WHERE id=1').run(adminId);
+  const restart = () => createAccounts(db, { databasePath: ':memory:' });
+  restart();
+  await discord(adminId, common)('/api/order-intake', 200);
+  await discord(staffId, common)('/api/order-intake', 403);
+  const add = { addDiscord: { discordId: staffId, label: '담당자' } };
+  await admin('/api/accounts/1', 200, add, 'PATCH');
+  await admin('/api/accounts/1', 409, add, 'PATCH');
+  await admin('/api/accounts/1', 409, { discordId: '' }, 'PATCH');
+  await admin('/api/accounts/1', 400, { addDiscord: { discordId: Number(staffId) } }, 'PATCH');
+  await admin('/api/accounts', 201, { ...credentials(), username: 'another' });
+  await admin('/api/accounts/2', 409, add, 'PATCH');
+  await admin('/api/accounts/2', 409, { removeDiscord: adminId }, 'PATCH');
+  const list = await (await admin('/api/accounts', 200)).json();
+  assert.deepEqual(list.users[0].discordLinks, [{ discordId: adminId, label: '' }, add.addDiscord]);
+  await admin('/api/accounts/1', 200, { removeDiscord: adminId }, 'PATCH');
+  restart();
+  await discord(adminId, common)('/api/order-intake', 403);
+  await discord(staffId, common)('/api/order-intake', 200);
+  await discord(staffId, privateRoom)('/api/order-intake', 200);
+});
+
+test('같은 관리자에 연결한 두 사용자도 공용 채널은 주문 전용이며 이력에는 각 요청자를 남긴다', async t => {
+  const { db, client, setup, discord } = await boot(t);
+  const admin = client(cookieOf(await setup()));
+  const read = '/api/order-intake?view=management&workDate=2026-12-01';
+  for (const discordId of [adminId, staffId]) {
+    await admin('/api/accounts/1', 200, { addDiscord: { discordId } }, 'PATCH');
+    const chat = discord(discordId, common);
+    await chat(read, 200);
+    await chat('/api/order-intake/packing', 200);
+    await chat('/api/invoices/meta', 200);
+    for (const path of ['/api/accounts', '/api/settlement', '/api/llm/usage', '/api/products/123/costs',
+      '/api/order-intake/exchanges/settlement']) await chat(path, 403);
+    for (const path of ['/api/products', '/api/products/aliases', '/api/order-intake/exchanges/1/movements',
+      '/api/auth/login']) await chat(path, 403, {});
+    await chat('/api/order-intake/exchanges/1/movements/1', 403, {}, 'PATCH');
+    await chat('/api/shipping/ready-stock', 403, {}, 'PUT');
+    await chat('/api/shipping/additional-production', 403, {}, 'PUT');
+  }
+  const rows = db.prepare("SELECT actor_id, staff_id FROM work_audit WHERE action='order.search' ORDER BY id").all();
+  assert.deepEqual(rows.map(row => [row.actor_id, row.staff_id]), [[adminId, '1'], [staffId, '1']]);
+  await admin('/api/settlement/coupang-commission', 200);
+  await discord(staffId, privateRoom)('/api/settlement/coupang-commission', 200);
+});
+
+test('공용 채널에서 주문과 정산을 함께 요청하면 웹과 같은 주문만 조회하고 정산 호출은 거절한다', async t => {
+  const requests = [], outputs = [];
+  const model = { responses: { create: async request => {
+    requests.push(request);
+    const results = request.input.filter(part => part.type === 'function_call_output');
+    if (results.length) outputs.push(JSON.parse(results.at(-1).output));
+    const name = results.length ? 'read_sales_settlement' : 'read_collected_orders';
+    return { output: [{ type: 'function_call', call_id: 'call_' + requests.length, name,
+      arguments: JSON.stringify(results.length ? { startDate: '2026-12-01', endDate: '2026-12-01' } : { offset: 0, query: null }) }] };
+  } } };
+  const { client, setup, config } = await boot(t, model);
+  const admin = client(cookieOf(await setup()));
+  await admin('/api/accounts/1', 200, { addDiscord: { discordId: adminId } }, 'PATCH');
+  await admin('/api/order-intake/manual', 200, { requestId: randomUUID(), workDate: '2026-12-01',
+    shipping: { recipient: '가상 고객', phone: '010-0000-0000', baseAddress: '서울 가상구 테스트로 1' },
+    product: { name: '가상 선물', quantity: 2 }, paymentAmount: 10000 });
+  const web = await (await admin('/api/order-intake', 200)).json();
+  const routes = [];
+  const bot = createDiscordHandler({ config, fetcher(url, options) {
+    routes.push(new URL(url).pathname);
+    return fetch(url, options);
+  } });
+  const reply = await bot({ id: '666666666666666666', botMessageId: '777777777777777777', kind: 'message',
+    guildId: guild, channelId: common, userId: adminId, text: '출고 대기 건수와 수량, 판매 정산을 함께 알려줘.' });
+  assert.equal(outputs[0]?.matchingRows, web.orders.length);
+  assert.equal(outputs[0].preparationQuantity, 2);
+  const names = requests[0].tools.map(item => item.name);
+  assert.ok(names.includes('read_order_packing') && names.includes('get_logen_export'));
+  for (const name of ['read_sales_settlement', 'get_ai_usage', 'record_exchange_movement', 'add_product_cost',
+    'set_shipping_additional_production']) assert.ok(!names.includes(name));
+  assert.ok(!routes.includes('/api/settlement'));
+  assert.match(reply.content, /상품주문 1건 · 수량 2개/);
+  assert.match(reply.content, /주문 관련 업무/);
+});
 
 test('관리자와 직원의 가입 및 비밀번호 변경은 11자를 거부하고 12자는 허용한다', async t => {
   const { owner, guest, client, token, login } = await boot(t);

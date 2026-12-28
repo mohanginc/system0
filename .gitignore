@@ -25,6 +25,7 @@ node_modules/
 *.sqlite
 *.sqlite-*
 *.sqlite.partial
+*.llm-prompts/
 .system0-convert-*/
 *.setup-code.txt
 *.db

@@ -10,6 +10,7 @@ import { readDatabaseKey } from './lib/database-key.mjs';
 import { openDatabase, batchDetail, listBatches, deleteBatch, deleteRows } from './lib/database.mjs';
 import { importFiles, exportDownload } from './lib/excel.mjs';
 import { normalizeBatch, reviseRows } from './lib/naming.mjs';
+import { promptRequestContext, scheduledPromptContext, prunePromptLogs, promptLogView } from './lib/llm-prompt-log.mjs';
 import { listLlmPurposes, llmUsage } from './lib/llm.mjs';
 import { shippingBoard, shippingDates, shippingDayRange, listDispatchBoxes, dispatchCarryoverBoxIds,
   setShippingReadyStock, setShippingAdditionalProduction } from './lib/shipping.mjs';
@@ -23,7 +24,7 @@ import { createNaverDispatchSchedule } from './lib/naver-dispatch-schedule.mjs';
 import { previewShippingBoard } from './lib/shipping-preview.mjs';
 import { salesSettlement, coupangCommissionRate, setCoupangCommissionRate } from './lib/settlement.mjs';
 import { productCatalog, addProduct, linkProductName, productCostHistory, addProductCost, setProductShippingFee } from './lib/products.mjs';
-import { getOrderIntake, getOrderManagement, orderManagementDateRange, collectOrderIntake, normalizeOrderIntake, reviseOrderIntake, reviseOrderDelivery,
+import { getOrderIntake, getOrderManagement, orderManagementDateRange, collectOrderIntake, normalizeOrderIntake, reviseOrderIntake, reviseOrderDelivery, refreshNaverDelivery,
   reviseManualCancellation, deleteIntakeOrder, importCoupangOrders, importNaverOrderFile, createManualOrder } from './lib/order-intake.mjs';
 import { getOrderPacking, reviseOrderPacking, reviseBoxDelivery, checkDispatchSelectionAddresses, confirmDispatchSelectionAddress,
   registerOrderDispatch, revertOrderDispatch } from './lib/order-packing.mjs';
@@ -119,6 +120,7 @@ export function createApp({ databaseKey, databasePath = process.env.DATABASE_PAT
   const identity = isolatedTest ? { resolveWebActor, resolveStaffId }
     : installLogin(app, db, { databasePath, adminSetupToken, publicOrigin, discordConfig, publicRoot });
   if (isolatedTest) app.get('/api/auth/me', (_req, res) => res.json({ user: null }));
+  app.use(promptRequestContext);
   const audit = createWorkAudit(db, { discordConfig, ...identity });
   app.use('/api/discord', (request, response, next) => {
     if (!discordConfig) return response.status(404).json({ error: '지원하지 않는 API입니다.' });
@@ -146,7 +148,8 @@ export function createApp({ databaseKey, databasePath = process.env.DATABASE_PAT
   app.post('/api/discord/conversation/load', (request, response) => response.json(loadDiscordConversation(db, request.body)));
   app.post('/api/discord/conversation/save', (request, response) => response.json(saveDiscordConversation(db, request.body)));
   app.post('/api/discord/interpret', async (request, response) => response.json(await interpretDiscordRequest(db, request.body, ai, model)));
-  app.post('/api/discord/agent-step', async (request, response) => response.json(await discordAgentStep(db, request.body, ai, model)));
+  app.post('/api/discord/agent-step', async (request, response) =>
+    response.json(await discordAgentStep(db, request.body, ai, model, request.discordOrdersOnly)));
   const work = (method, route, action, ...handlers) => {
     const options = typeof handlers[0] === 'function' ? {} : handlers.shift();
     app[method](route, audit.start(action, options), ...(method === 'get' ? [] : [jsonBody]), ...handlers);
@@ -610,7 +613,7 @@ export function createApp({ databaseKey, databasePath = process.env.DATABASE_PAT
     try { app.locals.runInvoiceUnpackedExpiry(); }
     catch { console.error('송장 입력 미포장 상태를 자동 해제하지 못했습니다.'); }
     if (naverCheck) return;
-    naverCheck = app.locals.runNaverDispatchSchedule()
+    naverCheck = scheduledPromptContext('naver-dispatch-check', app.locals.runNaverDispatchSchedule)
       .then(result => { if (result) console.log('네이버 출고 자동 확인 ' + JSON.stringify(result)); })
       .catch(() => { console.error('네이버 출고 자동 확인을 마치지 못했습니다.'); })
       .finally(() => { naverCheck = null; });
@@ -926,6 +929,13 @@ export function createApp({ databaseKey, databasePath = process.env.DATABASE_PAT
       else throw error;
     }
   });
+  work('post', '/api/order-intake/orders/:id/delivery/refresh', 'order.delivery.refresh', orderStatusRequest(async (request, response) => {
+    const id = idFrom(request);
+    audit.scope(request, { orderItemIds: [id] });
+    const order = await refreshNaverDelivery(db, naver, id, request.body?.expected);
+    audit.scope(request, { committed: true });
+    response.json({ order });
+  }));
   work('patch', '/api/order-intake/orders/:id/delivery', 'order.delivery.edit', (request, response) => {
     if (intakeRunning) return response.status(409).json({ error: '주문 수집·상품명 정리가 진행 중입니다.' });
     if (request.body?.confirmDoorEntry === true) audit.scope(request, { details: { confirmedDoorEntry: true } });
@@ -968,6 +978,27 @@ export function createApp({ databaseKey, databasePath = process.env.DATABASE_PAT
     }));
   }));
 
+  // Prompt text is available only to an authenticated web administrator, even on a private Discord channel.
+  app.use('/api/llm/prompts', (request, response, next) => {
+    response.set('Cache-Control', 'no-store');
+    if (request.user?.role !== 'admin' || request.discordScope) {
+      return response.status(403).json({ error: '웹 관리자 계정으로 로그인해 주세요.' });
+    }
+    next();
+  });
+  const viewPrompts = async (request, response) => {
+    const { date } = request.query, { attemptId } = request.params;
+    try {
+      const result = await promptLogView(db, date, attemptId);
+      if (attemptId) audit.scope(request, { details: { date, attemptId, callId: result.record.callId } });
+      response.json(result);
+    } catch (error) {
+      if ([400, 404].includes(error.status)) return response.status(error.status).json({ error: error.message });
+      response.status(500).json({ error: '프롬프트 로그를 읽지 못했습니다. 파일과 암호화 설정을 확인해 주세요.' });
+    }
+  };
+  app.get('/api/llm/prompts', viewPrompts);
+  work('get', '/api/llm/prompts/:attemptId', 'llm.prompt.view', viewPrompts);
   app.get('/api/llm/purposes', (_request, response) => response.json(listLlmPurposes(db)));
   app.get('/api/llm/usage', (request, response) => response.json(llmUsage(db, request.query.from, request.query.to, request.query.purpose)));
   app.get('/api/batches', (request, response) => response.json({ batches: listBatches(db, request.query.date).map(batch => ({ ...batch, running: running.has(batch.id) })) }));
@@ -1043,14 +1074,16 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   const port = Number(process.env.PORT || 3000);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('PORT는 1~65535 사이여야 합니다.');
   const app = await createConfiguredApp();
+  if (!process.env.SYSTEM0_KMS_KEY) console.warn('system0 DB 암호화가 꺼져 있어 LLM 프롬프트 파일은 기록하지 않습니다.');
   const server = app.listen(port, '127.0.0.1', () => {
     console.log(`system0: http://127.0.0.1:${port}`);
     app.locals.startNaverDispatchSchedule();
   });
-  const cleanupTimer = app.locals.pruneDiscordConversations ? setInterval(() => {
-    try { app.locals.pruneDiscordConversations(); }
+  const cleanupTimer = setInterval(() => {
+    prunePromptLogs(app.locals.db);
+    try { app.locals.pruneDiscordConversations?.(); }
     catch { console.error('만료된 디스코드 대화를 정리하지 못했습니다.'); }
-  }, 60 * 60 * 1000).unref() : null;
+  }, 60 * 60 * 1000).unref();
   server.on('error', error => {
     console.error(error.code === 'EADDRINUSE' ? `포트 ${port}를 이미 사용 중입니다. PORT 값을 바꿔 주세요.` : '서버를 시작하지 못했습니다.');
     clearInterval(cleanupTimer);

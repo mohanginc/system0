@@ -99,13 +99,21 @@ async function loadUsage() {
 }
 $('usage-form').addEventListener('submit', event => { event.preventDefault(); loadUsage(); });
 $('show-more-records').addEventListener('click', () => { recordLimit += 50; showRecords(); });
+const usagePurposes = api('/api/llm/purposes');
 async function start() {
   const today = workDate(); $('date-from').value = `${today.slice(0, 7)}-01`; $('date-to').value = today;
   setBusy(true);
   try {
-    const data = await api('/api/llm/purposes'); trackingStartedAt = data.trackingStartedAt;
+    const data = await usagePurposes; trackingStartedAt = data.trackingStartedAt;
     for (const purpose of data.purposes) $('purpose').add(new Option(`${purpose.name}${purpose.active ? '' : ' (중지)'}`, purpose.code));
-    await loadUsage();
+    if (location.hash === '#prompts') {
+      const firstVisit = () => {
+        if (location.hash === '#prompts') return;
+        window.removeEventListener('hashchange', firstVisit);
+        loadUsage();
+      };
+      window.addEventListener('hashchange', firstVisit);
+    } else await loadUsage();
   } catch (error) { message(error.message, true); }
   finally { setBusy(false); }
 }

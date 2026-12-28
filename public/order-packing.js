@@ -91,7 +91,7 @@ function projectedPlan(packing, operations, orders) {
   return [...boxes.values()].sort((a, b) => planLabels.compare(anchor(a), anchor(b)) || planLabels.compare(a.displayNumber, b.displayNumber));
 }
 
-export function createPackingEditor({ api, isBusy, setBusy, message, renderOrders, reloadOrders, getOrders, onPlanDelivery, onExcludedDelivery, onDispatch }) {
+export function createPackingEditor({ api, providerNames, isBusy, setBusy, message, renderOrders, reloadOrders, getOrders, onPlanDelivery, onExcludedDelivery, onDispatch }) {
   let packing = null, draftBoxes = [], orderById = new Map(), remaining = new Map(), dispatchChoices = [];
   let addressReviewEnabled = false;
   let planMode = false, planOps = [], planBoxes = [], splitPlanBox = null, splitQuantities = [];
@@ -141,16 +141,11 @@ export function createPackingEditor({ api, isBusy, setBusy, message, renderOrder
     const planOrder = new Map(visiblePlanBoxes().map((box, index) => [box.id, index]));
     const afterPlan = planOrder.size;
     const boxes = packing.boxes.filter(box => !box.needsReview && !box.phoneIssue && boxInScope(box) && (includeAddressReview || !dispatchAddressReview(box)))
-      .sort((a, b) => (planOrder.get(a.id) ?? afterPlan) - (planOrder.get(b.id) ?? afterPlan)).map(box => ({
-      boxId: box.id, quantity: boxQuantity(box), title: boxTitle(box),
-      detail: [...box.items.map(item => `${productLabel(orderById.get(item.orderItemId))} ${count(item.quantity)}개`),
-        ...(box.hasDeliveryOverride ? [box.shipping.recipient, box.shipping.baseAddress, box.shipping.detailedAddress] : [])]
-        .filter(Boolean).join(' · '),
-    }));
+      .sort((a, b) => (planOrder.get(a.id) ?? afterPlan) - (planOrder.get(b.id) ?? afterPlan))
+      .map(box => ({ boxId: box.id, quantity: boxQuantity(box), box }));
     const units = packing.orders.filter(order => inScope(order.id) && order.state === 'pending' && order.destinationReady && !order.phoneIssue
       && order.availableQuantity > 0 && (includeAddressReview || !dispatchAddressReview(order)))
-      .map(order => ({ orderItemId: order.id, quantity: order.availableQuantity, title: productLabel(order),
-        detail: [order.recipient, orderNumber(order)].filter(Boolean).join(' · ') }));
+      .map(order => ({ orderItemId: order.id, quantity: order.availableQuantity }));
     return [...boxes, ...units];
   }
 
@@ -204,8 +199,10 @@ export function createPackingEditor({ api, isBusy, setBusy, message, renderOrder
       const row = element('li');
       row.append(element('strong', identity.join(' · ')), element('span', [...reasons].join(' ')));
       const blockedPhones = phoneErrorsByOrder.get(order.id) || [];
-      if (order.canEditDelivery && packedOrder && (!packedOrder.destinationReady || packedOrder.phoneIssue || blockedPhones.some(box => !box.hasDeliveryOverride))) {
-        const edit = element('button', order.doorEntrySuggestion ? '배송지 확인' : '배송 정보 수정');
+      if (order.canEditDelivery && (order.naverAddressRefreshPending || packedOrder
+        && (!packedOrder.destinationReady || packedOrder.phoneIssue || blockedPhones.some(box => !box.hasDeliveryOverride)))) {
+        const edit = element('button', order.naverAddressRefreshPending ? '최신 배송지 확인'
+          : order.doorEntrySuggestion ? '배송지 확인' : '배송 정보 수정');
         edit.type = 'button';
         edit.addEventListener('click', () => onExcludedDelivery(order));
         row.append(edit);
@@ -610,6 +607,7 @@ export function createPackingEditor({ api, isBusy, setBusy, message, renderOrder
 
   function closeDispatch() {
     $('dispatch-preview').hidden = true;
+    $('dispatch-selected').hidden = true;
     $('dispatch-actions').hidden = false;
     dispatchChoices = [];
   }
@@ -719,7 +717,8 @@ export function createPackingEditor({ api, isBusy, setBusy, message, renderOrder
 
   function renderDispatchCount() {
     const selected = dispatchChoices.filter(choice => choice.checked);
-    $('dispatch-selected').textContent = `${count(selected.length)}상자 · 상품 ${count(selected.reduce((sum, item) => sum + item.quantity, 0))}개`;
+    $('dispatch-selected').hidden = false;
+    $('dispatch-selected').textContent = `선택 ${count(selected.length)}상자 · 상품 ${count(selected.reduce((sum, item) => sum + item.quantity, 0))}개`;
     syncControls();
   }
 
@@ -728,6 +727,44 @@ export function createPackingEditor({ api, isBusy, setBusy, message, renderOrder
       expectedVersion: packing.version, boxIds: choices.flatMap(item => item.boxId ? [item.boxId] : []),
       orderItemIds: choices.flatMap(item => item.orderItemId ? [item.orderItemId] : []),
     }) };
+  }
+
+  function dispatchSummary(choice, listedOrders) {
+    const { box, quantity } = choice;
+    const items = box?.items ?? [choice];
+    const firstId = items[0].orderItemId;
+    const shipping = box?.shipping ?? listedOrders.get(firstId)?.shipping;
+    const recipient = shipping?.recipient || orderById.get(firstId)?.recipient || '수취인 미확인';
+    const delivery = element('span', undefined, 'dispatch-delivery');
+    const contact = element('span', undefined, 'intake-delivery-contact');
+    contact.append(element('strong', recipient));
+    if (shipping?.phone) contact.append(element('span', shipping.phone, 'intake-delivery-phone'));
+    delivery.append(contact);
+    const combined = items.length > 1;
+    const split = items.some(item => orderById.get(item.orderItemId)?.quantity > item.quantity
+      || listedOrders.get(item.orderItemId)?.registeredQuantity > 0);
+    const address = [shipping?.baseAddress, (split || box?.hasDeliveryOverride) && shipping?.detailedAddress].filter(Boolean).join(' ');
+    if (address) delivery.append(element('small', address, 'dispatch-address'));
+    if (box || split) {
+      const packingInfo = element('span', undefined, 'dispatch-packing');
+      if (combined) packingInfo.append(element('span', '합배송', 'pack-kind'));
+      if (split) packingInfo.append(element('span', '분리배송', 'pack-kind pack-kind-split'));
+      if (box) packingInfo.append(element('small', `${boxTitle(box)} · ${count(quantity)}개`));
+      delivery.append(packingInfo);
+    }
+
+    const products = element('span', undefined, 'dispatch-products');
+    for (const item of items) {
+      const order = orderById.get(item.orderItemId);
+      const line = element('span', undefined, 'dispatch-product');
+      const info = element('span');
+      const channel = providerNames[order.provider] || order.provider;
+      info.append(element('span', productLabel(order), 'dispatch-name'),
+        element('small', [channel, orderNumber(order)].filter(Boolean).join(' · '), 'dispatch-reference'));
+      line.append(info, element('strong', `${count(item.quantity)}개`, 'dispatch-quantity'));
+      products.append(line);
+    }
+    return [delivery, products];
   }
 
   async function openDispatch() {
@@ -748,15 +785,14 @@ export function createPackingEditor({ api, isBusy, setBusy, message, renderOrder
     }
     dispatchChoices = eligibleDispatch().map(item => ({ ...item, checked: true }));
     if (!dispatchChoices.length) return;
+    const listedOrders = new Map(getOrders().map(order => [order.id, order]));
     const fragment = document.createDocumentFragment();
     for (const item of dispatchChoices) {
       const row = element('li', undefined, 'dispatch-choice'), label = element('label');
       const check = element('input'); check.type = 'checkbox'; check.checked = true;
       check.addEventListener('change', () => { item.checked = check.checked; renderDispatchCount(); });
-      const summary = element('span', undefined, 'pack-box-body');
-      summary.append(element('strong', `${item.title} · ${count(item.quantity)}개`));
-      if (item.detail) summary.append(element('small', item.detail, 'pack-box-meta'));
-      label.append(check, summary); row.append(label); fragment.append(row);
+      label.append(check, ...dispatchSummary(item, listedOrders));
+      row.append(label); fragment.append(row);
     }
     $('dispatch-choices').replaceChildren(fragment);
     $('dispatch-actions').hidden = true; $('dispatch-preview').hidden = false;
