@@ -87,6 +87,7 @@ test('수동 주문의 바코드 상품과 임의 세트를 포장·출고하고
   assert.ok(snapshots[0].source_json.includes(shipping.memo));
 
   const naverItem = collected.find(item => item.productOrderId === naverOrder.productOrderId);
+  await read(`${intake}/orders/${naverItem.id}/manual`, json('PATCH', { expected: naverItem.reviewVersion, paymentAmount: 1 }), 404);
   const member = item => ({ orderItemId: item.id, quantity: 1 });
   const packing = () => read(packingPath);
   const packed = await read(packingPath, json('PATCH', { expectedVersion: (await packing()).version, removeBoxIds: [], boxes: [

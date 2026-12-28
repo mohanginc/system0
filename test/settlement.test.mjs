@@ -90,6 +90,53 @@ test('쿠팡 수수료율은 소수 둘째 자리까지 저장하고 0%와 미�
   assert.equal((await request(report)).coupangCommissionRate, null);
 });
 
+test('수동 주문 수정은 같은 작업일에 한 번만 집계하고 출고 뒤에는 금액만 정정한다', async t => {
+  const request = await start(t), barcode = '8809538930184';
+  await request('/api/products/' + barcode + '/costs', json({ unitCostKrw: 8000, effectiveDate: day }), 201);
+  const input = { requestId: randomUUID(), workDate: day, product: { name: '가상 세트', quantity: 1 }, paymentAmount: 16000, shipping };
+  const { order } = await request(intake + '/manual', json(input));
+  const edit = (prior, changes, status) => request(intake + '/orders/' + prior.id + '/manual',
+    json({ expected: prior.reviewVersion, ...changes }, 'PATCH'), status);
+  const list = async () => (await request(intake + '?view=management&workDate=' + day)).orders;
+  for (const paymentAmount of [-1, null, 1.5, '500']) await edit(order, { paymentAmount }, 400);
+  await edit(order, { workDate: '2026-12-02', paymentAmount: 999 }, 400);
+  await edit(order, { shipping: { phone: '잘못된 번호' }, paymentAmount: 999 }, 400);
+  await edit(order, { product: { quantity: 0 }, paymentAmount: 999 }, 400);
+  assert.equal((await list())[0].financial.paymentAmount, 16000);
+  const { order: revised } = await edit(order, { product: { barcode, quantity: 2 }, paymentAmount: 37000,
+    shipping: { recipient: '변경 수취인', detailedAddress: '201호', memo: '경비실' } });
+  assert.equal(revised.orderId, order.orderId);
+  assert.equal(revised.skuBarcode, barcode);
+  assert.equal(revised.shipping.phone, shipping.phone);
+  assert.equal(revised.shipping.memo, '경비실');
+  assert.equal(revised.financial.orderedQuantity, 2);
+  assert.equal((await request(intake + '/manual', json(input))).created, false);
+  await edit(order, { paymentAmount: 999 }, 409);
+  assert.partialDeepStrictEqual((await request(report)).channels.manual,
+    { orderCount: 1, quantity: 2, paymentAmount: 37000, productCost: 16000 });
+  const packing = () => request(intake + '/packing');
+  const packed = await request(intake + '/packing', json({ expectedVersion: (await packing()).version, removeBoxIds: [],
+    boxes: [{ items: [{ orderItemId: order.id, quantity: 2 }] }] }, 'PATCH'));
+  await edit(revised, { product: { quantity: 1 }, paymentAmount: 999 }, 409);
+  await edit(revised, { shipping: { baseAddress: '가상구 임시로 3' }, paymentAmount: 999 }, 409);
+  assert.equal((await packing()).version, packed.version);
+  await request(intake + '/dispatch', json({ expectedVersion: packed.version, boxIds: [packed.boxes[0].id], orderItemIds: [] }));
+  const [sent] = await list();
+  await edit(sent, { product: { name: '교체' }, paymentAmount: 999 }, 409);
+  await edit(sent, { shipping: { recipient: '다른 수취인' } }, 409);
+  assert.equal((await list())[0].financial.paymentAmount, 37000);
+  const { order: free } = await edit(sent, { paymentAmount: 0 });
+  assert.equal(free.registeredQuantity, 2);
+  assert.equal(free.skuBarcode, barcode);
+  assert.equal(free.shipping.detailedAddress, '201호');
+  assert.partialDeepStrictEqual((await request(report)).channels.manual,
+    { orderCount: 1, quantity: 2, paymentAmount: 0, expectedSettlementAmount: 0, productCost: 16000, boxCount: 1 });
+  await edit(free, { paymentAmount: 41000 });
+  assert.equal((await list()).length, 1);
+  assert.partialDeepStrictEqual((await request(report)).channels.manual,
+    { orderCount: 1, quantity: 2, paymentAmount: 41000, expectedSettlementAmount: 41000, boxCount: 1 });
+});
+
 test('수동 취소·복원, 합포장·분리포장, 교환과 출고 되돌리기에서 입금액·원가·상자 운임을 보존한다', async t => {
   const request = await start(t), standard = '8809538930184', lounge = '8809538930177';
   const addCost = (barcode, unitCostKrw, effectiveDate) => request('/api/products/' + barcode + '/costs', json({ unitCostKrw, effectiveDate }), 201);
@@ -101,6 +148,7 @@ test('수동 취소·복원, 합포장·분리포장, 교환과 출고 되돌리
   const first = await create(standard, 2, 40000), second = await create(lounge, 1, 30000);
   const cancelPath = intake + '/orders/' + second.id + '/cancellation';
   const canceled = await request(cancelPath, json({ expected: second.reviewVersion, canceled: true }, 'PATCH'));
+  await request(intake + '/orders/' + second.id + '/manual', json({ expected: canceled.order.reviewVersion, paymentAmount: 0 }, 'PATCH'), 409);
   const sales = async () => (await request(report)).channels.manual;
   assert.partialDeepStrictEqual(await sales(), { orderCount: 1, quantity: 2, paymentAmount: 40000, productCost: 16000, excludedCount: 1 });
   await request(cancelPath, json({ expected: canceled.order.reviewVersion, canceled: false }, 'PATCH'));
@@ -110,8 +158,9 @@ test('수동 취소·복원, 합포장·분리포장, 교환과 출고 되돌리
     boxes: [{ items: [member(first), member(second)] }, { items: [member(first)] }] }, 'PATCH'));
   const { dispatchBoxes } = await request(intake + '/dispatch', json({ expectedVersion: packed.version,
     boxIds: packed.boxes.map(box => box.id), orderItemIds: [] }));
-  await request(intake + '/exchanges', json({ requestId: randomUUID(), originalItemId: second.id, workDate: day,
+  const { exchange } = await request(intake + '/exchanges', json({ requestId: randomUUID(), originalItemId: second.id, workDate: day,
     product: { barcode: standard, quantity: 1 }, reason: '가상 교환', releaseMode: 'ship_first' }));
+  await request(intake + '/orders/' + exchange.orderItemId + '/manual', json({ expected: '0', paymentAmount: 900 }, 'PATCH'), 404);
   const { products } = await request(report);
   assert.partialDeepStrictEqual(products.find(item => item.barcode === standard), { quantity: 2, paymentAmount: 40000, productCost: 16000 });
   assert.partialDeepStrictEqual(await sales(), { orderCount: 2, quantity: 3, paymentAmount: 70000, salesAmount: 70000, expectedSettlementAmount: 70000,

@@ -21,6 +21,24 @@ function countsByOrder(boxes) {
 
 const productLabel = order => order?.cleanedName || order?.productName || '상품명 미정리';
 export const orderNumber = order => order.provider === 'coupang' ? order.orderId : order.productOrderId;
+
+export function appendManualPayment(target, order, onEdit) {
+  if (order?.provider !== 'manual' || order.exchangeId || order.sourceMethod === 'exchange_entry') return;
+  const amount = order.financial?.paymentAmount;
+  const editable = order.sourceMethod === 'manual_entry' && order.reviewVersion != null && !order.manuallyCanceled && order.state !== 'closed';
+  if (!Number.isSafeInteger(amount) && !editable) return;
+  const payment = element('div', '주문 입금액 ', 'intake-payment');
+  payment.append(element('strong', Number.isSafeInteger(amount) ? `${count(amount)}원` : '미입력'));
+  if (editable) {
+    const edit = element('button', order.registeredQuantity ? '입금액 수정' : '주문 수정', 'intake-name-edit');
+    edit.type = 'button';
+    edit.setAttribute('aria-label', `${orderNumber(order)} ${edit.textContent}`);
+    edit.addEventListener('click', () => onEdit(order));
+    payment.append(edit);
+  }
+  target.append(payment);
+}
+
 const boxQuantity = box => box.items.reduce((sum, item) => sum + item.quantity, 0);
 const planPreference = 'system0.packing-plan';
 const planLabels = new Intl.Collator('ko', { numeric: true });
@@ -94,7 +112,7 @@ function projectedPlan(packing, operations, orders) {
   return [...boxes.values()].sort((a, b) => planLabels.compare(anchor(a), anchor(b)) || planLabels.compare(a.displayNumber, b.displayNumber));
 }
 
-export function createPackingEditor({ api, providerNames, isBusy, isEditingName, setBusy, message, renderOrders, reloadOrders, getOrders, onPlanDelivery, onExcludedDelivery, onDispatch }) {
+export function createPackingEditor({ api, providerNames, isBusy, isEditingName, setBusy, message, renderOrders, reloadOrders, getOrders, onPlanDelivery, onExcludedDelivery, onManualEdit, onDispatch }) {
   let packing = null, draftBoxes = [], orderById = new Map(), remaining = new Map(), dispatchChoices = [];
   let addressReviewEnabled = false;
   let planMode = false, planOps = [], planBoxes = [], splitPlanBox = null, splitQuantities = [];
@@ -554,8 +572,8 @@ export function createPackingEditor({ api, providerNames, isBusy, isEditingName,
       return;
     }
     if (saved && !hasPlanEdits()) {
-      const grouped = saved.items.length > 1 || split;
-      if (grouped && (saved.displayNumber == null || saved.planOperation?.kind === 'seed' || entry?.canRelease)) {
+      const canUnpack = saved.items.length > 1 || split || orderById.get(orderId)?.provider === 'manual';
+      if (canUnpack && (saved.displayNumber == null || saved.planOperation?.kind === 'seed' || entry?.canRelease)) {
         actions.append(rowAction('포장 풀기', boxTitle(saved), () => {
           if (saved.hasDeliveryOverride && !window.confirm('포장을 풀면 이 상자에 따로 지정한 배송 정보도 해제됩니다. 계속할까요?')) return;
           if (editInList()) toggleRelease(saved.id);
@@ -660,6 +678,7 @@ export function createPackingEditor({ api, providerNames, isBusy, isEditingName,
     $('packing-plan-empty').hidden = Boolean(boxes.length);
     const fragment = document.createDocumentFragment();
     const shownLearning = new Set();
+    const shownPayments = new Set();
     for (const box of boxes) {
       const editable = editablePlanBox(box), number = box.displayNumber;
       const combined = box.planOperation?.kind === 'merge';
@@ -726,6 +745,10 @@ export function createPackingEditor({ api, providerNames, isBusy, isEditingName,
           const product = orderById.get(item.orderItemId), line = element('li', undefined, 'pack-plan-item');
           if (combined) line.append(element('span', String(source.displayNumber), 'pack-plan-source'));
           line.append(element('strong', productLabel(product)), element('span', `${count(item.quantity)}개`, 'pack-plan-quantity'));
+          if (!shownPayments.has(item.orderItemId)) {
+            appendManualPayment(line, orders.get(item.orderItemId), onManualEdit);
+            shownPayments.add(item.orderItemId);
+          }
           if (product) line.append(element('small', orderNumber(product), 'pack-box-meta'));
           if (editable && !combined && item.quantity > 1 && box.items.length === 1) {
             const split = element('button', '포장 분할', 'pack-plan-split');

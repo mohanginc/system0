@@ -64,9 +64,9 @@ function render(orders, boxes, { packingOrders = orders, scopeOrderIds, dispatch
     }, fetch, orders, boxes, packingOrders, scopeOrderIds, dispatchBoxes, plan, version, addressReviewEnabled, learning, automaticPackingEnabled });
   const end = intakeSource.indexOf('\ninitIntakeFreeze();');
   assert.ok(end > 0);
-  vm.runInContext(`const { createPackingEditor, orderNumber } = (() => {
+  vm.runInContext(`const { appendManualPayment, createPackingEditor, orderNumber } = (() => {
       ${packingSource}
-      return { createPackingEditor, orderNumber };
+      return { appendManualPayment, createPackingEditor, orderNumber };
     })();
     const { createExchangeManager } = (() => {
       ${exchangeSource}
@@ -928,7 +928,8 @@ test('수동 주문 폼에서 등록 상품과 임의 세트를 선택하고 실
   assert.deepEqual(writes[1].product, { barcode, quantity: 1 });
   assert.equal(writes[1].shipping.recipient, '가상 수취인');
   assert.deepEqual(gets, ['/api/order-intake?view=management', '/api/order-intake/packing']);
-  assert.match(deliveryCell(readOrders()[0]).textContent, /수동 주문.*입금 20,000원/);
+  assert.match(deliveryCell(readOrders()[0]).textContent, /수동 주문/);
+  assert.match(productCell(readOrders()[0]).textContent, /주문 입금액 20,000원/);
 
   await run('openManualOrder()');
   value('manual-product-kind', 'name');
@@ -941,6 +942,28 @@ test('수동 주문 폼에서 등록 상품과 임의 세트를 선택하고 실
   assert.deepEqual(writes[2].product, { name: '쿠션 + 손수건 세트', quantity: 1 });
   assert.notEqual(writes[2].requestId, writes[1].requestId);
   assert.match(statusCell(readOrders()[1]).textContent, /바코드 없음/);
+});
+
+test('수동 주문 입금액은 분리 상자에 중복 표시하지 않고 포장계획과 출고 등록 후에도 보인다', () => {
+  const manual = { ...order(1, 2, 2), provider: 'manual', financial: { paymentAmount: 42000 } };
+  const boxes = [box(11, [1, 1]), box(12, [1, 1])];
+  const { get, readOrders } = render([manual], boxes);
+  const amounts = root => descendants(root, node => node.classList.contains('intake-payment')).map(node => node.textContent);
+  assert.equal(readOrders().length, 2);
+  assert.deepEqual(amounts(get('intake-rows')), ['주문 입금액 42,000원']);
+  get('packing-plan-toggle').listeners.click();
+  assert.deepEqual(amounts(get('packing-plan-boxes')), ['주문 입금액 42,000원']);
+  assert.deepEqual(amounts(get('intake-rows')), []);
+  const registered = render([{ ...manual, quantity: 0, registeredQuantity: 2 }], [], { dispatchBoxes: boxes });
+  assert.deepEqual(amounts(registered.get('intake-rows')), ['주문 입금액 42,000원']);
+});
+
+test('수동 입금 0원은 표시하고 금액이 없는 주문, 직접 교환과 판매채널 주문은 구분한다', () => {
+  const manual = { ...order(1, 1, 0), provider: 'manual', financial: { paymentAmount: 0 } };
+  const { rows } = render([manual, { ...manual, id: 2, financial: { paymentAmount: null } },
+    { ...manual, id: 3, exchangeId: 31 }, { ...manual, id: 4, provider: 'coupang' }, { ...manual, id: 5, provider: 'naver' }], []);
+  const payments = rows.map(row => productCell(row).querySelector('.intake-payment')?.textContent).filter(Boolean);
+  assert.deepEqual(payments, ['주문 입금액 0원']);
 });
 
 test('직접 교환은 출고한 원주문에서 상자 배송지를 선택하고 회수와 입출금을 공용 API로 저장한다', async () => {

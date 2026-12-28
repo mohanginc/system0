@@ -1,4 +1,4 @@
-import { createPackingEditor, orderNumber } from './order-packing.js';
+import { appendManualPayment, createPackingEditor, orderNumber } from './order-packing.js';
 import { createExchangeManager } from './order-exchange.js';
 
 const $ = id => document.getElementById(id);
@@ -23,6 +23,7 @@ const editor = createPackingEditor({ api, providerNames, isBusy: () => busy, set
   isEditingName: () => editedName && $(`intake-name-${editedName.id}`),
   getOrders: () => ordersData ? [...new Set(orderListEntries(ordersData).map(({ order }) => order))] : [],
   onPlanDelivery: (order, box) => openDelivery(order, box),
+  onManualEdit: editManualOrder,
   onExcludedDelivery: (order, box, addressReview) => openDelivery(order, box, {
     fromDispatchExclusion: !addressReview && Boolean(order.doorEntrySuggestion || /[*＊●•]/u.test((box?.shipping || order.shipping)?.detailedAddress || '')),
     addressReview,
@@ -284,7 +285,7 @@ function renderOrderName(cell, order, number, editable) {
     const meta = element('div', '', 'intake-name-meta');
     if (barcode) meta.append(barcode);
     if (editable) {
-      const edit = element('button', order.cleanedName ? '수정' : '입력', 'intake-name-edit');
+      const edit = element('button', order.cleanedName ? (order.sourceMethod === 'manual_entry' ? '상품명 수정' : '수정') : '입력', 'intake-name-edit');
       edit.id = `intake-name-edit-${order.id}`;
       edit.type = 'button';
       edit.disabled = busy;
@@ -490,9 +491,6 @@ function renderOrders() {
     const meta = element('div', '', 'intake-order-meta');
     meta.append(element('strong', providerNames[provider] || provider || '—'), element('small', number, 'intake-order-number'));
     if (order.workDate) meta.append(element('small', `작업일 ${order.workDate}`));
-    if (provider === 'manual' && !order.exchangeId && orderActionHere && Number.isSafeInteger(order.financial?.paymentAmount)) {
-      meta.append(element('small', `입금 ${count(order.financial.paymentAmount)}원`));
-    }
     source.append(meta);
     if (order.exchangeId) {
       const originalNumber = order.exchangeOriginalProductOrderId || order.exchangeOriginalOrderId;
@@ -527,6 +525,7 @@ function renderOrders() {
     const productQuantity = quantity ?? (dispatched ? order.registeredQuantity : order.quantity);
     productSummary.append(cleaned, element('strong', `${count(productQuantity)}개`, 'intake-product-quantity'));
     product.append(productSummary);
+    if (orderActionHere && !plannedIds.has(order.id)) appendManualPayment(product, order, editManualOrder);
     const originalName = order.productName || order.originalName;
     if (originalName || order.optionName) {
       const original = element('div', '', 'intake-original-product');
@@ -807,14 +806,21 @@ function fillExchangeDestination() {
   $('manual-product-quantity').max = max;
 }
 
-async function openManualOrder(original = null) {
+function editManualOrder(order) {
+  if (editedName) return message('상품명 수정을 먼저 저장하거나 취소해 주세요.', true);
+  return openManualOrder(null, order);
+}
+
+async function openManualOrder(original = null, editing = null) {
   if (!canUpdateOrders()) return;
-  const draft = manualOrder = { workDate: koreaToday(), original, originBoxes: original
+  const paymentOnly = editing?.registeredQuantity > 0;
+  const draft = manualOrder = { workDate: editing?.workDate || koreaToday(), original, editing, paymentOnly, originBoxes: original
     ? (ordersData.dispatchBoxes || []).filter(box => box.items.some(item => item.orderItemId === original.id)) : [] };
   $('manual-order-form').reset();
   $('manual-order-date').textContent = `작업일 ${draft.workDate}`;
-  $('manual-order-title').textContent = original ? '교환 출고 만들기' : '수동 주문 입력';
-  $('save-manual-order').textContent = original ? '교환 접수' : '주문 저장';
+  $('manual-order-title').textContent = original ? '교환 출고 만들기' : paymentOnly ? '입금액 수정' : editing ? '수동 주문 수정' : '수동 주문 입력';
+  $('save-manual-order').textContent = original ? '교환 접수' : editing ? '수정 저장' : '주문 저장';
+  $('manual-order-details').hidden = $('manual-order-details').disabled = paymentOnly;
   $('manual-payment-field').hidden = $('manual-payment-amount').disabled = Boolean(original);
   $('exchange-origin-fields').hidden = $('exchange-release-field').hidden = $('exchange-reason-field').hidden = !original;
   $('exchange-release-mode').disabled = $('exchange-reason').disabled = !original;
@@ -836,12 +842,40 @@ async function openManualOrder(original = null) {
   } else {
     $('exchange-origin-box').required = false;
   }
+  if (editing) {
+    $('manual-order-date').textContent += ` · ${editing.recipient} · ${editing.cleanedName} ${editing.sourceQuantity}개`;
+    $('manual-payment-amount').value = editing.financial?.paymentAmount ?? '';
+    for (const [key, id] of Object.entries(deliveryFields)) {
+      $('manual-' + id.slice('delivery-'.length)).value = editing.shipping[key] || '';
+    }
+    $('manual-product-kind').value = editing.skuBarcode ? 'barcode' : 'name';
+    $('manual-product-name').value = editing.cleanedName;
+    $('manual-product-quantity').value = editing.sourceQuantity;
+    if (editing.skuBarcode) draft.products = [{ barcode: editing.skuBarcode, name: editing.cleanedName }];
+  }
   switchManualProductKind();
   showManualProducts();
+  if (editing?.skuBarcode) $('manual-product-barcode').value = editing.skuBarcode;
   $('manual-order-dialog').showModal();
+  if (paymentOnly) { $('manual-payment-amount').focus(); return; }
   try { ({ products: draft.products } = await api('/api/products')); }
   catch { draft.catalogError = true; }
+  if (editing?.skuBarcode && !draft.products.some(item => item.barcode === editing.skuBarcode)) {
+    draft.products.push({ barcode: editing.skuBarcode, name: editing.cleanedName });
+  }
   if (manualOrder === draft) showManualProducts();
+}
+
+function manualChanges({ editing, paymentOnly }, { paymentAmount, product, shipping }) {
+  const changes = { expected: editing.reviewVersion };
+  if (paymentAmount !== editing.financial?.paymentAmount) changes.paymentAmount = paymentAmount;
+  if (paymentOnly) return changes;
+  const address = Object.entries(shipping).filter(([key, value]) => value !== (editing.shipping[key] || ''));
+  if (address.length) changes.shipping = Object.fromEntries(address);
+  const selected = product.barcode ? product.barcode !== editing.skuBarcode : editing.skuBarcode || product.name !== editing.cleanedName;
+  if (selected) changes.product = product;
+  else if (product.quantity !== editing.sourceQuantity) changes.product = { quantity: product.quantity };
+  return changes;
 }
 
 async function saveManualOrder(event) {
@@ -852,25 +886,33 @@ async function saveManualOrder(event) {
     detailedAddress: value('detailed-address'), postalCode: value('postal-code'), memo: value('memo') };
   const product = $('manual-product-kind').value === 'barcode' ? { barcode: value('product-barcode') } : { name: value('product-name') };
   product.quantity = $('manual-product-quantity').valueAsNumber;
-  const original = manualOrder.original, originalBoxId = Number($('exchange-origin-box').value);
+  const { original, editing } = manualOrder, originalBoxId = Number($('exchange-origin-box').value);
   const payload = { workDate: manualOrder.workDate, shipping, product, ...(original ? {
     originalItemId: original.id, ...(originalBoxId ? { originalBoxId } : {}), reason: $('exchange-reason').value.trim(),
     releaseMode: $('exchange-release-mode').value,
   } : { paymentAmount: $('manual-payment-amount').valueAsNumber }) };
   const signature = JSON.stringify(payload), errorNode = $('manual-order-error'), fields = $('manual-order-fields');
-  if (manualSubmission?.signature !== signature) manualSubmission = { signature, requestId: crypto.randomUUID() };
+  if (!editing && manualSubmission?.signature !== signature) manualSubmission = { signature, requestId: crypto.randomUUID() };
+  const body = editing ? manualChanges(manualOrder, payload) : { ...payload, requestId: manualSubmission.requestId };
+  if (editing && Object.keys(body).length === 1) { $('manual-order-dialog').close(); return; }
 
   setBusy(true);
   fields.disabled = true;
   errorNode.hidden = true;
   message('');
   try {
-    const { order, exchange } = await api(original ? '/api/order-intake/exchanges' : '/api/order-intake/manual', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ...payload, requestId: manualSubmission.requestId }),
+    const route = editing ? `/api/order-intake/orders/${editing.id}/manual` : original ? '/api/order-intake/exchanges' : '/api/order-intake/manual';
+    const { order, exchange } = await api(route, {
+      method: editing ? 'PATCH' : 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
     });
-    manualSubmission = null;
+    if (!editing) manualSubmission = null;
     $('manual-order-dialog').close();
+    if (editing) {
+      const refreshError = await refreshAfterWrite();
+      message([`${order.recipient} 수동 주문을 수정했습니다.`, refreshError].filter(Boolean).join(' '), Boolean(refreshError));
+      return;
+    }
     const workDate = (exchange || order).workDate;
     const search = workDate === koreaToday() ? '' : new URLSearchParams({ workDate }).toString();
     const refreshError = await refreshAfterWrite(search);
@@ -882,7 +924,7 @@ async function saveManualOrder(event) {
   } finally {
     fields.disabled = false;
     setBusy(false);
-    if (!$('manual-order-dialog').open) $('manual-order-button').focus();
+    if (!editing && !$('manual-order-dialog').open) $('manual-order-button').focus();
   }
 }
 

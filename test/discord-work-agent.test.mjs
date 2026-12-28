@@ -915,6 +915,66 @@ test('봇이 등록 상품을 수동 주문으로 저장한 뒤 웹의 임의 �
   for (const value of Object.values(shipping)) assert.ok(!apiTrace.includes(value), '도구와 API 기록에 배송 정보를 쓰지 않습니다.');
 });
 
+test('수동 주문 입금액과 상품을 웹과 봇에서 함께 확인하고 출고 후에는 금액만 고친다', async t => {
+  const session = await boot(t), workDate = '2026-12-28', barcode = '1234567890128';
+  const shipping = { recipient: '가상 수동주문', phone: '010-0000-0071', baseAddress: '서울 가상구 검증로 12' };
+  await session.web('/api/products', json('POST', { barcode, name: '가상 등록 상품' }), 201);
+  const { order } = await (await session.web('/api/order-intake/manual', json('POST', {
+    requestId: randomUUID(), workDate, shipping, product: { name: '가상 쿠션', quantity: 1 }, paymentAmount: 12000,
+  }))).json();
+  const search = tool('read_order_management', { workDate, orderNumber: null, recipient: shipping.recipient, offset: 0 });
+  const edit = fields => tool('save_manual_order', { rowId: order.id, paymentAmount: null, barcode: null, name: null, quantity: null, ...fields });
+  const check = async () => (await (await session.web('/api/order-intake?view=management&orderNumber=' + order.orderId)).json()).orders[0];
+  const result = await session.run(`${shipping.recipient} 주문을 바코드 ${barcode} 2개, 입금액 34,000원으로 수정하고 다시 확인해 줘.`, [
+    search, ({ rows: [row] }) => {
+      assert.equal(row.paymentAmount, 12000);
+      for (const key of ['financial', 'cost', 'shipping', 'expectedSettlementAmount']) assert.ok(!Object.hasOwn(row, key));
+      return edit({ paymentAmount: 34000, barcode, quantity: 2 });
+    }, search, ({ rows: [row] }) => {
+      assert.deepEqual([row.skuBarcode, row.sourceQuantity, row.paymentAmount], [barcode, 2, 34000]);
+      return '주문 수정 결과를 확인했습니다.';
+    },
+  ]);
+  assert.match(result.content, /수동 주문 수정/);
+  const before = await check();
+  assert.deepEqual([before.skuBarcode, before.quantity, before.financial.paymentAmount], [barcode, 2, 34000]);
+  const packing = await (await session.web('/api/order-intake/packing')).json();
+  await session.web('/api/order-intake/dispatch', json('POST', { expectedVersion: packing.version, orderItemIds: [order.id], boxIds: [] }));
+  const byNumber = tool('read_order_management', { workDate: null, recipient: null, orderNumber: order.orderId, offset: 0 });
+  await session.run(`${order.orderId} 입금액을 0원으로 정정해 줘.`, [
+    byNumber, edit({ paymentAmount: 0, barcode, quantity: 2 }), updated => {
+      assert.equal(updated.paymentAmount, 0);
+      return '금액을 정정했습니다.';
+    },
+  ]);
+  await session.run(`${order.orderId} 주문 수량을 3개로 바꿔 줘.`, [byNumber, edit({ quantity: 3 }), failure => {
+    assert.equal(failure.status, 409);
+    return '출고 후에는 수량을 바꿀 수 없습니다.';
+  }]);
+  const after = await check();
+  assert.deepEqual([after.financial.paymentAmount, after.registeredQuantity, after.skuBarcode], [0, 2, barcode]);
+  assert.deepEqual(after.shipping, before.shipping);
+  assert.ok(!JSON.stringify(session.modelRequests).includes(shipping.phone));
+  assert.deepEqual(session.calls.filter(c => c.route === `/api/order-intake/orders/${order.id}/manual` && c.method === 'PATCH')
+    .map(c => c.status), [200, 200, 409]);
+});
+
+test('수동 주문 대상이 불명확하거나 요청에 없는 입금액은 저장하지 않는다', async t => {
+  const session = await boot(t), workDate = '2026-12-28';
+  const shipping = { recipient: '가상 동명이인', phone: '010-0000-0072', baseAddress: '서울 가상구 검증로 13' };
+  const create = async () => (await (await session.web('/api/order-intake/manual', json('POST', {
+    requestId: randomUUID(), workDate, shipping, product: { name: '가상 주문', quantity: 1 }, paymentAmount: 25000,
+  }))).json()).order;
+  const order = await create();
+  await create();
+  const edit = tool('save_manual_order', { rowId: order.id, paymentAmount: 10000, quantity: null, barcode: null, name: null });
+  const search = orderNumber => tool('read_order_management', { workDate, recipient: shipping.recipient, orderNumber, offset: 0 });
+  const blocked = output => { assert.equal(output.ok, false); return '대상 주문과 금액을 확인해 주세요.'; };
+  await session.run(`${shipping.recipient} 주문 입금액 10000원으로 바꿔 줘.`, [search(null), edit, blocked]);
+  await session.run(`${order.orderId} 입금액 알려 줘.`, [search(order.orderId), edit, blocked]);
+  assert.ok(!session.calls.some(c => c.route.startsWith('/api/order-intake/') && c.method === 'PATCH'));
+});
+
 test('기간별 판매 정산은 웹과 같은 집계만 읽고 수동 주문 등록 후 다시 조회합니다', async t => {
   const session = await boot(t), startDate = '2026-11-29', endDate = '2026-11-30';
   const period = { startDate, endDate }, route = '/api/settlement?' + new URLSearchParams(period);

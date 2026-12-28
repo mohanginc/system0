@@ -189,6 +189,7 @@
             <p id="exchange-origin" class="review-original intake-field-wide"></p>
             <label id="exchange-origin-box-field" class="intake-field intake-field-wide">원출고 상자 <select id="exchange-origin-box"></select></label>
           </div>
+          <fieldset id="manual-order-details">
           <div class="intake-delivery-fields">
             <label class="intake-field">수취인 <input id="manual-recipient" maxlength="100" autocomplete="off" required autofocus></label>
             <label class="intake-field">전화번호 <input id="manual-phone" type="tel" maxlength="40" autocomplete="off" required></label>
@@ -208,13 +209,14 @@
             <label id="manual-product-choice" class="intake-field">등록 상품 <select id="manual-product-barcode" required></select></label>
             <label id="manual-product-custom" class="intake-field intake-field-wide" hidden>상품·세트명 <input id="manual-product-name" maxlength="500" autocomplete="off" disabled></label>
             <label class="intake-field">수량 <input id="manual-product-quantity" type="number" min="1" step="1" value="1" required></label>
-            <label id="manual-payment-field" class="intake-field">입금액 (원) <input id="manual-payment-amount" type="number" min="0" step="1" required></label>
             <label id="exchange-release-field" class="intake-field" hidden>발송 시점 <select id="exchange-release-mode" disabled>
               <option value="after_return">회수 확인 후 발송</option>
               <option value="ship_first">먼저 발송</option>
             </select></label>
             <label id="exchange-reason-field" class="intake-field intake-field-wide" hidden>교환 사유 <input id="exchange-reason" maxlength="500" disabled></label>
           </div>
+          </fieldset>
+          <label id="manual-payment-field" class="intake-field">주문 입금액 (원) <input id="manual-payment-amount" type="number" min="0" step="1" required></label>
           <p id="manual-order-error" role="alert" hidden></p>
           <div class="intake-actions">
             <button id="close-manual-order" type="button">닫기</button>

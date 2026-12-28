@@ -26,7 +26,7 @@ import { previewShippingBoard } from './lib/shipping-preview.mjs';
 import { salesSettlement, coupangCommissionRate, setCoupangCommissionRate } from './lib/settlement.mjs';
 import { productCatalog, addProduct, linkProductName, productCostHistory, addProductCost, setProductShippingFee } from './lib/products.mjs';
 import { getOrderIntake, getOrderManagement, orderManagementDateRange, collectOrderIntake, normalizeOrderIntake, reviseOrderIntake, reviseOrderDelivery, refreshNaverDelivery,
-  reviseManualCancellation, deleteIntakeOrder, importCoupangOrders, importNaverOrderFile, createManualOrder } from './lib/order-intake.mjs';
+  reviseManualCancellation, deleteIntakeOrder, importCoupangOrders, importNaverOrderFile, createManualOrder, reviseManualOrder } from './lib/order-intake.mjs';
 import { getOrderPacking, reviseOrderPacking, reviseBoxDelivery, checkDispatchSelectionAddresses, confirmDispatchSelectionAddress,
   registerOrderDispatch, revertOrderDispatch } from './lib/order-packing.mjs';
 import { createOrderExchange, getOrderExchange, listOrderExchanges, reviseExchangeRecovery, recordExchangeMovement,
@@ -830,6 +830,10 @@ export function createApp({ databaseKey, databasePath = process.env.DATABASE_PAT
       response.status(409).json({ error: error.message });
     }
   });
+  work('patch', '/api/order-intake/orders/:id/manual', 'order.manual.edit', orderStatusRequest((request, response) => {
+    if (intakeRunning) return response.status(409).json({ error: '주문 수집·상품명 정리가 진행 중입니다.' });
+    response.json(audit.write(request, () => ({ order: reviseManualOrder(db, idFrom(request), request.body || {}) })));
+  }));
   const exchangePath = '/api/order-intake/exchanges';
   const exchangeId = raw => typeof raw === 'string' && /^[1-9]\d*$/.test(raw) ? Number(raw) : NaN;
   const handleExchange = operation => (request, response) => {
