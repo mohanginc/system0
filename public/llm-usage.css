@@ -14,7 +14,7 @@
 .usage-costs { display: flex; flex-wrap: wrap; gap: 18px 36px; padding: 0 25px 12px; }
 .usage-costs > div { min-width: 130px; }
 .usage-costs span, .usage-costs strong, .usage-costs small { display: block; }
-.usage-costs span { font-size: 11px; color: #555; }
+.usage-costs span { font-size: 11px; color: var(--muted); }
 .usage-costs strong { margin-top: 5px; font-size: 21px; font-weight: 540; font-variant-numeric: tabular-nums; }
 .usage-costs small { margin-top: 4px; font-size: 10px; line-height: 1.5; color: #666; }
 .pricing-note { margin-top: 0; }
@@ -48,19 +48,19 @@
   .usage-records-footer { padding-inline: 20px; }
 }
 
-.usage-heading { padding-block: 14px; color: var(--navy); }
+.usage-heading { padding-block: 14px; color: var(--text); }
 .usage-heading h2 { margin: 0; }
 .usage-tabs, .prompt-tools, .log-intro, .prompt-dialog-head { display: flex; align-items: center; gap: 12px; }
 .usage-tabs a, .prompt-tools button {
   padding: 10px 4px; font-size: 13px; line-height: 18px; border: 0; border-bottom: 2px solid transparent;
   border-radius: 0; color: #515972;
 }
-.usage-tabs a[aria-current], .prompt-tools button[aria-pressed=true] { border-color: var(--pink); color: var(--navy); font-weight: 700; }
-.usage-tabs a:hover { color: var(--navy); }
+.usage-tabs a[aria-current], .prompt-tools button[aria-pressed=true] { border-color: var(--pink); color: var(--text); font-weight: 700; }
+.usage-tabs a:hover { color: var(--text); }
 #usage-panel > .usage-note { margin-top: 0; }
-#prompt-panel { color: var(--navy); }
+#prompt-panel { color: var(--text); }
 .prompt-query { flex: 1; min-width: 210px; max-width: 380px; }
-#prompt-filters button { background: var(--navy); border-color: var(--navy); }
+#prompt-filters button { background: var(--action); border-color: var(--action); }
 .prompt-tools { padding: 8px 25px; }
 .prompt-tools span { margin-left: 3px; font-variant-numeric: tabular-nums; }
 .prompt-tools small { margin-left: auto; font-size: 11px; color: #555d72; }
@@ -72,7 +72,7 @@
 }
 .prompt-grid small { display: block; font-size: 11px; color: #596075; margin-top: 2px; }
 .prompt-grid button { font-size: 12px; padding-inline: 8px; }
-.prompt-grid:hover { background: #fafaf8; }
+.prompt-grid:hover { background: var(--hover); }
 .prompt-labels, .prompt-labels:hover { font-size: 11px; padding-block: 9px; border-top: 0; background: var(--soft); }
 .prompt-labels span:last-child { text-align: center; }
 .log-time, .log-task small { font-variant-numeric: tabular-nums; }
@@ -82,9 +82,9 @@
 .log-badge.failed, .log-badge.alert { background: #fbe5ed; color: #962047; }
 #prompt-panel .log-error { color: #962047; }
 #prompt-list .table-footer { border-top: 1px solid var(--border); }
-#prompt-dialog { width: min(810px, 94vw); max-height: 88dvh; border: 1px solid var(--border); border-radius: 14px; color: var(--navy); padding: 0; }
+#prompt-dialog { width: min(810px, 94vw); max-height: 88dvh; border: 1px solid var(--border); border-radius: 14px; color: var(--text); padding: 0; }
 #prompt-dialog::backdrop { background: #0C153466; }
-.prompt-dialog-head { padding: 12px 22px; position: sticky; top: 0; background: white; border-bottom: 1px solid var(--border); justify-content: space-between; }
+.prompt-dialog-head { padding: 12px 22px; position: sticky; top: 0; background: var(--canvas); border-bottom: 1px solid var(--border); justify-content: space-between; }
 .prompt-dialog-head h2 { margin: 0; }
 #prompt-body { font-size: 13px; line-height: 1.6; padding: 18px 22px 22px; overflow-wrap: anywhere; }
 .log-intro { flex-wrap: wrap; gap: 6px 10px; }
@@ -120,3 +120,9 @@
   #prompt-body dl { grid-template-columns: auto 1fr; gap: 4px 12px; }
   #prompt-body, .prompt-dialog-head { padding: 12px 16px; }
 }
+
+:root[data-theme="dark"] :is(.usage-table .before-tracking, .usage-costs small, .cost-reason, .usage-records-heading span,
+  .usage-tabs a:not([aria-current]), .prompt-tools button[aria-pressed=false], .prompt-tools small,
+  .prompt-grid small, .log-intro > span:last-child, #prompt-body dt) { color: var(--muted); }
+:root[data-theme="dark"] .log-badge:is(.failed, .alert) { background: #492336; color: var(--danger); }
+:root[data-theme="dark"] #prompt-panel .log-error { color: var(--danger); }

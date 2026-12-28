@@ -46,10 +46,17 @@ test('최초 관리자 설정, 로그아웃과 재로그인, 직원 생성 및 �
   await admin.locator('#submit').click();
   await admin.waitForURL(base + '/');
   await admin.locator('#account-menu').click();
+  const theme = page => page.locator('html').getAttribute('data-theme');
+  assert.equal(await theme(admin), 'light');
+  await admin.getByRole('radio', { name: '다크' }).check();
+  assert.equal(await theme(admin), 'dark');
   await admin.locator('#logout').click();
   await admin.waitForURL(base + '/login');
+  await admin.locator('#username').waitFor();
+  assert.equal(await theme(admin), 'dark');
   await admin.goto(base + '/shipping-board.html?date=2026-12-01');
   await signIn(admin, 'test.owner', ownerPassword, '/shipping-board.html?date=2026-12-01');
+  assert.equal(await theme(admin), 'dark');
 
   await admin.goto(base + '/accounts.html');
   const owner = admin.locator('#account-rows tr').filter({ hasText: '가상 관리자' });
@@ -85,6 +92,17 @@ test('최초 관리자 설정, 로그아웃과 재로그인, 직원 생성 및 �
   assert.ok(await staff.locator('#exchange-settlement-button').isHidden());
   await staff.locator('#account-menu').click();
   await staff.locator('#logout').waitFor();
+  assert.equal(await theme(staff), 'light');
+  await staff.getByRole('radio', { name: '시스템 설정 따르기' }).check();
+  for (const colorScheme of ['dark', 'light']) {
+    await staff.emulateMedia({ colorScheme });
+    await staff.waitForSelector('html[data-theme="' + colorScheme + '"]', { timeout: 3000 });
+  }
+  await staff.getByRole('radio', { name: '라이트' }).check();
+  await staff.emulateMedia({ colorScheme: 'dark' });
+  await staff.reload();
+  await staff.locator('#account-menu').click();
+  assert.equal(await theme(staff), 'light');
   assert.equal(await staff.locator('a[href="/settlement.html"]:visible, a[href="/accounts.html"]:visible').count(), 0);
   assert.equal((await staff.request.get(base + '/accounts.html')).status(), 403);
   assert.equal((await admin.request.get(base + '/accounts.html')).status(), 200);

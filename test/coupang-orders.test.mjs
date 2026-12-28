@@ -21,6 +21,25 @@ function workbook(rows, originalname = 'DeliveryList(2026-11-27)_(0).xlsx') {
   return { originalname, buffer: XLSX.write(book, { type: 'buffer', bookType: 'xlsx' }) };
 }
 
+test('쿠팡 파일의 수량 분리 수정은 다음 파일의 같은 상품에 한 번만 추천한다', async t => {
+  const db = openDatabase(':memory:');
+  t.after(() => db.close());
+  const first = await importCoupangOrders(db, { file: workbook([pending]) });
+  const orderItemId = first.orders[0].id;
+  reviseOrderPacking(db, { expectedVersion: getOrderPacking(db).version, removeBoxIds: [],
+    boxes: [2, 1].map(quantity => ({ items: [{ orderItemId, quantity }] })) });
+  reviseOrderPacking(db, { expectedVersion: getOrderPacking(db).version, automaticPackingEnabled: true });
+  const file = workbook([replace(replace(pending, '주문번호', '000000000000457'), '묶음배송번호', '000000000000124')]);
+  const next = await importCoupangOrders(db, { file });
+  assert.deepEqual(next.autoPacking, { automatic: 0, suggested: 1 });
+  const state = getOrderPacking(db);
+  const entry = state.learning.find(row => row.status === 'suggested');
+  assert.deepEqual(entry.boxes.map(row => row.items[0].quantity), [1, 2]);
+  assert.equal(state.summary.unallocatedQuantity, 3);
+  assert.equal((await importCoupangOrders(db, { file })).autoPacking, undefined);
+  assert.deepEqual(getOrderPacking(db), state);
+});
+
 test('쿠팡 주문은 파일 행 증거를 보존하고 재업로드와 네이버 재수집에서 같은 주문을 중복 저장하지 않는다', async t => {
   const db = openDatabase(':memory:');
   t.after(() => db.close());

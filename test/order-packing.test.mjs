@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { openDatabase } from '../lib/database.mjs';
-import { collectOrderIntake } from '../lib/order-intake.mjs';
+import { collectOrderIntake, getOrderManagement, reviseManualCancellation, reviseOrderDelivery } from '../lib/order-intake.mjs';
 import { getOrderPacking, registerOrderDispatch, revertOrderDispatch, reviseBoxDelivery, reviseOrderPacking } from '../lib/order-packing.mjs';
 
 const defaultAddress = { name: '가상 수취인', tel1: '010-0000-1723', baseAddress: '가상시 가상로 10',
@@ -127,6 +127,60 @@ test('상세 조회의 부분 취소는 배송지 연결과 기존 상자를 보
   assert.equal(after.summary.reviewBoxCount, 1);
   assert.deepEqual(after.boxes, [{ ...planned.boxes[0], needsReview: true }, planned.boxes[1]]);
 });
+
+test('목록에서 포장계획으로 옮긴 수동 합포장만 풀어도 나머지 상자와 출고 수량이 유지된다', async t => {
+  const db = openDatabase(':memory:');
+  t.after(() => db.close());
+  await collect(db, [item(1, { quantity: 1 }), item(2, { quantity: 1 }), item(3, { quantity: 1 })]);
+  const save = patch => reviseOrderPacking(db, { expectedVersion: getOrderPacking(db).version, ...patch });
+  const combined = save({ boxes: [{ items: [packed(1, 1), packed(2, 1)] }], removeBoxIds: [] });
+  const seeded = save({ planOps: [{ kind: 'seed', boxIds: [combined.boxes[0].id], orderItemIds: [3] }] });
+  const [first, other] = seeded.boxes;
+  assert.throws(() => save({ removeBoxIds: [first.id], boxes: [{ items: [packed(1, 2)] }] }), /수량/);
+  assert.deepEqual(getOrderPacking(db), seeded);
+  const changed = save({ removeBoxIds: [first.id], boxes: [] });
+  assert.deepEqual(changed.boxes, [other]);
+  assert.deepEqual(changed.orders.map(o => o.availableQuantity), [1, 1, 0]);
+  const last = save({ removeBoxIds: [other.id], boxes: [] });
+  assert.equal(last.plan, null);
+  assert.equal(last.summary.unallocatedQuantity, 3);
+  const sent = registerOrderDispatch(db, { expectedVersion: last.version, boxIds: [], orderItemIds: [1, 2, 3] });
+  assert.equal(sent.registeredQuantity, 3);
+  assert.equal(sent.registeredCount, 3);
+});
+
+for (const change of ['수동 취소', '배송지 변경']) {
+  test(`합포장 후 ${change} 시 합포장을 되돌려 정상 주문만 먼저 출고하고 나머지는 확인 전까지 막는다`, async t => {
+    const db = openDatabase(':memory:');
+    t.after(() => db.close());
+    await collect(db, [item(1, { quantity: 1 }), item(2, { quantity: 1 })]);
+    const save = (...planOps) => reviseOrderPacking(db, { expectedVersion: getOrderPacking(db).version, planOps });
+    const send = id => registerOrderDispatch(db, { expectedVersion: getOrderPacking(db).version, boxIds: [id], orderItemIds: [] });
+    const merged = save({ kind: 'seed', orderItemIds: [1, 2] }, { kind: 'merge', boxes: ['1', '2'] });
+    const expected = getOrderManagement(db).orders.find(order => order.id === 1).reviewVersion;
+    const changed = change === '수동 취소' ? reviseManualCancellation(db, 1, { expected, canceled: true })
+      : reviseOrderDelivery(db, 1, { expected, shipping: { detailedAddress: '202호' } });
+    const [blocked] = getOrderPacking(db).boxes;
+    assert.ok(blocked.needsReview && blocked.canUndo);
+    assert.throws(() => send(blocked.id), /구성을 확인/);
+    assert.throws(() => reviseOrderPacking(db, { expectedVersion: merged.version, planOps: [{ kind: 'undo', box: '3' }] }), { status: 409 });
+    const [first, second] = save({ kind: 'undo', box: '3' }).boxes;
+    assert.deepEqual([first.items, second.items], [[packed(1, 1)], [packed(2, 1)]]);
+    assert.ok(first.needsReview && !second.needsReview);
+    assert.throws(() => send(first.id), /구성을 확인/);
+    assert.equal(send(second.id).registeredQuantity, 1);
+    assert.deepEqual(getOrderPacking(db).boxes.map(box => box.id), [first.id]);
+    if (change === '수동 취소') {
+      reviseManualCancellation(db, 1, { expected: changed.reviewVersion, canceled: false });
+      assert.equal(send(first.id).registeredQuantity, 1);
+      assert.equal(getOrderPacking(db).boxes.length, 0);
+    } else {
+      assert.equal(first.shipping.detailedAddress, '202호');
+      assert.equal(second.shipping.detailedAddress, '101호');
+      assert.throws(() => send(first.id), /구성을 확인/);
+    }
+  });
+}
 
 test('작업으로 가져온 상자를 분리·합포장하고 저장된 번호와 이력을 따라 되돌린다', async t => {
   const db = openDatabase(':memory:');

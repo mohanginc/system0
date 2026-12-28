@@ -6,6 +6,7 @@ const tests = [
   // 주문 원본, 상품과 배송비, 포장·취소, 직접 교환
   'order-intake-storage', 'naver-order-file', 'coupang-orders', 'order-intake-management', 'order-intake-packing-ui',
   'shipping-sku', 'product-shipping-fee', 'order-packing', 'order-dispatch', 'shipping-ready-stock', 'logen-export',
+  'packing-learning', 'packing-invoice-history',
   'dispatch-cancellations', 'dispatch-cancellation-flow', 'dispatch-revert', 'manual-order', 'order-exchanges', 'exchange-tracking',
   // 저장 원본, 실물 송장과 등록 상태, 추가 파일
   'invoice-registered-dispatch', 'invoice-carryover-check', 'invoice-unpacked', 'naver-dispatch-completion', 'naver-dispatch-schedule', 'invoice-product-assignment', 'invoice-reprint', 'invoice-reprint-reference', 'invoice-manual-confirmation',

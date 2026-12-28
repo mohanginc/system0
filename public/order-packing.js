@@ -26,6 +26,9 @@ const planPreference = 'system0.packing-plan';
 const planLabels = new Intl.Collator('ko', { numeric: true });
 const boxTitle = box => '상자 ' + (box.displayNumber ?? box.id);
 const dispatchAddressReview = record => record?.addressReview?.status === 'review' ? record.addressReview : null;
+const learningMessages = {
+  exclude: '이 주문의 포장 구성을 학습에서 제외했습니다.', include: '이 주문의 포장 구성을 학습에 다시 포함했습니다.',
+};
 
 function projectedPlan(packing, operations, orders) {
   const boxes = new Map(packing.boxes.filter(box => box.displayNumber != null).map(box => [String(box.displayNumber), box]));
@@ -42,7 +45,7 @@ function projectedPlan(packing, operations, orders) {
       for (const boxId of operation.boxIds || []) {
         const { items, shipping, hasDeliveryOverride } = packing.boxes.find(box => box.id === boxId);
         const number = String(next++);
-        record(id(number), number, items, [], { kind: 'seed', outputNumbers: [number] }, { shipping, hasDeliveryOverride });
+        record(id(number), number, items, [], { kind: 'seed', outputNumbers: [number] }, { shipping, hasDeliveryOverride, savedBoxId: boxId });
       }
       for (const orderItemId of operation.orderItemIds) {
         const number = String(next++);
@@ -91,7 +94,7 @@ function projectedPlan(packing, operations, orders) {
   return [...boxes.values()].sort((a, b) => planLabels.compare(anchor(a), anchor(b)) || planLabels.compare(a.displayNumber, b.displayNumber));
 }
 
-export function createPackingEditor({ api, providerNames, isBusy, setBusy, message, renderOrders, reloadOrders, getOrders, onPlanDelivery, onExcludedDelivery, onDispatch }) {
+export function createPackingEditor({ api, providerNames, isBusy, isEditingName, setBusy, message, renderOrders, reloadOrders, getOrders, onPlanDelivery, onExcludedDelivery, onDispatch }) {
   let packing = null, draftBoxes = [], orderById = new Map(), remaining = new Map(), dispatchChoices = [];
   let addressReviewEnabled = false;
   let planMode = false, planOps = [], planBoxes = [], splitPlanBox = null, splitQuantities = [];
@@ -100,11 +103,24 @@ export function createPackingEditor({ api, providerNames, isBusy, setBusy, messa
   if (initialPlanLink) planMode = true;
   let scopeOrderIds = null, planOrderPositions = new Map();
   const releasedBoxes = new Set(), selectedItems = new Map(), selectedPlanBoxes = new Set();
+  const learningByOrder = new Map();
+  const pendingItems = new Set();
   const inScope = id => scopeOrderIds === null || scopeOrderIds.has(id);
   const boxInScope = box => box.items.every(item => inScope(item.orderItemId));
 
   function hasPackingChanges() { return Boolean(releasedBoxes.size || draftBoxes.length); }
-  function hasChanges() { return hasPackingChanges() || planOps.length > 0; }
+  // Opening a plan produces a preview, even before the first staff edit.
+  const hasPlanEdits = () => planOps.some(operation => operation.kind !== 'seed');
+  const hasSelection = () => selectedItems.size > 0 || selectedPlanBoxes.size > 0;
+  const hasChanges = () => hasPackingChanges() || hasPlanEdits() || hasSelection();
+  const dispatchBlocked = () => hasChanges() || planOps.length > 0 || Boolean(isEditingName());
+
+  function showPendingAction() {
+    const text = selectedItems.size ? '선택한 상품으로 상자를 만들거나 선택을 해제해 주세요.'
+      : selectedPlanBoxes.size ? '선택한 상자를 합포장하거나 선택을 해제해 주세요.'
+      : '포장 변경을 먼저 저장하거나 취소해 주세요.';
+    packingFeedback(text, true);
+  }
 
   const orderPosition = box => box.items.reduce((position, item) =>
     Math.min(position, planOrderPositions.get(item.orderItemId) ?? Number.MAX_SAFE_INTEGER), Number.MAX_SAFE_INTEGER);
@@ -121,9 +137,13 @@ export function createPackingEditor({ api, providerNames, isBusy, setBusy, messa
   }
 
   function visibleBoxes() {
+    if (!planMode && hasPlanEdits()) {
+      const current = new Set(packing.boxes.map(box => box.id));
+      return visiblePlanBoxes().map(box => ({ ...box, title: boxTitle(box), undoPreview: !current.has(box.id) }));
+    }
     const saved = (packing?.boxes || []).filter(box => !releasedBoxes.has(box.id))
       .map(box => ({ ...box, title: boxTitle(box) }));
-    return [...saved, ...draftBoxes.map((box, index) => ({ title: '새 상자 ' + (index + 1), items: box.items }))];
+    return [...saved, ...draftBoxes.map((box, index) => ({ ...box, title: '새 상자 ' + (index + 1), draftIndex: index }))];
   }
 
   function remainingQuantities() {
@@ -238,27 +258,49 @@ export function createPackingEditor({ api, providerNames, isBusy, setBusy, messa
 
   function syncControls() {
     const busy = isBusy();
+    const automaticToggle = $('automatic-packing-toggle');
+    const enabled = packing?.automaticPackingEnabled === true;
+    automaticToggle.hidden = !packing;
+    automaticToggle.setAttribute('aria-checked', String(enabled));
+    $('automatic-packing-label').textContent = enabled ? '자동 포장 켜짐' : '자동 포장 꺼짐';
     const planToggle = $('packing-plan-toggle');
     planToggle.hidden = !packing;
-    planToggle.disabled = busy || !packing;
+    planToggle.disabled = busy || !packing || learningLocked();
     planToggle.setAttribute('aria-checked', String(planMode));
-    $('packing-plan-controls').disabled = busy;
-    $('pick-controls').disabled = busy;
+    $('packing-plan-controls').disabled = busy || dispatchChoices.length > 0;
+    $('pick-controls').disabled = busy || dispatchChoices.length > 0;
     $('reload-packing').disabled = busy || hasChanges();
-    for (const id of ['saved-controls', 'preview-controls', 'dispatch-preview']) $(id).disabled = busy || !packing;
+    $('dispatch-preview').disabled = busy || !packing;
     syncToolbar(busy);
-    $('open-dispatch').disabled = busy || !eligibleDispatch().length;
-    $('confirm-dispatch').disabled = busy || !dispatchChoices.some(choice => choice.checked);
+    const blocked = dispatchBlocked();
+    const eligible = blocked ? [] : eligibleDispatch();
+    const individual = eligible.filter(choice => choice.orderItemId).length;
+    $('open-dispatch').disabled = busy || blocked || !eligible.length;
+    $('confirm-dispatch').disabled = busy || blocked || !dispatchChoices.some(choice => choice.checked);
+    $('dispatch-available').textContent = !packing ? '' : hasSelection() ? '포장 선택 중'
+      : isEditingName() ? '상품명 수정 중' : blocked ? '포장 변경 저장 또는 취소 후 등록 가능'
+      : `등록 가능 ${count(eligible.length)}상자` + (individual ? ` · 미배정 상품 개별 출고 ${count(individual)}상자 포함` : '');
   }
 
   function syncToolbar(busy) {
-    const planning = planMode || planOps.length > 0;
+    const locked = learningLocked();
+    $('automatic-packing-toggle').disabled = busy || !packing || locked;
+    for (const button of document.querySelectorAll('.pack-learning button')) {
+      button.hidden = locked;
+      button.disabled = busy || locked;
+    }
+    for (const button of document.querySelectorAll('.pack-row-action, .pack-plan-split, .pack-plan-card-actions button')) {
+      button.disabled = busy || hasSelection() || Boolean(isEditingName());
+    }
+    const planning = planMode;
     const selected = planning ? selectedPlanBoxes.size : selectedItems.size;
-    const changed = planning ? planOps.length > 0 : hasPackingChanges();
+    const changed = planOps.length > 0 || hasPackingChanges();
     const summary = [];
     if (planning) {
       if (planMode && selected) summary.push(`선택 상자 ${count(selected)}개`);
-      if (changed) summary.push('저장하지 않은 포장계획');
+      if (changed) summary.push(hasPlanEdits() ? '포장계획 변경 중' : '포장계획 미리보기');
+    } else if (hasPlanEdits()) {
+      summary.push('이전 상자 구성으로 되돌리기 · 저장 대기');
     } else if (selected) {
       const quantity = [...selectedItems.values()].reduce((total, value) => total + (Number.isSafeInteger(value) && value > 0 ? value : 0), 0);
       summary.push(`선택 상품 ${count(selected)}건 · 총 ${count(quantity)}개`);
@@ -266,22 +308,21 @@ export function createPackingEditor({ api, providerNames, isBusy, setBusy, messa
     if (draftBoxes.length) summary.push(`저장 대기 상자 ${count(draftBoxes.length)}개`);
     if (releasedBoxes.size) summary.push(`풀기 대기 상자 ${count(releasedBoxes.size)}개`);
     $('packing-toolbar-summary').textContent = summary.join(' · ');
-    $('packing-toolbar').hidden = !changed && (!selected || planning && !planMode);
-    $('clear-pack-selection').hidden = !selected || planning && !planMode;
+    $('packing-toolbar').hidden = !changed && !selected;
+    $('clear-pack-selection').hidden = !selected;
     $('clear-pack-selection').disabled = busy;
     $('add-box').hidden = planning || !selected;
     $('add-box').disabled = busy || planning || !selected;
     for (const id of ['save-packing-plan', 'discard-packing-plan']) {
-      $(id).hidden = !planning || !changed;
+      $(id).hidden = !planning || !changed || (id === 'save-packing-plan' && selected > 0);
       $(id).disabled = busy;
     }
     $('merge-plan-boxes').hidden = !planMode || selected < 2;
     $('merge-plan-boxes').disabled = busy;
-    const save = $('save-packing');
-    save.hidden = planning || !changed;
-    save.disabled = busy || planning || !changed;
-    save.textContent = draftBoxes.length ? '포장 변경 저장' : '상자 풀기 저장';
-    save.classList.toggle('primary', !selected);
+    for (const id of ['save-packing', 'discard-changes']) {
+      $(id).hidden = planning || !changed || (id === 'save-packing' && selected > 0);
+      $(id).disabled = busy || planning || !changed;
+    }
   }
 
   function packingFeedback(text = '', error = false) {
@@ -308,6 +349,7 @@ export function createPackingEditor({ api, providerNames, isBusy, setBusy, messa
   const editablePlanBox = box => box.displayNumber != null && !box.needsReview && boxInScope(box);
 
   function addPlanOperation(operation) {
+    if (hasSelection() && operation.kind !== 'merge') return showPendingAction();
     planOps.push(operation);
     selectedPlanBoxes.clear();
     render();
@@ -319,19 +361,16 @@ export function createPackingEditor({ api, providerNames, isBusy, setBusy, messa
   }
 
   function togglePlan() {
-    if (isBusy() || !packing) return;
-    if (hasPackingChanges()) {
-      packingFeedback('기존 포장 변경을 저장하거나 취소한 뒤 포장계획을 열어 주세요.', true);
-      return;
-    }
+    if (isBusy() || !packing || learningLocked()) return;
+    clearPlan();
     setPlanMode(!planMode);
-    selectedPlanBoxes.clear();
     seedPlan();
     render();
   }
 
   function canUndoPlanBox(box) {
     const operation = box.planOperation;
+    if (box.needsReview) return Boolean(boxInScope(box) && operation?.kind === 'merge' && box.canUndo);
     return editablePlanBox(box) && !operation?.undoBlocked && box.sourceBoxes?.length > 0 && operation?.outputNumbers?.length
       && operation.outputNumbers.every(number => planBoxes.some(candidate => candidate.displayNumber === String(number)
         && editablePlanBox(candidate) && !candidate.planOperation?.undoBlocked));
@@ -351,33 +390,227 @@ export function createPackingEditor({ api, providerNames, isBusy, setBusy, messa
   }
 
   async function savePlan() {
-    if (isBusy() || !planOps.length) return;
-    setBusy(true); packingFeedback('포장계획을 저장하고 있습니다.');
+    if (isBusy() || !planOps.length || hasSelection()) return;
+    const subject = planMode ? '포장계획을' : '포장 변경을';
+    setBusy(true); packingFeedback(subject + ' 저장하고 있습니다.');
     try {
       const data = await api(endpoint, { method: 'PATCH', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ expectedVersion: packing.version, planOps }) });
       setState(data);
-      message('포장계획을 저장했습니다.');
+      message(subject + ' 저장했습니다.');
     } catch (error) {
       packingFeedback(error.status === 409
-        ? `${error.message} 포장계획 변경을 취소한 뒤 목록을 새로고침할 수 있습니다.` : error.message, true);
+        ? `${error.message} 변경을 취소한 뒤 목록을 새로고침해 주세요.` : error.message, true);
     } finally { setBusy(false); }
   }
 
-  function picker(orderId, allocations, { canPick = true } = {}) {
+  function learningLocked() {
+    return Boolean(hasChanges() || dispatchChoices.length || isEditingName());
+  }
+
+  async function toggleAutomaticPacking() {
+    if (isBusy() || !packing || learningLocked()) return;
+    const enabled = packing.automaticPackingEnabled !== true;
+    const effect = enabled ? '주문 수집 시 자동 배정과 포장 추천을 시작합니다.' : '자동 배정과 포장 추천을 중단합니다.';
+    if (!window.confirm(`모든 직원의 자동 포장을 ${enabled ? '켤까요?' : '끌까요?'}\n${effect}\n기존 상자는 유지하고 직원의 포장 수정은 계속 학습합니다.`)) return;
+    setBusy(true);
+    try {
+      const data = await api(endpoint, { method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ expectedVersion: packing.version, automaticPackingEnabled: enabled }) });
+      setState(data);
+      message(data.automaticPackingEnabled === true ? '모든 직원의 자동 포장을 켰습니다.' : '모든 직원의 자동 포장을 껐습니다.');
+    } catch (error) {
+      if (error.status === 409) {
+        try {
+          setState(await api(endpoint));
+          message(`${error.message} 현재 자동 포장 설정을 다시 불러왔습니다.`, true);
+          return;
+        } catch { /* 설정을 확인할 수 없으면 마지막 조회 상태를 보존한다. */ }
+      }
+      message(`${error.message} 목록을 새로고침해 설정을 확인해 주세요.`, true);
+    } finally { setBusy(false); }
+  }
+
+  async function updateLearning(entry, kind, errorNotice) {
+    const orderItemId = entry.orderItemIds[0];
+    if (isBusy() || learningLocked() || learningByOrder.get(orderItemId) !== entry) return;
+    if (entry.needsReview || entry.learningState !== (kind === 'include' ? 'excluded' : 'applied')) return;
+    setBusy(true);
+    errorNotice.textContent = '';
+    try {
+      const data = await api(endpoint, { method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ expectedVersion: packing.version, learningAction: { kind, orderItemId } }) });
+      setState(data);
+      message(learningMessages[kind]);
+    } catch (error) {
+      errorNotice.textContent = error.status === 409 ? `${error.message} 목록을 새로고침해 주세요.` : error.message;
+    } finally { setBusy(false); }
+  }
+
+  function rowAction(label, target, run) {
+    const button = element('button', label, 'pack-row-action');
+    button.type = 'button';
+    button.disabled = Boolean(isEditingName());
+    button.setAttribute('aria-label', `${target} ${label}`);
+    button.addEventListener('click', () => {
+      if (!isBusy() && !dispatchChoices.length && !isEditingName()) run();
+    });
+    return button;
+  }
+
+  // A plan preview may contain an automatic seed. Only discard that generated
+  // preview when returning to the order list, never staff edits.
+  function editInList() {
+    if (hasSelection() || hasPlanEdits()) {
+      showPendingAction();
+      return false;
+    }
+    if (planMode || planOps.length) {
+      clearPlan();
+      setPlanMode(false);
+    }
+    return true;
+  }
+
+  function stageSuggestion(entry) {
+    if (learningByOrder.get(entry.orderItemIds[0]) !== entry || packing.automaticPackingEnabled !== true) return;
+    const quantities = countsByOrder(entry.boxes);
+    if (entry.orderItemIds.some(id => quantities.get(id) !== remaining.get(id)) || !editInList()) return;
+    draftBoxes.push(...entry.boxes.map(box => ({ items: box.items, suggestion: entry })));
+    render();
+  }
+
+  function appendLearning(target, entry, saved) {
+    const { status, learningState, boxes, orderItemIds, evidenceCount, evidenceDays, reason, needsReview } = entry;
+    const suggestion = status === 'suggested' && !needsReview;
+    const canExclude = learningState === 'applied';
+    const canInclude = learningState === 'excluded';
+    if (!needsReview && !suggestion && status !== 'auto' && !canExclude && !canInclude) {
+      target.append(element('small', '수동 포장'));
+      return;
+    }
+    const details = element('details', undefined, 'pack-learning');
+    details.open = Boolean(needsReview);
+    const title = needsReview ? '포장 확인 필요' : suggestion ? `포장 추천 · ${count(boxes.length)}상자`
+      : status === 'auto' ? '자동 포장' : !saved ? '포장 해제' : entry.canRelease ? '추천 반영' : '수동 포장';
+    const summary = element('summary');
+    if (status === 'auto') summary.append(element('span', '🤖', 'pack-auto-icon'));
+    summary.append(element('span', title));
+    if (!needsReview && (canExclude || canInclude)) {
+      summary.append(element('span', canExclude ? '학습 반영' : '학습 제외', 'pack-learning-state'));
+    }
+    details.append(summary);
+    if (needsReview || suggestion || status === 'auto') {
+      if (reason) details.append(element('small', reason, needsReview ? 'pack-learning-error' : undefined));
+      if (!needsReview && evidenceCount) {
+        details.append(element('small', `포장 이력 ${count(evidenceCount)}건 · ${count(evidenceDays)}일`));
+      }
+    }
+    if (suggestion) {
+      for (const [index, box] of boxes.entries()) {
+        const products = box.items.map(item => `${productLabel(orderById.get(item.orderItemId))} ${count(item.quantity)}개`);
+        details.append(element('div', `상자 ${index + 1} · ${products.join(' + ')}`, 'pack-learning-box'));
+      }
+    }
+    if (!needsReview && (canExclude || canInclude)) {
+      if (orderItemIds.length > 1) {
+        const numbers = orderItemIds.map(id => orderNumber(orderById.get(id)));
+        details.append(element('small', `상품주문 ${count(orderItemIds.length)}건 · ${numbers.join(', ')}`));
+      }
+      const errorNotice = element('small', '', 'pack-learning-error');
+      errorNotice.setAttribute('role', 'alert');
+      const button = element('button', canInclude ? '학습에 다시 포함' : '이 구성 학습 제외');
+      button.type = 'button';
+      button.hidden = learningLocked();
+      button.setAttribute('aria-label', `${orderNumber(orderById.get(orderItemIds[0]))} ${button.textContent}`);
+      button.addEventListener('click', () => updateLearning(entry, canInclude ? 'include' : 'exclude', errorNotice));
+      details.append(button, errorNotice);
+    }
+    target.append(details);
+  }
+
+  function appendPackingActions(target, orderId, box, shown, showLearning, split) {
+    if (box?.dispatched || (box && (!boxInScope(box) || shown.has(box)))) return;
+    if (box) shown.add(box);
+    if (box?.undoPreview) {
+      target.append(element('small', '복원 대기', 'pack-pending'));
+      return;
+    }
+    const entry = showLearning ? learningByOrder.get(orderId) : null;
+    const actions = element('div', undefined, 'pack-row-actions');
+    const saved = box && (box.savedBoxId ? packing.boxes.find(item => item.id === box.savedBoxId)
+      : Number.isInteger(box.id) ? box : null);
+    if (box?.draftIndex != null) {
+      const suggestion = box.suggestion;
+      if (suggestion && shown.has(suggestion)) return;
+      if (suggestion) shown.add(suggestion);
+      actions.append(element('small', suggestion ? '추천 저장 대기' : '저장 대기', 'pack-pending'));
+      actions.append(rowAction(suggestion ? '추천 취소' : '담기 취소', box.title, () => {
+        if (suggestion) draftBoxes = draftBoxes.filter(draft => draft.suggestion !== suggestion);
+        else draftBoxes.splice(box.draftIndex, 1);
+        render();
+      }));
+      target.append(actions);
+      return;
+    }
+    if (saved && !hasPlanEdits()) {
+      const grouped = saved.items.length > 1 || split;
+      if (grouped && (saved.displayNumber == null || saved.planOperation?.kind === 'seed' || entry?.canRelease)) {
+        actions.append(rowAction('포장 풀기', boxTitle(saved), () => {
+          if (saved.hasDeliveryOverride && !window.confirm('포장을 풀면 이 상자에 따로 지정한 배송 정보도 해제됩니다. 계속할까요?')) return;
+          if (editInList()) toggleRelease(saved.id);
+        }));
+      } else if (!planMode && saved.canUndo && !hasPackingChanges() && firstUndoAction(saved, shown)) {
+        const label = saved.planOperation.kind === 'merge' ? '합포장 되돌리기' : '분리 되돌리기';
+        actions.append(rowAction(label, boxTitle(saved), () => {
+          if (learningLocked()) return showPendingAction();
+          addPlanOperation({ kind: 'undo', box: saved.displayNumber });
+        }));
+      }
+    }
+    if (entry && !shown.has(entry) && (entry.needsReview || (!hasPlanEdits() && !entry.orderItemIds.some(id => pendingItems.has(id))))) {
+      shown.add(entry);
+      if (entry.status === 'suggested' && !entry.needsReview) {
+        actions.append(rowAction('추천 적용', orderNumber(orderById.get(orderId)), () => stageSuggestion(entry)));
+      }
+      appendLearning(actions, entry, saved);
+    } else if (saved && !learningByOrder.has(orderId) && !saved.needsReview && (saved.items.length > 1 || saved.planOperation?.kind !== 'seed')) {
+      actions.append(element('small', '수동 포장'));
+    }
+    if (saved?.needsReview && !entry?.needsReview) actions.append(element('small', '포장 확인 필요', 'pack-learning-error'));
+    if (actions.children.length) target.append(actions);
+  }
+
+  function picker(orderId, allocations, { shownPacking, split, canPick = true, showLearning = canPick } = {}) {
     const content = document.createDocumentFragment();
     for (const { box, quantity } of allocations) {
       content.append(element('small', box.title + ' · ' + count(quantity) + '개', 'box-allocation'));
+      appendPackingActions(content, orderId, box, shownPacking, showLearning, split);
+    }
+    if (showLearning && !allocations.length) appendPackingActions(content, orderId, null, shownPacking, true);
+    if (showLearning) {
+      for (const id of releasedBoxes) {
+        const box = packing.boxes.find(item => item.id === id);
+        if (shownPacking.has(box) || !box.items.some(item => item.orderItemId === orderId)) continue;
+        shownPacking.add(box);
+        if (draftBoxes.length && box.items.some(item => remaining.get(item.orderItemId) < item.quantity)) continue;
+        const notice = element('div', undefined, 'pack-row-actions');
+        notice.append(element('small', boxTitle(box) + ' 풀기 대기', 'pack-pending'),
+          rowAction('풀기 취소', boxTitle(box), () => toggleRelease(id)));
+        content.append(notice);
+      }
     }
     if (!canPick || planMode || planOps.length) return content;
     const available = remaining.get(orderId) || 0;
     if (available <= 0) {
       selectedItems.delete(orderId);
-      return allocations.length ? content : element('small', packing && orderById.get(orderId)?.allocatedQuantity ? '배정 완료' : '—');
+      if (!allocations.length) content.append(element('small', packing && orderById.get(orderId)?.allocatedQuantity ? '배정 완료' : '—'));
+      return content;
     }
     const control = element('div', undefined, 'pack-picker');
     const order = orderById.get(orderId), check = element('input');
     check.type = 'checkbox'; check.checked = selectedItems.has(orderId);
+    check.disabled = Boolean(isEditingName());
     check.setAttribute('aria-label', `${orderNumber(order)} 포장 선택`);
     const quantity = element('input'); quantity.type = 'number'; quantity.inputMode = 'numeric';
     quantity.setAttribute('aria-label', `${orderNumber(order)} 담을 수량`);
@@ -386,6 +619,7 @@ export function createPackingEditor({ api, providerNames, isBusy, setBusy, messa
     if (selectedItems.get(orderId) > available) selectedItems.set(orderId, available);
     quantity.value = String(selectedItems.get(orderId) ?? available);
     check.addEventListener('change', () => {
+      if (isBusy() || isEditingName() || dispatchChoices.length) { check.checked = selectedItems.has(orderId); return; }
       packingFeedback();
       quantity.disabled = !check.checked;
       if (check.checked) selectedItems.set(orderId, Number(quantity.value));
@@ -402,34 +636,30 @@ export function createPackingEditor({ api, providerNames, isBusy, setBusy, messa
     return content;
   }
 
-  function boxRow(box, title) {
-    const row = element('li', undefined, 'pack-box'), body = element('div', undefined, 'pack-box-body');
-    const items = element('ul', undefined, 'pack-box-items'), recipients = new Set();
-    if (box.shipping?.recipient) recipients.add(box.shipping.recipient);
-    for (const item of box.items) {
-      const order = orderById.get(item.orderItemId);
-      const line = element('li', `${productLabel(order)} · ${count(item.quantity)}개`);
-      if (order) {
-        if (!box.shipping?.recipient) recipients.add(order.recipient || '수취인 미확인');
-        line.append(element('small', orderNumber(order), 'pack-box-meta'));
-      }
-      items.append(line);
-    }
-    body.append(element('strong', `${title} · ${count(boxQuantity(box))}개`));
-    if (box.needsReview) body.append(element('span', '배송 정보 확인 필요', 'pack-box-review'));
-    if (recipients.size) body.append(element('small', [...recipients].join(' · '), 'pack-box-meta'));
-    body.append(items); row.append(body);
-    return row;
+  function firstUndoAction(box, shown) {
+    if (box.planOperation.kind !== 'split') return true;
+    const group = 'split:' + box.planOperation.outputNumbers.join(',');
+    if (shown.has(group)) return false;
+    shown.add(group);
+    return true;
   }
 
   function renderPlan() {
     const active = Boolean(planMode && packing);
     $('packing-plan').hidden = !active;
-    if (!active) return;
+    if (!active) {
+      $('packing-plan-boxes').replaceChildren();
+      return;
+    }
     const boxes = visiblePlanBoxes();
+    const parts = new Map();
+    for (const box of boxes) {
+      for (const item of box.items) parts.set(item.orderItemId, (parts.get(item.orderItemId) || 0) + 1);
+    }
     const orders = new Map(getOrders().map(order => [order.id, order]));
     $('packing-plan-empty').hidden = Boolean(boxes.length);
     const fragment = document.createDocumentFragment();
+    const shownLearning = new Set();
     for (const box of boxes) {
       const editable = editablePlanBox(box), number = box.displayNumber;
       const combined = box.planOperation?.kind === 'merge';
@@ -447,17 +677,18 @@ export function createPackingEditor({ api, providerNames, isBusy, setBusy, messa
         selection.addEventListener('change', () => {
           if (selection.checked) selectedPlanBoxes.add(number);
           else selectedPlanBoxes.delete(number);
-          packingFeedback(); syncToolbar(isBusy());
+          packingFeedback(); syncControls();
         });
         heading.append(selection);
       }
       heading.append(label, element('small', `총 ${count(boxQuantity(box))}개`));
-      if (combined) heading.append(element('span', '합배송', 'pack-plan-kind'));
-      if (sources.some(source => source.planOperation?.kind === 'split')) {
+      if (box.items.length > 1) heading.append(element('span', '합배송', 'pack-plan-kind'));
+      const split = box.items.some(({ orderItemId }) => parts.get(orderItemId) > 1 || orders.get(orderItemId)?.registeredQuantity > 0);
+      if (split) {
         heading.append(element('span', '분리배송', 'pack-plan-kind pack-plan-kind-split'));
       }
       const actions = element('div', undefined, 'pack-plan-card-actions');
-      if (canUndoPlanBox(box)) {
+      if (canUndoPlanBox(box) && firstUndoAction(box, shownLearning)) {
         const kind = combined ? '합포장' : '분리';
         const undo = element('button', `${kind} 되돌리기`);
         undo.type = 'button'; undo.setAttribute('aria-label', `${title} ${kind} 되돌리기`);
@@ -485,7 +716,8 @@ export function createPackingEditor({ api, providerNames, isBusy, setBusy, messa
         card.append(delivery);
       }
       if (box.needsReview || !boxInScope(box)) {
-        card.append(element('p', box.needsReview ? '배송 정보 확인 필요' : '함께 담긴 주문을 모두 조회하면 상자를 변경할 수 있습니다.',
+        card.append(element('p', !boxInScope(box) ? '함께 담긴 주문을 모두 조회하면 상자를 변경할 수 있습니다.'
+          : box.canUndo ? '합포장을 되돌리면 주문별로 출고 여부를 다시 확인합니다.' : '주문 상태와 배송 정보를 확인해 주세요.',
           'pack-plan-note'));
       }
       const content = element('ul', undefined, 'pack-plan-items');
@@ -495,20 +727,19 @@ export function createPackingEditor({ api, providerNames, isBusy, setBusy, messa
           if (combined) line.append(element('span', String(source.displayNumber), 'pack-plan-source'));
           line.append(element('strong', productLabel(product)), element('span', `${count(item.quantity)}개`, 'pack-plan-quantity'));
           if (product) line.append(element('small', orderNumber(product), 'pack-box-meta'));
-          if (editable && item.quantity > 1 && (combined || box.items.length === 1)) {
+          if (editable && !combined && item.quantity > 1 && box.items.length === 1) {
             const split = element('button', '포장 분할', 'pack-plan-split');
             split.type = 'button';
-            split.setAttribute('aria-label', combined ? `${title} ${productLabel(product)} 포장 분할` : `${title} 나누기`);
-            split.addEventListener('click', () => {
-              if (combined) message('이 상품을 분할하려면 합포장 되돌리기를 먼저 실행해 주세요.');
-              else openPlanSplit(box);
-            });
+            split.setAttribute('aria-label', `${title} 나누기`);
+            split.addEventListener('click', () => openPlanSplit(box));
             line.append(split);
           }
           content.append(line);
         }
       }
-      card.append(content); fragment.append(card);
+      card.append(content);
+      appendPackingActions(card, orderId, box, shownLearning, true, split);
+      fragment.append(card);
     }
     $('packing-plan-boxes').replaceChildren(fragment);
     if (initialPlanLink) {
@@ -569,42 +800,6 @@ export function createPackingEditor({ api, providerNames, isBusy, setBusy, messa
     addPlanOperation({ kind: 'split', box, quantities });
   }
 
-  function renderBoxes(boxes) {
-    const saved = document.createDocumentFragment();
-    for (const box of boxes) {
-      const released = releasedBoxes.has(box.id), row = boxRow(box, `상자 ${box.id}`);
-      row.classList.toggle('is-released', released);
-      if (released) row.querySelector('.pack-box-body').append(element('small', '풀기 예정', 'pack-box-meta'));
-      const button = element('button', released ? '풀기 취소' : '다시 포장');
-      button.type = 'button'; button.dataset.box = String(box.id);
-      button.setAttribute('aria-label', `상자 ${box.id} ${button.textContent}`);
-      button.addEventListener('click', () => toggleRelease(box.id));
-      row.append(button); saved.append(row);
-    }
-    $('saved-boxes').replaceChildren(saved);
-    $('saved-count').textContent = `${count(boxes.length)}개`;
-    $('saved-section').hidden = !boxes.length;
-  }
-
-  function renderPreview() {
-    $('packing-preview').hidden = !hasChanges();
-    const changes = [];
-    if (releasedBoxes.size) changes.push(`상자 ${count(releasedBoxes.size)}개 풀기`);
-    if (draftBoxes.length) changes.push(`상자 ${count(draftBoxes.length)}개 추가`);
-    const unallocated = [...remaining].reduce((sum, [id, value]) => sum + (inScope(id) ? Math.max(0, value) : 0), 0);
-    changes.push(`저장 후 미배정 ${count(unallocated)}개`);
-    $('preview-summary').textContent = changes.join(' · ');
-    const draft = document.createDocumentFragment();
-    for (const [index, box] of draftBoxes.entries()) {
-      const row = boxRow(box, `새 상자 ${index + 1}`);
-      const button = element('button', '빼기'); button.type = 'button';
-      button.setAttribute('aria-label', `새 상자 ${index + 1} 빼기`);
-      button.addEventListener('click', () => { draftBoxes.splice(index, 1); render(); });
-      row.append(button); draft.append(row);
-    }
-    $('draft-boxes').replaceChildren(draft);
-  }
-
   function closeDispatch() {
     $('dispatch-preview').hidden = true;
     $('dispatch-selected').hidden = true;
@@ -616,36 +811,45 @@ export function createPackingEditor({ api, providerNames, isBusy, setBusy, messa
     const { scrollX, scrollY } = window;
     remaining = packing ? remainingQuantities() : new Map();
     const listedOrders = getOrders();
+    learningByOrder.clear();
+    pendingItems.clear();
+    for (const box of [...draftBoxes, ...(packing?.boxes || []).filter(box => releasedBoxes.has(box.id))]) {
+      for (const item of box.items) pendingItems.add(item.orderItemId);
+    }
+    const listed = new Map(listedOrders.map(order => [order.id, order]));
+    for (const entry of packing?.learning || []) {
+      if (entry.orderItemIds.every(id => {
+        const order = listed.get(id);
+        return inScope(id) && order && (entry.needsReview || order.state === 'pending') && order.quantity === orderById.get(id)?.quantity;
+      })) for (const id of entry.orderItemIds) learningByOrder.set(id, entry);
+    }
     planOrderPositions = new Map(listedOrders.map(({ id }, index) => [id, index]));
     planBoxes = packing ? projectedPlan(packing, planOps, orderById) : [];
     packingFeedback();
     renderOrders();
     renderPlan();
-    const boxes = packing?.boxes.filter(boxInScope) || [];
+    const visible = visibleBoxes(), boxes = visible.filter(boxInScope);
     const orders = packing?.orders.filter(order => inScope(order.id)) || [];
-    const legacy = boxes.filter(box => box.displayNumber == null);
-    $('packing').hidden = planMode || !legacy.length && !hasPackingChanges();
     const excluded = renderDispatchExclusions(listedOrders);
     $('dispatch-section').hidden = !orders.length && !boxes.length && !excluded;
     closeDispatch();
     if (packing) {
       const reviewBoxCount = boxes.filter(box => box.needsReview).length;
-      const allocatedQuantity = orders.reduce((sum, order) => sum + order.allocatedQuantity, 0);
-      const unallocatedQuantity = orders.reduce((sum, order) => sum + order.availableQuantity, 0);
+      const allocations = countsByOrder(visible);
+      const allocatedQuantity = orders.reduce((sum, order) => sum + (allocations.get(order.id) || 0), 0);
+      const unallocatedQuantity = orders.reduce((sum, order) => sum + (remaining.get(order.id) || 0), 0);
       const plannedBoxes = planMode && visiblePlanBoxes();
       const planned = plannedBoxes && countsByOrder(plannedBoxes);
       const summary = planned ? [
         `포장계획 ${count(plannedBoxes.length)}상자`,
         `배정 ${count(orders.reduce((sum, order) => sum + (planned.get(order.id) || 0), 0))}개`,
         `미배정 ${count(orders.reduce((sum, order) => sum + (order.state === 'pending' ? Math.max(0, order.quantity - (planned.get(order.id) || 0)) : 0), 0))}개`,
-      ] : [`저장한 상자 ${count(boxes.length)}개`, `배정 ${count(allocatedQuantity)}개`, `미배정 ${count(unallocatedQuantity)}개`];
+      ] : [`${hasPackingChanges() || hasPlanEdits() ? '저장 예정' : '저장한 상자'} ${count(boxes.length)}개`, `배정 ${count(allocatedQuantity)}개`, `미배정 ${count(unallocatedQuantity)}개`];
       if (reviewBoxCount) summary.push(`확인 필요 상자 ${count(reviewBoxCount)}개`);
       if (packing.boxes.some(box => !boxInScope(box) && box.items.some(item => inScope(item.orderItemId)))) {
         summary.push('함께 담긴 주문을 모두 조회하면 상자를 변경하거나 출고할 수 있습니다.');
       }
       $('packing-summary').textContent = summary.join(' · ');
-      $('dispatch-available').textContent = `등록 가능 ${count(eligibleDispatch().length)}상자`;
-      renderBoxes(legacy); renderPreview();
     } else $('packing-summary').textContent = '';
     syncControls();
     if (window.scrollX !== scrollX || window.scrollY !== scrollY) {
@@ -659,12 +863,11 @@ export function createPackingEditor({ api, providerNames, isBusy, setBusy, messa
     if (restoring) {
       if ([...remainingQuantities().values()].some(value => value < 0)) {
         releasedBoxes.add(boxId);
-        message('이 상자의 상품을 담은 새 상자를 먼저 빼 주세요.', true);
+        packingFeedback('같은 상품을 담은 새 상자에서 담기 취소를 먼저 눌러 주세요.', true);
         return;
       }
     } else releasedBoxes.add(boxId);
-    render(); message(restoring ? '' : `상자 ${boxId}의 상품을 다시 담을 수 있습니다.`);
-    $('saved-boxes').querySelector(`[data-box="${boxId}"]`)?.focus();
+    render();
   }
 
   function addBox(event) {
@@ -690,26 +893,30 @@ export function createPackingEditor({ api, providerNames, isBusy, setBusy, messa
     $('save-packing').focus({ preventScroll: true });
   }
 
-  function discardChanges(keepSelection = false) {
-    releasedBoxes.clear(); draftBoxes = [];
-    if (!keepSelection) selectedItems.clear();
+  function discardChanges() {
+    releasedBoxes.clear(); draftBoxes = []; selectedItems.clear(); clearPlan();
   }
 
-  function setState(data, orderIds, keepSelection = false) {
+  function setState(data, orderIds) {
     if (orderIds !== undefined) scopeOrderIds = new Set(orderIds);
     addressReviewEnabled = data ? data.addressReviewEnabled ?? addressReviewEnabled : false;
     packing = data; orderById = new Map((data?.orders || []).map(order => [order.id, order]));
-    discardChanges(keepSelection); clearPlan(); seedPlan(); render();
+    discardChanges(); seedPlan(); render();
   }
 
   async function savePacking() {
-    if (isBusy() || !hasPackingChanges()) return;
+    if (!planMode && hasPlanEdits()) return savePlan();
+    if (isBusy() || selectedItems.size || !hasPackingChanges()) return;
     setBusy(true); packingFeedback('포장 변경을 저장하고 있습니다.');
     try {
+      const suggestion = draftBoxes[0]?.suggestion;
+      const change = suggestion && !releasedBoxes.size && draftBoxes.every(box => box.suggestion === suggestion)
+        ? { learningAction: { kind: 'apply', orderItemId: suggestion.orderItemIds[0] } }
+        : { removeBoxIds: [...releasedBoxes], boxes: draftBoxes.map(({ items }) => ({ items })) };
       const data = await api(endpoint, { method: 'PATCH', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ expectedVersion: packing.version, removeBoxIds: [...releasedBoxes],
-          boxes: draftBoxes.map(({ items }) => ({ items })) }) });
-      setState(data, undefined, true);
+        body: JSON.stringify({ expectedVersion: packing.version, ...change }) });
+      setState(data);
+      message('포장 변경을 저장했습니다.');
     } catch (error) {
       packingFeedback(error.status === 409 ? `${error.message} 변경을 취소하고 목록을 새로고침할 수 있습니다.` : error.message, true);
     } finally { setBusy(false); }
@@ -769,7 +976,7 @@ export function createPackingEditor({ api, providerNames, isBusy, setBusy, messa
 
   async function openDispatch() {
     if (isBusy() || !packing) return;
-    if (hasChanges()) { message('포장 변경을 먼저 저장하거나 취소해 주세요.', true); return; }
+    if (dispatchBlocked()) return;
     if (addressReviewEnabled) {
       const candidates = eligibleDispatch(true);
       if (!candidates.length) return;
@@ -801,7 +1008,7 @@ export function createPackingEditor({ api, providerNames, isBusy, setBusy, messa
 
   async function registerDispatch() {
     const selected = dispatchChoices.filter(choice => choice.checked);
-    if (isBusy() || hasChanges() || !selected.length) return;
+    if (isBusy() || dispatchBlocked() || !selected.length) return;
     setBusy(true); message('출고 등록 중…');
     try {
       const data = await api('/api/order-intake/dispatch', dispatchRequest(selected));
@@ -817,6 +1024,7 @@ export function createPackingEditor({ api, providerNames, isBusy, setBusy, messa
 
   $('pack-form').addEventListener('submit', addBox);
   $('clear-pack-selection').addEventListener('click', () => { selectedItems.clear(); selectedPlanBoxes.clear(); render(); });
+  $('automatic-packing-toggle').addEventListener('click', toggleAutomaticPacking);
   $('packing-plan-toggle').addEventListener('click', togglePlan);
   $('merge-plan-boxes').addEventListener('click', mergePlanBoxes);
   $('save-packing-plan').addEventListener('click', savePlan);
@@ -833,5 +1041,5 @@ export function createPackingEditor({ api, providerNames, isBusy, setBusy, messa
   $('open-dispatch').addEventListener('click', openDispatch);
   $('cancel-dispatch').addEventListener('click', () => { closeDispatch(); syncControls(); $('open-dispatch').focus(); });
   $('confirm-dispatch').addEventListener('click', registerDispatch);
-  return { setState, picker, visibleBoxes, plannedOrderIds, order: id => orderById.get(id), version: () => packing?.version, hasChanges, syncControls };
+  return { setState, picker, visibleBoxes, plannedOrderIds, order: id => orderById.get(id), version: () => packing?.version, hasChanges, showPendingAction, syncControls };
 }

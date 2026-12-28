@@ -21,6 +21,7 @@ import { createNaverClient } from './lib/naver.mjs';
 import { refreshOrderChannelStatus } from './lib/order-channel-status.mjs';
 import { orderStatusHistory } from './lib/order-status-history.mjs';
 import { createNaverDispatchSchedule } from './lib/naver-dispatch-schedule.mjs';
+import { refreshPackingModel } from './lib/packing-learning.mjs';
 import { previewShippingBoard } from './lib/shipping-preview.mjs';
 import { salesSettlement, coupangCommissionRate, setCoupangCommissionRate } from './lib/settlement.mjs';
 import { productCatalog, addProduct, linkProductName, productCostHistory, addProductCost, setProductShippingFee } from './lib/products.mjs';
@@ -610,6 +611,8 @@ export function createApp({ databaseKey, databasePath = process.env.DATABASE_PAT
   app.locals.runInvoiceUnpackedExpiry = () => expireInvoiceUnpacked(db, audit.scheduledInvoiceUnpackedExpiry);
   let naverCheckTimer, naverCheck;
   function runScheduledNaverCheck() {
+    try { refreshPackingModel(db); }
+    catch { console.error('포장 이력 야간 학습을 마치지 못했습니다.'); }
     try { app.locals.runInvoiceUnpackedExpiry(); }
     catch { console.error('송장 입력 미포장 상태를 자동 해제하지 못했습니다.'); }
     if (naverCheck) return;

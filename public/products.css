@@ -8,8 +8,8 @@ html:not([data-role="admin"]) .catalog-table :is(th,td):nth-child(6) { display: 
 .product-name-field { flex: 1; min-width: 220px; }
 .product-form input { width: 100%; }
 #product-barcode { width: 200px; font-variant-numeric: tabular-nums; }
-.products-page .primary { background: var(--navy); border-color: var(--navy); }
-.products-page .primary:hover:not(:disabled) { background: #23304f; }
+.products-page .primary { background: var(--action); border-color: var(--action); }
+.products-page .primary:hover:not(:disabled) { background: var(--action-hover); }
 .product-section { margin-top: 20px; }
 .product-count { margin-left: 8px; font-size: 12px; color: #666; font-weight: 400; }
 .products-page .toolbar { padding: 10px 20px; }
@@ -41,7 +41,7 @@ html:not([data-role="admin"]) .catalog-table :is(th,td):nth-child(6) { display: 
 .catalog-table td:first-child { font-family: var(--mono); font-variant-numeric: tabular-nums; }
 .catalog-table :is(th,td):nth-child(n+3) { text-align: right; }
 .catalog-table td:nth-child(n+4) { font-variant-numeric: tabular-nums; }
-.cost-dialog { width: min(560px, calc(100% - 24px)); padding: 20px; border: 1px solid var(--border); border-radius: 12px; color: var(--navy); }
+.cost-dialog { width: min(560px, calc(100% - 24px)); padding: 20px; border: 1px solid var(--border); border-radius: 12px; color: var(--text); }
 .cost-dialog::backdrop { background: rgba(12, 21, 52, .42); }
 .cost-dialog h3 { margin: 16px 0 8px; font-size: 13px; }
 #cost-product { margin: 8px 0 16px; overflow-wrap: anywhere; }
@@ -61,3 +61,5 @@ html:not([data-role="admin"]) .catalog-table :is(th,td):nth-child(6) { display: 
   #product-barcode { width: 100%; }
   .products-page .table-footer span { display: block; }
 }
+
+:root[data-theme="dark"] :is(.product-count, .product-empty) { color: var(--muted); }

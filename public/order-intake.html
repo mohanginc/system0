@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>주문 수집 및 관리 · system0</title>
   <link rel="icon" type="image/svg+xml" href="/assets/brand-star.svg">
+  <script src="/theme.js"></script>
   <link rel="stylesheet" href="/styles.css">
   <link rel="stylesheet" href="/order-intake.css">
   <link rel="stylesheet" href="/order-packing.css">
@@ -55,7 +56,11 @@
             </button>
           </div>
           <div class="intake-actions">
+            <button id="reload-packing" type="button" hidden disabled>목록 새로고침</button>
             <button id="retry-button" type="button" hidden>상품명 정리 재시도</button>
+            <button id="automatic-packing-toggle" type="button" role="switch" aria-label="자동 포장" aria-checked="false" title="모든 직원에게 적용" hidden disabled>
+              <span id="automatic-packing-label">자동 포장 꺼짐</span><span class="pack-plan-switch-track" aria-hidden="true"></span>
+            </button>
             <button id="packing-plan-toggle" type="button" role="switch" aria-checked="false" aria-controls="packing-plan">
               포장계획 <span class="pack-plan-switch-track" aria-hidden="true"></span>
             </button>
@@ -63,7 +68,10 @@
             <label class="intake-freeze-option"><input id="intake-freeze" type="checkbox"> 상단 틀 고정</label>
           </div>
         </div>
-        <p id="intake-summary"></p>
+        <div class="intake-summaries">
+          <p id="intake-summary"></p>
+          <p id="packing-summary" class="pack-summary" hidden></p>
+        </div>
         <form id="intake-search" class="intake-search" role="search" aria-label="저장된 주문 검색">
           <div class="intake-search-period" role="group" aria-labelledby="search-period-label">
             <span id="search-period-label">작업일</span>
@@ -75,6 +83,19 @@
           <button class="primary" type="submit">검색</button>
           <button id="reset-search" type="button">초기화</button>
         </form>
+        <section id="packing-toolbar" class="pack-toolbar" aria-label="포장 작업" hidden>
+          <p id="packing-toolbar-summary" class="pack-summary" aria-live="polite"></p>
+          <p id="pack-feedback" role="status" hidden></p>
+          <div class="pack-toolbar-actions">
+            <button id="clear-pack-selection" type="button" hidden>선택 해제</button>
+            <button id="add-box" class="primary" type="submit" form="pack-form" hidden>상자 만들기</button>
+            <button id="discard-changes" type="button" hidden>변경 취소</button>
+            <button id="save-packing" class="primary" type="button" hidden>포장 변경 저장</button>
+            <button id="merge-plan-boxes" type="button" hidden>선택 상자 합포장</button>
+            <button id="discard-packing-plan" type="button" hidden>포장계획 변경 취소</button>
+            <button id="save-packing-plan" class="primary" type="button" hidden>포장계획 저장</button>
+          </div>
+        </section>
       </div>
       <section id="packing-plan" class="packing-plan" aria-label="포장계획" hidden>
         <fieldset id="packing-plan-controls"><div id="packing-plan-boxes" class="packing-plan-boxes"></div></fieldset>
@@ -83,45 +104,13 @@
       <form id="pack-form" novalidate>
         <fieldset id="pick-controls" disabled>
           <table id="intake-table" class="intake-table" hidden>
-            <thead><tr><th scope="col">주문 · 배송 정보</th><th scope="col">상품 · 수량</th><th scope="col">상태 · 작업</th><th scope="col" id="packing-header">상자에 담기</th></tr></thead>
+            <thead><tr><th scope="col">주문 · 배송 정보</th><th scope="col">상품 · 수량</th><th scope="col">상태 · 작업</th><th scope="col" id="packing-header">포장</th></tr></thead>
             <tbody id="intake-rows"></tbody>
           </table>
         </fieldset>
       </form>
       <p id="intake-empty" class="intake-empty">수집한 주문을 불러오는 중입니다.</p>
-      <div id="pack-actions" class="pack-actions" hidden>
-        <p id="packing-summary" class="pack-summary"></p>
-        <button id="reload-packing" type="button" disabled>목록 새로고침</button>
-      </div>
     </section>
-    <section id="packing-toolbar" class="pack-toolbar" aria-label="포장 작업" hidden>
-      <p id="packing-toolbar-summary" class="pack-summary" aria-live="polite"></p>
-      <p id="pack-feedback" role="status" hidden></p>
-      <div class="pack-toolbar-actions">
-        <button id="clear-pack-selection" type="button" hidden>선택 해제</button>
-        <button id="add-box" class="primary" type="submit" form="pack-form" hidden>상자 만들기</button>
-        <button id="save-packing" class="primary" type="button" hidden>포장 변경 저장</button>
-        <button id="merge-plan-boxes" type="button" hidden>선택 상자 합포장</button>
-        <button id="discard-packing-plan" type="button" hidden>포장계획 변경 취소</button>
-        <button id="save-packing-plan" class="primary" type="button" hidden>포장계획 저장</button>
-      </div>
-    </section>
-    <div id="packing" class="pack-layout" hidden>
-      <section id="packing-preview" class="review-card pack-preview" aria-labelledby="packing-preview-title" hidden>
-        <div class="pack-section-heading"><h2 id="packing-preview-title">저장할 포장 변경</h2></div>
-        <p id="preview-summary" class="pack-summary"></p>
-        <fieldset id="preview-controls" disabled>
-          <ul id="draft-boxes" class="pack-list"></ul>
-          <div class="pack-actions">
-            <button id="discard-changes" type="button">변경 취소</button>
-          </div>
-        </fieldset>
-      </section>
-      <section id="saved-section" class="review-card" aria-labelledby="saved-boxes-title" hidden>
-        <div class="pack-section-heading"><h2 id="saved-boxes-title">저장한 상자</h2><span id="saved-count"></span></div>
-        <fieldset id="saved-controls" disabled><ul id="saved-boxes" class="pack-list"></ul></fieldset>
-      </section>
-    </div>
     <section id="dispatch-section" class="review-card dispatch-section" aria-labelledby="dispatch-title" hidden>
       <div class="pack-section-heading">
         <h2 id="dispatch-title">출고 등록</h2><span id="dispatch-available"></span>

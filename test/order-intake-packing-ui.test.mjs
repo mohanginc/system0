@@ -36,15 +36,15 @@ class Node {
     return cell;
   }
   addEventListener(name, listener) { this.listeners[name] = listener; }
-  setAttribute() {}
+  setAttribute(name, value) { (this.attributes ??= {})[name] = value; }
   focus() { this.focused = true; }
   select() {}
   showModal() { this.open = true; }
   close() { this.open = false; this.listeners.close?.(); }
-  querySelector() { return null; }
+  querySelector(selector) { return selector.startsWith('.') ? findClass(this, selector.slice(1)) : null; }
 }
 
-function render(orders, boxes, { packingOrders = orders, scopeOrderIds, dispatchBoxes = [], plan, version, hash, fetch, addressReviewEnabled } = {}) {
+function render(orders, boxes, { packingOrders = orders, scopeOrderIds, dispatchBoxes = [], plan, version, hash, fetch, addressReviewEnabled, learning, automaticPackingEnabled } = {}) {
   const nodes = new Map();
   const get = id => {
     const rows = nodes.get('intake-rows');
@@ -53,13 +53,15 @@ function render(orders, boxes, { packingOrders = orders, scopeOrderIds, dispatch
     if (!nodes.has(id)) nodes.set(id, new Node('div'));
     return nodes.get(id);
   };
-  get('intake-table').tHead = { rows: [{ cells: ['주문 · 배송 정보', '상품 · 수량', '상태 · 작업', '상자에 담기'].map(textContent => ({ textContent })) }] };
+  get('intake-table').tHead = { rows: [{ cells: ['주문 · 배송 정보', '상품 · 수량', '상태 · 작업', '포장'].map(textContent => ({ textContent })) }] };
   const context = vm.createContext({ document: { getElementById: get, createElement: tag => new Node(tag),
-    createDocumentFragment: () => new Node('fragment'), querySelectorAll: () => [] },
+    createDocumentFragment: () => new Node('fragment'), querySelectorAll: selector => selector === '.pack-learning button'
+      ? [get('intake-rows'), get('packing-plan-boxes')].flatMap(root => descendants(root, node => node.classList.contains('pack-learning')))
+        .flatMap(panel => descendants(panel, child => child.tagName === 'button')) : [] },
     window: { confirm: () => true, location: { hash } }, AbortSignal, URLSearchParams, File, FormData, crypto: { randomUUID },
     Option: class extends Node {
       constructor(text, value) { super('option'); this.textContent = text; this.value = value; }
-    }, fetch, orders, boxes, packingOrders, scopeOrderIds, dispatchBoxes, plan, version, addressReviewEnabled });
+    }, fetch, orders, boxes, packingOrders, scopeOrderIds, dispatchBoxes, plan, version, addressReviewEnabled, learning, automaticPackingEnabled });
   const end = intakeSource.indexOf('\ninitIntakeFreeze();');
   assert.ok(end > 0);
   vm.runInContext(`const { createPackingEditor, orderNumber } = (() => {
@@ -72,7 +74,7 @@ function render(orders, boxes, { packingOrders = orders, scopeOrderIds, dispatch
     })();
     ${intakeSource.slice(0, end)}
     ordersData = { orders, dispatchBoxes, summary: {} };
-    editor.setState({ orders: packingOrders, boxes, plan, version, addressReviewEnabled }, scopeOrderIds);`, context);
+    editor.setState({ orders: packingOrders, boxes, plan, version, addressReviewEnabled, learning, automaticPackingEnabled }, scopeOrderIds);`, context);
   const readOrders = () => get('intake-rows').children.filter(row => !isChannelHeading(row));
   return { rows: readOrders(), count: get('row-count').textContent, get, readOrders, run: code => vm.runInContext(code, context),
     rerender(nextOrders) {
@@ -98,6 +100,420 @@ const planCards = get => get('packing-plan-boxes').children;
 const planCard = (get, number) => planCards(get).find(card => card.dataset.boxNumber === number);
 const action = (node, text) => descendants(node, el => el.tagName === 'button' && el.textContent === text)[0];
 
+test('자동 포장을 끄면 추천이 사라지고 이미 자동 배정된 상자는 풀기만 가능하다', async () => {
+  const orders = [order(1, 1, 1), order(3, 1, 1), { ...order(2, 2, 0), availableQuantity: 2 }];
+  const boxes = [box(12, [1, 1], [3, 1])];
+  const saved = { orderItemIds: [1, 3], status: 'auto', boxes, canRelease: true, learningState: 'none' };
+  const suggested = { orderItemIds: [2], status: 'suggested', boxes: [box(13, [2, 1]), box(14, [2, 1])] };
+  const calls = [];
+  const { get, run } = render(orders, boxes, { fetch: async (url, options) => {
+    calls.push([url, options.method || 'GET', options.body && JSON.parse(options.body)]);
+    const enabled = calls.length === 2;
+    return { ok: true, json: async () => ({ orders, boxes, version: 'v' + calls.length, automaticPackingEnabled: enabled,
+      learning: enabled ? [saved, suggested] : [saved] }) };
+  } });
+  const toggle = get('automatic-packing-toggle'), label = get('automatic-packing-label');
+  assert.equal(label.textContent, '자동 포장 꺼짐');
+  assert.equal(toggle.attributes['aria-checked'], 'false');
+  await run('updateOrders({ orders, summary: {} })');
+  assert.equal(toggle.attributes['aria-checked'], 'false');
+  assert.equal(label.textContent, '자동 포장 꺼짐');
+  run('window.confirm = text => { window.notice = text; return false; }');
+  await toggle.listeners.click();
+  assert.match(run('window.notice'), /모든 직원.*켤까요[\s\S]*기존 상자.*계속 학습/);
+  assert.equal(calls.length, 1);
+  run('window.confirm = () => true');
+  await toggle.listeners.click();
+  assert.equal(label.textContent, '자동 포장 켜짐');
+  assert.equal(toggle.attributes['aria-checked'], 'true');
+  assert.ok(action(get('intake-rows'), '추천 적용'));
+  assert.doesNotMatch(get('intake-rows').textContent, /학습/);
+  await toggle.listeners.click();
+  assert.equal(label.textContent, '자동 포장 꺼짐');
+  assert.equal(action(get('intake-rows'), '추천 적용'), undefined);
+  assert.ok(action(get('intake-rows'), '포장 풀기'));
+  assert.doesNotMatch(get('intake-rows').textContent, /학습/);
+  assert.match(get('intake-rows').textContent, /상자 12 · 1개/);
+  assert.deepEqual(calls, [
+    ['/api/order-intake/packing', 'GET', undefined],
+    ['/api/order-intake/packing', 'PATCH', { expectedVersion: 'v1', automaticPackingEnabled: true }],
+    ['/api/order-intake/packing', 'PATCH', { expectedVersion: 'v2', automaticPackingEnabled: false }],
+  ]);
+});
+
+test('자동 포장 설정 충돌은 재저장 없이 서버값을 조회하고 요청 실패 시 마지막 확인값을 표시한다', async () => {
+  const calls = [];
+  const { get, run } = render([], [], { version: 'old', automaticPackingEnabled: false, fetch: async (url, options) => {
+    calls.push(options.method || 'GET');
+    if (calls.length === 1) return { ok: false, status: 409, json: async () => ({ error: '포장 상태 변경' }) };
+    if (calls.length === 2) return { ok: true, json: async () => ({ orders: [], boxes: [], version: 'new', automaticPackingEnabled: true }) };
+    return { ok: false, status: 503, json: async () => ({ error: '서버 연결 오류' }) };
+  } });
+  const toggle = get('automatic-packing-toggle');
+  assert.equal(toggle.hidden, false);
+  const change = toggle.listeners.click();
+  assert.equal(toggle.disabled, true);
+  await toggle.listeners.click();
+  await change;
+  assert.deepEqual(calls, ['PATCH', 'GET']);
+  assert.match(get('intake-message').textContent, /포장 상태 변경.*다시 불러왔습니다/);
+  assert.equal(get('automatic-packing-label').textContent, '자동 포장 켜짐');
+  await toggle.listeners.click();
+  assert.match(get('intake-message').textContent, /서버 연결 오류.*새로고침/);
+  assert.equal(get('automatic-packing-label').textContent, '자동 포장 켜짐');
+  assert.equal(toggle.disabled, false);
+  run('editor.setState(null)');
+  assert.equal(toggle.hidden, true);
+});
+
+test('단독 주문은 목록과 계획에서 풀기를 숨기고 기존 상자를 선택해 합포장할 수 있다', () => {
+  const orders = [order(1, 1, 1), order(2, 3, 3)].map(row => ({ ...row, destinationGroup: 'A', availableQuantity: 0 }));
+  const boxes = [{ ...box(6, [1, 1]), displayNumber: '4', planOperation: { kind: 'seed', outputNumbers: ['4'] } },
+    box(7, [2, 3])];
+  const { get, readOrders } = render(orders, boxes, { plan: { id: 1, nextBoxNumber: 5 } });
+  assert.match(packingCell(readOrders()[0]).textContent, /상자 4 · 1개/);
+  assert.match(packingCell(readOrders()[1]).textContent, /상자 7 · 3개/);
+  assert.equal(action(get('intake-rows'), '포장 풀기'), undefined);
+  assert.equal(get('dispatch-available').textContent, '등록 가능 2상자');
+  get('packing-plan-toggle').listeners.click();
+  assert.equal(action(get('packing-plan-boxes'), '포장 풀기'), undefined);
+  assert.ok(action(planCard(get, '5'), '포장 분할'));
+  for (const card of planCards(get)) {
+    const check = descendants(card, node => node.type === 'checkbox')[0];
+    check.checked = true;
+    check.listeners.change();
+  }
+  get('merge-plan-boxes').listeners.click();
+  assert.equal(planCards(get).length, 1);
+  assert.ok(action(get('packing-plan-boxes'), '합포장 되돌리기'));
+  get('discard-packing-plan').listeners.click();
+  assert.equal(action(get('intake-rows'), '포장 풀기'), undefined);
+  assert.equal(get('dispatch-available').textContent, '등록 가능 2상자');
+});
+
+test('한 상품을 두 상자에 나눠 담으면 각 상자에 상품이 한 개씩 있어도 풀기를 표시한다', () => {
+  const boxes = [box(7, [1, 1]), box(8, [1, 1])];
+  const { get, readOrders } = render([order(1, 2, 2)], boxes);
+  assert.ok(readOrders().every(row => action(row, '포장 풀기')));
+  get('packing-plan-toggle').listeners.click();
+  assert.equal(planCards(get).length, 2);
+  assert.ok(planCards(get).every(card => action(card, '포장 풀기')));
+});
+
+test('저장한 상자와 새 상자는 목록 안에서 상자별로 한 번만 풀고 취소하며 저장 전에는 반영하지 않는다', async () => {
+  const html = read('order-intake.html');
+  assert.doesNotMatch(html, /id="(?:saved-boxes|saved-section|draft-boxes|packing-preview)"|저장한 상자<|저장할 포장 변경/);
+  assert.match(html, /id="intake-results"[\s\S]*id="reload-packing"[\s\S]*id="packing-toolbar"[\s\S]*id="discard-changes"[\s\S]*id="intake-table"/);
+  const orders = [order(1, 1, 1), order(2, 1, 1), order(3, 1, 1), order(4, 1, 1)];
+  const boxes = [box(7, [1, 1], [2, 1]), { ...box(8, [3, 1], [4, 1]), displayNumber: '1', planOperation: { kind: 'seed' } }];
+  const learning = [{ orderItemIds: [1, 2], status: 'auto', canRelease: true, evidenceCount: 3, evidenceDays: 3 }];
+  const calls = [];
+  const { get, readOrders } = render(orders, boxes, { learning, version: 'first', fetch: async (_, options) => {
+    calls.push(JSON.parse(options.body));
+    return { ok: true, json: async () => ({ version: 'next', orders, boxes: [boxes[1], box(9, [1, 1], [2, 1])],
+      learning: [{ ...learning[0], status: 'edited', canRelease: false, predictionStatus: 'auto', learningState: 'none',
+        reason: '처음 자동 포장한 구성으로 돌아왔습니다.' }] }) };
+  } });
+  const buttons = text => descendants(get('intake-rows'), node => node.tagName === 'button' && node.textContent === text);
+  assert.equal(buttons('포장 풀기').length, 2);
+  assert.deepEqual(badges(readOrders()), ['합배송', '합배송']);
+  assert.match(get('intake-rows').textContent, /🤖 자동 포장.*수동 포장/);
+  assert.equal(get('intake-rows').textContent.match(/🤖/g).length, 1);
+  buttons('포장 풀기')[1].listeners.click();
+  assert.equal(buttons('풀기 취소').length, 1);
+  assert.equal(get('open-dispatch').disabled, true);
+  buttons('풀기 취소')[0].listeners.click();
+  assert.equal(buttons('포장 풀기').length, 2);
+  buttons('포장 풀기')[0].listeners.click();
+  assert.equal(get('discard-changes').hidden, false);
+  get('discard-changes').listeners.click();
+  assert.equal(get('packing-toolbar').hidden, true);
+  assert.equal(get('open-dispatch').disabled, false);
+  buttons('포장 풀기')[0].listeners.click();
+  const repack = () => {
+    for (const id of [1, 2]) {
+      const control = findClass(orderRows(readOrders(), id)[0], 'pack-picker').children[0];
+      control.checked = true;
+      control.listeners.change();
+    }
+    assert.equal(get('save-packing').hidden, true);
+    get('pack-form').listeners.submit({ preventDefault() {} });
+  };
+  repack();
+  assert.equal(buttons('담기 취소').length, 1);
+  assert.equal(buttons('풀기 취소').length, 0);
+  assert.equal(get('save-packing').hidden, false);
+  assert.equal(buttons('포장 풀기').length, 1);
+  buttons('담기 취소')[0].listeners.click();
+  assert.equal(buttons('담기 취소').length, 0);
+  assert.equal(buttons('풀기 취소').length, 1);
+  repack();
+  assert.deepEqual(calls, []);
+  await get('save-packing').listeners.click();
+  assert.deepEqual(calls, [{ expectedVersion: 'first', removeBoxIds: [7], boxes: [{ items: boxes[0].items }] }]);
+  assert.equal(buttons('포장 풀기').length, 2);
+  assert.match(packingCell(orderRows(readOrders(), 1)[0]).textContent, /수동 포장/);
+  assert.doesNotMatch(get('intake-rows').textContent, /🤖|학습|자동 포장|포장 이력|3건 · 3일/);
+  assert.equal(findClass(get('intake-rows'), 'pack-learning'), undefined);
+  assert.equal(get('dispatch-available').textContent, '등록 가능 2상자');
+});
+
+test('포장 추천의 근거와 상자 구성을 보고 적용하며 학습 제외·복원은 출고 수량을 바꾸지 않는다', async () => {
+  const orders = [order(1, 3, 0), order(2, 1, 0)].map(row => ({ ...row, availableQuantity: row.quantity }));
+  const packed = orders.map(row => ({ ...row, allocatedQuantity: row.quantity, availableQuantity: 0 }));
+  const boxes = [box(12, [1, 2], [2, 1]), box(13, [1, 1])];
+  const suggestion = { orderItemIds: [1, 2], status: 'suggested', boxes, evidenceCount: 9, evidenceDays: 4, reason: '같은 상품 구성' };
+  const calls = [];
+  const { get } = render(orders, [], { version: 'v1', automaticPackingEnabled: true, learning: [suggestion], fetch: async (url, options) => {
+    calls.push([url, options.method, JSON.parse(options.body)]);
+    if (calls.length === 1) return { ok: false, status: 409, json: async () => ({ error: '포장 정보 변경' }) };
+    const excluded = calls.length === 3;
+    return { ok: true, json: async () => ({ orders: packed, boxes, version: 'v' + calls.length, learning: [{ ...suggestion,
+      status: excluded ? 'excluded' : 'edited', predictionStatus: 'suggested', canRelease: true,
+      learningState: excluded ? 'excluded' : 'applied' }] }) };
+  } });
+  const panel = () => findClass(get('intake-rows'), 'pack-learning');
+  assert.match(panel().textContent, /포장 추천.*2상자.*같은 상품 구성.*9건 · 4일/);
+  assert.match(panel().textContent, /상자 1 · 상품 1 2개 \+ 상품 2 1개.*상자 2 · 상품 1 1개/);
+  assert.doesNotMatch(panel().textContent, /🤖|학습/);
+  action(get('intake-rows'), '추천 적용').listeners.click();
+  action(get('intake-rows'), '추천 취소').listeners.click();
+  assert.doesNotMatch(get('intake-rows').textContent, /새 상자|저장 대기/);
+  const apply = action(get('intake-rows'), '추천 적용');
+  await apply.listeners.click();
+  assert.equal(calls.length, 0);
+  assert.match(get('intake-rows').textContent, /새 상자 1.*저장 대기.*새 상자 2/);
+  assert.equal(action(get('intake-rows'), '추천 적용'), undefined);
+  await get('save-packing').listeners.click();
+  assert.match(get('pack-feedback').textContent, /포장 정보 변경.*새로고침/);
+  assert.equal(get('save-packing').hidden, false);
+  await get('save-packing').listeners.click();
+  assert.match(panel().textContent, /추천 반영.*학습 반영/);
+  assert.doesNotMatch(panel().textContent, /🤖|자동 포장|9건/);
+  assert.equal(action(get('intake-rows'), '추천 적용'), undefined);
+  assert.equal(descendants(get('intake-rows'), el => el.tagName === 'button' && el.textContent === '포장 풀기').length, 2);
+  assert.equal(descendants(get('intake-rows'), el => el.classList.contains('pack-learning')).length, 1);
+  await apply.listeners.click();
+  await action(panel(), '이 구성 학습 제외').listeners.click();
+  assert.match(panel().textContent, /학습 제외/);
+  assert.equal(action(panel(), '이 구성 학습 제외'), undefined);
+  await action(panel(), '학습에 다시 포함').listeners.click();
+  assert.match(panel().textContent, /추천 반영.*학습 반영/);
+  const change = { expectedVersion: 'v1', learningAction: { kind: 'apply', orderItemId: 1 } };
+  assert.deepEqual(calls, [change, change, { expectedVersion: 'v2', learningAction: { kind: 'exclude', orderItemId: 1 } },
+    { expectedVersion: 'v3', learningAction: { kind: 'include', orderItemId: 1 } }].map(body => ['/api/order-intake/packing', 'PATCH', body]));
+  await get('open-dispatch').listeners.click();
+  assert.equal(get('dispatch-selected').textContent, '선택 2상자 · 상품 4개');
+  assert.equal(action(panel(), '이 구성 학습 제외').hidden, true);
+});
+
+test('일부만 검색한 포장과 수량이 달라진 포장의 추천은 적용할 수 없다', () => {
+  const orders = [order(1, 2, 0), order(2, 1, 0)];
+  const learning = [{ status: 'suggested', orderItemIds: [1, 2], boxes: [box(1, [1, 2], [2, 1])] }];
+  const partial = render([orders[0]], [], { packingOrders: orders, scopeOrderIds: [1], learning });
+  const stale = render(orders, [], { packingOrders: [orders[0], order(2, 3, 0)], learning });
+  for (const { get } of [partial, stale]) assert.equal(action(get('intake-rows'), '추천 적용'), undefined);
+});
+
+test('기본 미리보기에서 추천을 적용하고 포장계획 저장 후 포장을 풀면 원래 주문이 미배정으로 돌아온다', async () => {
+  const orders = [order(1, 2, 0), order(2, 1, 0)].map(row => ({ ...row, availableQuantity: row.quantity }));
+  const packed = orders.map(row => ({ ...row, allocatedQuantity: row.quantity, availableQuantity: 0 }));
+  const boxes = [box(8, [1, 2], [2, 1])];
+  const suggestion = { orderItemIds: [1, 2], status: 'suggested', boxes };
+  const learning = [{ ...suggestion, status: 'edited', canRelease: true }];
+  const responses = [
+    { version: 'applied', orders: packed, boxes, learning },
+    { version: 'planned', orders: packed, boxes: [{ ...boxes[0], displayNumber: '1' }], learning },
+    { version: 'released', orders, boxes: [] },
+  ];
+  const calls = [];
+  const { get, run, readOrders } = render(orders, [], { hash: '#packing', version: 'start', automaticPackingEnabled: true, learning: [suggestion],
+    fetch: async (url, options) => {
+      calls.push(JSON.parse(options.body));
+      return { ok: true, json: async () => responses.shift() };
+    } });
+  const plan = get('packing-plan-boxes');
+  assert.equal(planCards(get).length, 2);
+  const apply = action(plan, '추천 적용');
+  assert.ok(!apply.disabled);
+  await apply.listeners.click();
+  assert.equal(calls.length, 0);
+  assert.equal(get('packing-plan').hidden, true);
+  await get('save-packing').listeners.click();
+  get('packing-plan-toggle').listeners.click();
+  assert.equal(planCards(get).length, 1);
+  assert.equal(findClass(planCards(get)[0], 'pack-plan-kind').textContent, '합배송');
+  await get('save-packing-plan').listeners.click();
+  assert.equal(get('save-packing-plan').hidden, true);
+  const release = action(plan, '포장 풀기');
+  await release.listeners.click();
+  assert.equal(calls.length, 2);
+  assert.match(get('intake-rows').textContent, /풀기 대기/);
+  await get('save-packing').listeners.click();
+  assert.deepEqual(calls, [
+    { expectedVersion: 'start', learningAction: { kind: 'apply', orderItemId: 1 } },
+    { expectedVersion: 'applied', planOps: [{ kind: 'seed', orderItemIds: [], boxIds: [8] }] },
+    { expectedVersion: 'planned', removeBoxIds: [8], boxes: [] },
+  ]);
+  assert.equal(get('packing-plan').hidden, true);
+  assert.deepEqual(readOrders().map(row => findClass(row, 'pack-picker').children[1].value), ['2', '1']);
+  assert.equal(get('dispatch-available').textContent, '등록 가능 2상자 · 미배정 상품 개별 출고 2상자 포함');
+});
+
+test('원본이 달라진 자동 포장은 경고를 펼치고 함께 담긴 주문을 모두 조회했을 때만 풀기 버튼을 보인다', () => {
+  const orders = [{ ...order(1, 1, 1), state: 'hold' }, order(2, 1, 1)];
+  const boxes = [{ ...box(8, [1, 1], [2, 1]), displayNumber: '2', needsReview: true }];
+  const learning = [{ orderItemIds: [1, 2], status: 'auto', needsReview: true, canRelease: true, reason: '주문 구성이 바뀌었습니다.' }];
+  const partial = render([orders[0]], boxes, { packingOrders: orders, scopeOrderIds: [1], learning });
+  assert.equal(action(partial.get('intake-rows'), '포장 풀기'), undefined);
+  const { get } = render(orders, boxes, { learning });
+  const panel = findClass(get('intake-rows'), 'pack-learning');
+  assert.equal(panel.open, true);
+  assert.match(panel.textContent, /🤖 포장 확인 필요.*주문 구성이 바뀌었습니다/);
+  assert.ok(action(get('intake-rows'), '포장 풀기'));
+  assert.doesNotMatch(panel.textContent, /학습/);
+  assert.equal(get('dispatch-available').textContent, '등록 가능 0상자');
+});
+
+test('이름 편집과 포장계획 초안에서는 학습 조작을 숨기고 포장 풀기를 저장한 뒤에만 수정 결과를 표시한다', async () => {
+  const orders = [order(1, 2, 2), order(2, 1, 1)].map(row => ({ ...row, availableQuantity: 0, destinationGroup: 'A', reviewVersion: 1 }));
+  const boxes = [box(12, [1, 1], [2, 1]), box(13, [1, 1])];
+  const learning = [{ orderItemIds: [1, 2], status: 'edited', learningState: 'applied', boxes }];
+  const calls = [];
+  const { get } = render(orders, boxes, { version: 'initial', learning, fetch: async (url, options) => {
+    calls.push(JSON.parse(options.body));
+    return { ok: true, json: async () => ({ orders: orders.map(row => ({ ...row, allocatedQuantity: 0, availableQuantity: row.quantity })),
+      boxes: [], version: 'saved', learning: [{ orderItemIds: [1, 2], status: 'edited', learningState: 'applied', boxes: [] }] }) };
+  } });
+  action(get('intake-rows'), '수정').listeners.click();
+  assert.equal(action(get('intake-rows'), '이 구성 학습 제외').hidden, true);
+  action(get('intake-rows'), '취소').listeners.click();
+  assert.equal(action(get('intake-rows'), '이 구성 학습 제외').hidden, false);
+  get('packing-plan-toggle').listeners.click();
+  for (const card of planCards(get)) {
+    const check = descendants(card, node => node.type === 'checkbox')[0];
+    check.checked = true;
+    check.listeners.change();
+  }
+  get('merge-plan-boxes').listeners.click();
+  assert.doesNotMatch(get('packing-plan-boxes').textContent, /학습/);
+  assert.equal(get('automatic-packing-toggle').disabled, true);
+  await get('automatic-packing-toggle').listeners.click();
+  get('discard-packing-plan').listeners.click();
+  action(get('intake-rows'), '포장 풀기').listeners.click();
+  action(get('intake-rows'), '포장 풀기').listeners.click();
+  assert.doesNotMatch(get('intake-rows').textContent, /학습/);
+  assert.ok(action(get('intake-rows'), '풀기 취소'));
+  assert.equal(get('automatic-packing-toggle').disabled, true);
+  await get('automatic-packing-toggle').listeners.click();
+  assert.deepEqual(calls, []);
+  await get('save-packing').listeners.click();
+  assert.deepEqual(calls, [{ expectedVersion: 'initial', removeBoxIds: [12, 13], boxes: [] }]);
+  assert.match(get('intake-rows').textContent, /포장 해제.*학습 반영/);
+  assert.doesNotMatch(get('intake-rows').textContent, /🤖/);
+  const pick = findClass(get('intake-rows'), 'pack-picker').children[0];
+  pick.checked = true;
+  pick.listeners.change();
+  assert.equal(action(get('intake-rows'), '이 구성 학습 제외').hidden, true);
+});
+
+test('상품 또는 상자를 선택하면 다른 화면으로 전환하거나 미완성 구성을 출고할 수 없다', async () => {
+  const orders = [1, 2].map(id => ({ ...order(id, 1, 0), availableQuantity: 1, destinationGroup: 'A' }));
+  const { get, readOrders } = render(orders, [], { fetch: () => assert.fail('편집 중 저장하면 안 됩니다.') });
+  const select = field => { field.checked = true; field.listeners.change(); };
+  const pick = () => findClass(readOrders()[0], 'pack-picker').children[0];
+  const plan = () => get('packing-plan-toggle').listeners.click();
+  const preview = () => get('open-dispatch').listeners.click();
+  select(pick());
+  assert.equal(get('open-dispatch').disabled, true);
+  assert.equal(get('reload-packing').disabled, true);
+  assert.equal(get('packing-plan-toggle').disabled, true);
+  plan();
+  await preview();
+  assert.equal(get('dispatch-preview').hidden, true);
+  assert.equal(get('packing-plan').hidden, true);
+  assert.equal(pick().checked, true);
+  get('clear-pack-selection').listeners.click();
+  plan();
+  assert.equal(planCards(get).length, 2);
+  for (const card of planCards(get)) select(descendants(card, field => field.type === 'checkbox')[0]);
+  assert.equal(get('save-packing-plan').hidden, true);
+  assert.equal(get('merge-plan-boxes').hidden, false);
+  await get('save-packing-plan').listeners.click();
+  await preview();
+  assert.equal(get('dispatch-preview').hidden, true);
+  get('clear-pack-selection').listeners.click();
+  plan();
+  assert.equal(get('packing-toolbar').hidden, true);
+  assert.equal(get('open-dispatch').disabled, false);
+  assert.equal(pick().checked, false);
+  await preview();
+  assert.equal(get('dispatch-selected').textContent, '선택 2상자 · 상품 2개');
+  assert.equal(get('pick-controls').disabled, true);
+  select(pick());
+  assert.equal(pick().checked, false);
+  get('cancel-dispatch').listeners.click();
+  assert.equal(get('pick-controls').disabled, false);
+  assert.equal(get('automatic-packing-toggle').disabled, false);
+});
+
+test('수량 일부만 다른 상품과 합포장한 초안은 상자와 잔여 수량을 분리해 보여주고 취소하면 원래 수량을 복원한다', () => {
+  const rows = [order(1, 3, 0), order(2, 1, 0)].map(row => ({ ...row, availableQuantity: row.quantity, destinationGroup: 'A' }));
+  const { get, readOrders } = render(rows, []);
+  for (const row of readOrders()) {
+    const [check, quantity] = findClass(row, 'pack-picker').children;
+    check.checked = true;
+    check.listeners.change();
+    quantity.value = '1';
+    quantity.listeners.input();
+  }
+  get('pack-form').listeners.submit({ preventDefault() {} });
+  const [packed, rest] = orderRows(readOrders(), 1);
+  assert.deepEqual(readOrders().map(quantityText), ['1개', '2개', '1개']);
+  assert.match(packingCell(packed).textContent, /합배송.*새 상자 1/);
+  assert.equal(findClass(packed, 'pack-picker'), undefined);
+  assert.match(packingCell(rest).textContent, /미배정 2개/);
+  assert.doesNotMatch(packingCell(rest).textContent, /합배송|새 상자/);
+  assert.match(get('packing-summary').textContent, /배정 2개 · 미배정 2개/);
+  action(packed, '담기 취소').listeners.click();
+  assert.deepEqual(readOrders().map(quantityText), ['3개', '1개']);
+  assert.match(get('dispatch-available').textContent, /등록 가능 2상자.*개별 출고 2상자/);
+});
+
+test('취소된 주문이 든 합포장은 전체 조회에서만 되돌리고 정상 상자만 출고한다', async () => {
+  const orders = [{ ...order(1, 1, 1), manuallyCanceled: true, state: 'hold' }, order(2, 1, 1)];
+  const sources = orders.map(({ id }) => ({ ...box(id, [id, 1]), displayNumber: String(id),
+    planOperation: { kind: 'seed', outputNumbers: ['1', '2'] }, needsReview: id === 1 }));
+  const combined = { ...box(3, [1, 1], [2, 1]), displayNumber: '3', needsReview: true, canUndo: true,
+    planOperation: { kind: 'merge', outputNumbers: ['3'] }, sourceBoxes: sources };
+  const partial = render([orders[1]], [combined], { packingOrders: orders, scopeOrderIds: [2] });
+  assert.equal(action(partial.get('intake-rows'), '합포장 되돌리기'), undefined);
+  for (const hash of ['', '#packing']) {
+    const { get } = render(orders, [combined], { hash, version: 'held', fetch: async (_, options) => {
+      assert.deepEqual(JSON.parse(options.body), { expectedVersion: 'held', planOps: [{ kind: 'undo', box: '3' }] });
+      return { ok: true, json: async () => ({ version: 'ok', orders, boxes: sources }) };
+    } });
+    assert.equal(get('open-dispatch').disabled, true);
+    const root = get(hash ? 'packing-plan-boxes' : 'intake-rows');
+    assert.equal(action(root, '포장 풀기'), undefined);
+    action(root, '합포장 되돌리기').listeners.click();
+    assert.equal(get('open-dispatch').disabled, true);
+    if (!hash) {
+      assert.equal(get('packing-plan').hidden, true);
+      assert.match(root.textContent, /상자 1.*복원 대기.*상자 2.*복원 대기/);
+      assert.equal(get('save-packing').hidden, false);
+      get('discard-changes').listeners.click();
+      assert.match(root.textContent, /상자 3/);
+      action(root, '합포장 되돌리기').listeners.click();
+    }
+    await get(hash ? 'save-packing-plan' : 'save-packing').listeners.click();
+    await get('open-dispatch').listeners.click();
+    assert.equal(get('dispatch-selected').textContent, '선택 1상자 · 상품 1개');
+    assert.match(get('dispatch-choices').textContent, /상자 2/);
+    assert.doesNotMatch(get('dispatch-choices').textContent, /상자 1/);
+  }
+});
+
 test('출고 등록 카드는 가려진 상세주소 때문에 빠진 수취인과 주문 및 사유를 표시한다', () => {
   const orders = Array.from({ length: 35 }, (_, index) => ({
     ...order(index + 1, 1, index < 4 ? 1 : 0), recipient: `가상 수취인 ${index + 1}`,
@@ -109,7 +525,7 @@ test('출고 등록 카드는 가려진 상세주소 때문에 빠진 수취인�
   } : row);
   const { get } = render(orders, [box(1, [1, 1], [2, 1]), box(2, [3, 1], [4, 1])],
     { packingOrders, scopeOrderIds: orders.map(row => row.id) });
-  assert.equal(get('dispatch-available').textContent, '등록 가능 32상자');
+  assert.equal(get('dispatch-available').textContent, '등록 가능 32상자 · 미배정 상품 개별 출고 30상자 포함');
   assert.equal(get('dispatch-exclusions').hidden, false);
   assert.equal(get('dispatch-excluded-count').textContent, '출고 등록에서 제외된 상품주문 1건');
   assert.match(get('dispatch-excluded-orders').textContent, /가상 수취인 35 · test-order-35.*상세주소에 별표 등 확인이 필요한 문자가 있습니다/);
@@ -154,7 +570,7 @@ test('출고 전 주소 검토는 정상 상자를 남기고 선택한 주문과
 
   await get('open-dispatch').listeners.click();
   assert.deepEqual(calls, [['/api/order-intake/dispatch/address-check', { expectedVersion: 'current', boxIds: [8], orderItemIds: [1, 2] }]]);
-  assert.equal(get('dispatch-available').textContent, '등록 가능 1상자');
+  assert.match(get('dispatch-available').textContent, /등록 가능 1상자.*개별 출고 1상자/);
   assert.equal(get('dispatch-choices').children.length, 1);
   assert.match(get('dispatch-choices').textContent, /상품 1/);
   assert.match(get('dispatch-excluded-orders').textContent, /수취인 2.*주소가 아닌 문장.*상자 8.*우편번호/);
@@ -178,7 +594,7 @@ test('출고 전 주소 검토는 정상 상자를 남기고 선택한 주문과
   await run('confirmDispatchAddress()');
   assert.deepEqual(calls.at(-1), ['/api/order-intake/dispatch/address-confirm',
     { expectedVersion: 'current', addressKey: 'box-address', boxId: 8 }]);
-  assert.equal(get('dispatch-available').textContent, '등록 가능 3상자');
+  assert.match(get('dispatch-available').textContent, /등록 가능 3상자.*개별 출고 2상자/);
   assert.equal(get('dispatch-exclusions').hidden, true);
 });
 
@@ -248,16 +664,15 @@ test('포장계획에서 분리·합포장을 미리 보고 같은 저장 요청
   assert.ok(!planCard(get, '2-2').classList.contains('pack-plan-combined'));
   assert.equal(findClass(combined, 'pack-plan-kind-split').textContent, '분리배송');
   assert.equal(findClass(planCard(get, '2-2'), 'pack-plan-kind-split').textContent, '분리배송');
-  assert.equal(descendants(combined, node => node.classList.contains('pack-plan-split')).length, 1);
-  action(combined, '포장 분할').listeners.click();
-  assert.match(get('intake-message').textContent, /합포장 되돌리기/);
+  assert.equal(action(combined, '포장 분할'), undefined);
+  assert.ok(action(combined, '합포장 되돌리기'));
   assert.equal(requests.length, 0);
 
+  assert.equal(get('packing-plan-toggle').disabled, true);
   toggle();
-  assert.equal(get('packing-plan').hidden, true);
-  assert.equal(readOrders().length, 2);
+  assert.equal(get('packing-plan').hidden, false);
+  assert.equal(readOrders().length, 0);
   assert.equal(get('save-packing-plan').hidden, false);
-  toggle();
   assert.equal(findClass(planCard(get, '3'), 'pack-plan-badge').textContent, '[3: 1+2-1]');
   await get('save-packing-plan').listeners.click();
   assert.match(get('pack-feedback').textContent, /포장 구성이 변경되었습니다/);
@@ -275,6 +690,7 @@ test('포장계획에서 분리·합포장을 미리 보고 같은 저장 요청
   get('open-dispatch').listeners.click();
   assert.match(get('dispatch-choices').children[0].textContent, /상자 3.*가상 커버/);
   assert.match(get('dispatch-choices').children[1].textContent, /상자 2-2.*가상 본품/);
+  get('cancel-dispatch').listeners.click();
   toggle();
   assert.equal(get('row-count').textContent, '2건');
   assert.equal(readOrders().length, 3);
@@ -317,6 +733,33 @@ test('포장계획은 채널과 목록 순서를 유지하며 새 상자 번호�
   const reloaded = render(listed, saved, { packingOrders: packed.map(item => ({ ...item, availableQuantity: 0, allocatedQuantity: 1 })),
     plan: { id: 1, nextBoxNumber: 4 }, hash: '#packing' });
   assert.deepEqual(findNumbers(planCards(reloaded.get)), numbers);
+});
+
+test('같은 분리 작업을 되돌리는 버튼은 한 번만 표시하고 목록 안에서 저장 전 복구 수량을 확인한다', async () => {
+  const orderData = { ...order(1, 3, 3), availableQuantity: 0 };
+  const parent = { ...box(1, [1, 3]), displayNumber: '1', planOperation: { kind: 'seed', outputNumbers: ['1'] } };
+  const split = { kind: 'split', outputNumbers: ['1-1', '1-2'] };
+  const boxes = split.outputNumbers.map((displayNumber, i) => ({ ...box(i + 2, [1, i + 1]), displayNumber,
+    canUndo: true, planOperation: split, sourceBoxes: [parent] }));
+  const { get, readOrders } = render([orderData], boxes, {
+    version: 'split', plan: { id: 1, history: [parent] }, fetch: async (_, options) => {
+      assert.deepEqual(JSON.parse(options.body), { expectedVersion: 'split', planOps: [{ kind: 'undo', box: '1-1' }] });
+      return { ok: true, json: async () => ({ orders: [orderData], boxes: [parent], version: 'merged' }) };
+    },
+  });
+  const buttons = root => descendants(get(root), node => node.tagName === 'button' && node.textContent === '분리 되돌리기');
+  get('packing-plan-toggle').listeners.click();
+  assert.equal(buttons('packing-plan-boxes').length, 1);
+  get('packing-plan-toggle').listeners.click();
+  assert.equal(buttons('intake-rows').length, 1);
+  buttons('intake-rows')[0].listeners.click();
+  assert.equal(get('packing-plan').hidden, true);
+  assert.deepEqual(readOrders().map(quantityText), ['3개']);
+  assert.match(packingCell(readOrders()[0]).textContent, /상자 1 · 3개.*복원 대기/);
+  await get('save-packing').listeners.click();
+  assert.equal(get('packing-toolbar').hidden, true);
+  assert.equal(action(get('intake-rows'), '포장 풀기'), undefined);
+  assert.equal(get('dispatch-available').textContent, '등록 가능 1상자');
 });
 
 test('포장계획은 상자 배송지의 수취인과 상세 주소를 우선 표시한다', () => {
@@ -411,6 +854,7 @@ test('주문 수집과 파일 업로드는 검색 작업일을 보내지 않고 
           requests.push(isUpload ? [...options.body.keys()] : JSON.parse(options.body));
         }
         return { ok: true, json: async () => ({ orders: [], boxes: [], summary: {},
+          autoPacking: isUpload ? { automatic: 0, suggested: 0, failed: true } : { automatic: 2, suggested: 1 },
           collection: { added: 0, updated: 0, unchanged: 0 } }) };
       } });
       get('collection-range').value = '7';
@@ -418,6 +862,7 @@ test('주문 수집과 파일 업로드는 검색 작업일을 보내지 않고 
       run("activeSearch = 'startDate=2025-12-01&endDate=2025-12-03'");
       await run(`runIntake('${action}', ${isUpload ? "{ file: new File([], '가상주문.xlsx') }" : '{}'})`);
       assert.deepEqual(requests, [isUpload ? ['file'] : { lookbackDays: 7 }]);
+      assert.match(get('intake-message').textContent, isUpload ? /자동 포장에 실패/ : /🤖 자동 포장 2주문 · 포장 추천 1주문/);
     });
   }
 });
@@ -597,20 +1042,20 @@ test('분리배송은 상자별 수량과 그룹을 표시하며 주문 건수�
   const { rows, count } = render([{ ...order(1, 3, 2), reviewVersion: '1' }, order(2, 1, 0), order(3, 1, 1), order(4, 2, 2)],
     [box(4, [1, 1]), box(5, [1, 1]), box(6, [3, 1], [4, 2])]);
   assert.equal(count, '4건');
-  assert.equal(rows.length, 5);
+  assert.equal(rows.length, 6);
   const split = orderRows(rows, 1);
-  assert.equal(split.length, 2);
-  assert.deepEqual(split.map(quantityText), ['1개', '1개']);
+  assert.equal(split.length, 3);
+  assert.deepEqual(split.map(quantityText), ['1개', '1개', '1개']);
   assert.match(packingCell(split[0]).textContent, /상자 4 · 1개/);
   assert.match(packingCell(split[1]).textContent, /상자 5 · 1개/);
   assert.ok(split.every(row => row.classList.contains('pack-group-split')));
   assert.ok(split[0].classList.contains('pack-group-start'));
-  assert.ok(split[1].classList.contains('pack-group-end'));
+  assert.ok(split[2].classList.contains('pack-group-end'));
   assert.deepEqual(badges(split), ['분리배송']);
-  assert.deepEqual(split.map(row => descendants(productCell(row), el => el.classList.contains('intake-name-edit')).length), [1, 0]);
-  assert.deepEqual(split.map(row => descendants(statusCell(row), el => el.classList.contains('intake-order-actions')).length), [1, 0]);
-  assert.deepEqual(split.map(row => descendants(row, el => el.type === 'checkbox').length), [0, 1]);
-  assert.match(packingCell(split[1]).textContent, /미배정 1개/);
+  assert.deepEqual(split.map(row => descendants(productCell(row), el => el.classList.contains('intake-name-edit')).length), [1, 0, 0]);
+  assert.deepEqual(split.map(row => descendants(statusCell(row), el => el.classList.contains('intake-order-actions')).length), [1, 0, 0]);
+  assert.deepEqual(split.map(row => descendants(row, el => el.type === 'checkbox').length), [0, 0, 1]);
+  assert.match(packingCell(split[2]).textContent, /미배정 1개/);
   const plain = orderRows(rows, 2);
   assert.equal(plain.length, 1);
   assert.deepEqual(badges(plain), []);
@@ -868,7 +1313,7 @@ test('검색에서 일부만 보이는 상자와 숨겨진 주문은 출고 선�
   const third = { ...order(3, 1, 0), availableQuantity: 1 };
   const { get, rows } = render([first], [box(4, [1, 1], [2, 1])], { packingOrders: [first, second, third], scopeOrderIds: [1] });
   assert.match(packingCell(rows[0]).textContent, /상자 4 · 1개/);
-  assert.equal(get('saved-section').hidden, true);
+  assert.equal(action(get('intake-rows'), '포장 풀기'), undefined);
   get('open-dispatch').listeners.click();
   assert.equal(get('dispatch-choices').children.length, 1);
   const choice = get('dispatch-choices').children[0].textContent;

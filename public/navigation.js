@@ -24,11 +24,23 @@
     const menu = document.createElement('details');
     menu.className = 'user-menu';
     menu.innerHTML = `<summary id="account-menu"></summary><div class="user-actions">
+      <fieldset class="theme-picker">
+        <legend>화면 테마</legend>
+        <div>
+          <label><input type="radio" name="theme" value="light">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg>라이트</label>
+          <label><input type="radio" name="theme" value="dark">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.8 13.7A9 9 0 0 1 10.3 3.2a9 9 0 1 0 10.5 10.5Z"/></svg>다크</label>
+          <label title="시스템 설정 따르기"><input type="radio" name="theme" value="system" aria-label="시스템 설정 따르기">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M12 17v3m-4 0h8"/></svg>시스템</label>
+        </div>
+      </fieldset>
       <a href="/accounts.html">계정 관리</a>
       <button id="password-edit" type="button">비밀번호 변경</button>
       <button id="logout" type="button">로그아웃</button>
     </div>`;
     menu.querySelector('summary').textContent = user.name;
+    attachThemePicker(menu.querySelector('.theme-picker'));
     if (user.role !== 'admin') menu.querySelector('a').remove();
     document.addEventListener('click', event => { if (!menu.contains(event.target)) menu.open = false; });
     document.addEventListener('keydown', event => { if (event.key === 'Escape') menu.open = false; });

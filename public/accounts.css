@@ -1,9 +1,9 @@
-.accounts-page main { max-width: 1152px; padding-block: 24px; color: var(--navy); }
+.accounts-page main { max-width: 1152px; padding-block: 24px; color: var(--text); }
 .accounts-page .review-heading { padding: 14px 20px; gap: 10px; flex-direction: row; align-items: center; }
 #account-title { margin: 0; font-size: 18px; }
 #account-count { color: #646b7c; font-size: 12px; font-weight: 400; margin-left: 5px; }
-.accounts-page .primary { background: var(--navy); border-color: var(--navy); }
-.accounts-page .primary:hover:not(:disabled) { background: #23304f; }
+.accounts-page .primary { background: var(--action); border-color: var(--action); }
+.accounts-page .primary:hover:not(:disabled) { background: var(--action-hover); }
 .accounts-page table { min-width: 840px; }
 .accounts-page th:nth-child(n) { width: 90px; }
 .accounts-page th:first-child { width: auto; }
@@ -24,7 +24,7 @@
 .discord-links button { min-height: 28px; padding: 5px 10px; font-size: 12px; line-height: 16px; }
 .discord-form { display: grid; grid-template-columns: minmax(0, 1fr) 112px auto; gap: 8px; }
 .discord-form input { min-width: 0; font-variant-numeric: tabular-nums; }
-#account-dialog { width: min(420px, calc(100% - 28px)); border: 1px solid var(--border); border-radius: 14px; padding: 22px; color: var(--navy); }
+#account-dialog { width: min(420px, calc(100% - 28px)); border: 1px solid var(--border); border-radius: 14px; padding: 22px; color: var(--text); }
 #account-dialog::backdrop { background: rgb(12 21 52 / 36%); }
 #account-form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 5px; font-size: 13px; }
 #account-form label { margin-top: 7px; font-weight: 540; }
@@ -48,3 +48,7 @@
   .discord-form { grid-template-columns: minmax(0, 1fr) auto; }
   .discord-form input[name=discordId] { grid-column: 1 / -1; }
 }
+
+:root[data-theme="dark"] :is(#account-count, #account-rows small, #account-form small, .account-status.inactive),
+:root[data-theme="dark"] #account-rows td:nth-child(4)::before { color: var(--muted); }
+:root[data-theme="dark"] #account-error { color: var(--danger); }

@@ -20,6 +20,7 @@ let busy = false, editedName = null, barcodeOrder = null, editedDelivery = null,
 let pendingNaverFile = null, manualOrder = null, manualSubmission = null;
 let statusInspection = null;
 const editor = createPackingEditor({ api, providerNames, isBusy: () => busy, setBusy, message, renderOrders, reloadOrders: () => loadOrders(),
+  isEditingName: () => editedName && $(`intake-name-${editedName.id}`),
   getOrders: () => ordersData ? [...new Set(orderListEntries(ordersData).map(({ order }) => order))] : [],
   onPlanDelivery: (order, box) => openDelivery(order, box),
   onExcludedDelivery: (order, box, addressReview) => openDelivery(order, box, {
@@ -70,7 +71,7 @@ function setBusy(value, collectLabel = '네이버 수집·발주확인') {
 function canUpdateOrders() {
   if (busy) return false;
   if (!editor.hasChanges()) return true;
-  message('포장 변경을 먼저 저장하거나 취소해 주세요.', true);
+  editor.showPendingAction();
   return false;
 }
 
@@ -219,6 +220,7 @@ function openNameEdit(order) {
   const original = order.cleanedName || '';
   editedName = { id: order.id, expected: order.reviewVersion, original, value: original, error: '' };
   renderOrders();
+  editor.syncControls();
   $(`intake-name-${order.id}`)?.focus();
 }
 
@@ -226,6 +228,7 @@ function closeNameEdit(id) {
   if (busy) return;
   editedName = null;
   renderOrders();
+  editor.syncControls();
   $(`intake-name-edit-${id}`)?.focus();
 }
 
@@ -314,15 +317,12 @@ function ordersByBox(orders, boxes, dispatchOnly) {
   }
   for (const order of dispatchOnly ? [] : orders) {
     const assigned = allocations.get(order.id);
-    const hasHistory = assigned.some(({ box }) => box.dispatched);
-    const savedParts = assigned.filter(({ box }) => box.displayNumber != null).length;
-    if (!hasHistory && savedParts < 2) continue;
+    if (!assigned.length) continue;
     const allocated = assigned.reduce((sum, { box, quantity }) => sum + (box.dispatched ? 0 : quantity), 0);
     if (order.quantity > allocated) assigned.push({ box: null, quantity: order.quantity - allocated });
   }
   const combined = new Map();
   for (const box of boxes) {
-    if (!box.dispatched && box.displayNumber != null) continue;
     // 분리배송 테두리와 겹치는 상자는 해당 상자 칸에 합배송을 표시한다.
     if (box.items.length > 1 && box.items.every(item => !allocations.has(item.orderItemId) || allocations.get(item.orderItemId).length === 1)) {
       combined.set(box, []);
@@ -417,7 +417,7 @@ function renderOrders() {
   const pending = dispatchMode === 'pending', dispatchOnly = pending || dispatchMode === '1';
   $('row-count').textContent = pending ? '' : `${count(orders.length)}건`;
   $('pending-count').textContent = pending ? `${count(dispatchBoxes.length)}상자` : '';
-  $('packing-header').textContent = dispatchOnly ? '출고 상자' : '상자에 담기';
+  $('packing-header').textContent = dispatchOnly ? '출고 상자' : '포장';
   const startDate = search.get('startDate') || search.get('workDate');
   const endDate = search.get('endDate') || search.get('workDate');
   const details = [];
@@ -438,6 +438,7 @@ function renderOrders() {
   $('retry-button').hidden = !summary.pendingCount;
   const rows = document.createDocumentFragment(), headers = [...$('intake-table').tHead.rows[0].cells];
   const boxesWithAction = new Set();
+  const shownPacking = new Set();
   const plannedIds = editor.plannedOrderIds();
   const entries = orderListEntries(ordersData, dispatchMode);
   const displayed = entries.filter(entry => !plannedIds.has(entry.order.id) || entry.assigned.some(({ box }) => box?.dispatched));
@@ -573,7 +574,8 @@ function renderOrders() {
     if (kind !== 'combined' && assigned.some(({ box }) => box.items.length > 1)) {
       packing.append(element('span', '합배송', 'pack-kind'));
     }
-    packing.append(editor.picker(order.id, assigned, { canPick: (!split || last) && !dispatched && packingCurrent
+    packing.append(editor.picker(order.id, assigned, { shownPacking, split: split || registered, showLearning: reviewHere && !dispatched && packingCurrent,
+      canPick: (!split || last) && !dispatched && packingCurrent
       && order.state !== 'closed' && !order.dispatchHeld && !order.exchangeAwaitingReturn && !order.manuallyCanceled }));
     const tracking = box?.canConfirmAddress ? box.tracking.addressReview : box?.tracking;
     if (tracking?.number) {
@@ -614,7 +616,7 @@ function renderOrders() {
   $('intake-empty').textContent = pending ? '등록 확인을 기다리는 상자가 없습니다.'
     : dispatchOnly ? '표시할 출고 상자가 없습니다.' : activeSearch ? '검색 조건에 맞는 주문이 없습니다.'
     : '오늘 작업 주문과 이전 미출고 주문이 없습니다. 지난 주문은 작업일, 수취인 또는 상품명으로 검색할 수 있습니다.';
-  $('pack-actions').hidden = dispatchOnly || !orders.length;
+  $('packing-summary').hidden = $('reload-packing').hidden = dispatchOnly || !orders.length;
 }
 
 async function updateOrders(data) {
@@ -746,14 +748,17 @@ async function runIntake(action, { file, naverPassword } = {}) {
     const data = await api(`/api/order-intake/${action}`, options);
     if (retryingNaverFile) passwordDialog.close();
     const packingError = await refreshAfterWrite();
-    const result = data.collection;
+    const result = data.collection, packing = data.autoPacking;
     const summary = result
       ? [`새 주문 ${count(result.added)}건`, `변경 ${count(result.updated)}건`, `기존 ${count(result.unchanged)}건`,
         result.unverified ? `상태 미확인 ${count(result.unverified)}건` : '',
-        result.held ? `보류 ${count(result.held)}건` : ''].filter(Boolean).join(' · ')
+        result.held ? `보류 ${count(result.held)}건` : '',
+        packing?.automatic ? `🤖 자동 포장 ${count(packing.automatic)}주문` : '',
+        packing?.suggested ? `포장 추천 ${count(packing.suggested)}주문` : ''].filter(Boolean).join(' · ')
       : '상품명 정리를 마쳤습니다.';
-    message([result || !data.namingError ? summary : '', naverConfirmationMessage(data.confirmation), data.namingError, packingError]
-      .filter(Boolean).join(' '), Boolean(data.namingError || packingError || data.confirmation?.failedCount || data.confirmation?.addressPendingCount));
+    const packingWarning = packing?.failed ? '주문은 저장했습니다. 자동 포장에 실패해 포장을 직접 확인해 주세요.' : '';
+    message([result || !data.namingError ? summary : '', naverConfirmationMessage(data.confirmation), packingWarning, data.namingError, packingError]
+      .filter(Boolean).join(' '), Boolean(packingWarning || data.namingError || packingError || data.confirmation?.failedCount || data.confirmation?.addressPendingCount));
   } catch (error) {
     if (action === 'naver-file' && ['naver_order_password_required', 'naver_order_password_invalid'].includes(error.code)) {
       pendingNaverFile = file;

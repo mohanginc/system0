@@ -72,6 +72,14 @@ test('다른 발화의 마스킹 값, 같은 앞번호, 주소 누락, 다른 �
   assert.deepEqual(step({ name: 'read_order_management', arguments: JSON.stringify(shipping) }), shipping);
 });
 
+test('수동·교환 주문번호 안의 지번 형태는 보존하고 실제 주소와 연락처는 가린다', async () => {
+  const id = 'fb15f31f-7209-4d46-815e-71885e31b55a';
+  const task = 'M-' + id + '의 선물 세트와 X-' + id + '도 같이 포장하고 로젠 파일도 링크해줘.';
+  const { request: outbound, context } = await guard(request(task + ' 주소 46-815, 전화 010-9001-0001, 공동현관 2345*'));
+  assert.equal(outbound.input[0].content, task + ' 주소 ****[주소1], 전화 010-9001-****, 공동현관 ****[출입1]');
+  assert.deepEqual(context.references.map(r => r.kind), ['주소', '전화', '출입']);
+});
+
 test('배송지에 관한 업무 지시와 상품주문번호·송장번호를 유지한다', async () => {
   for (const text of ['첫 번째 송장 04550000001, 두 번째 송장 04550000009', '배송지 확인 필요 1건 송장 45694170007로 연결해줘', '주소 확인된 202612130000007을 발송해줘']) {
     assert.equal(await maskModelFields(text), text);
