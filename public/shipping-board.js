@@ -544,7 +544,7 @@ async function confirmDispatchRegistration(shipment, hasSalesChannel, feedback) 
   const boxLabel = `출고 상자 ${shipment.dispatchNumber || shipment.boxId}`;
   const addressReview = shipment.canConfirmAddress ? shipment.tracking.addressReview : null;
   const trackingNumber = addressReview?.number || shipment.tracking.number;
-  if (shipment.canComplete || addressReview) {
+  if (!shipment.canCheckLogen && (shipment.canComplete || addressReview)) {
     const prompt = addressReview
       ? `${boxLabel} · ${trackingNumber}\n주문 배송지: ${addressReview.dispatchAddress}\n로젠 배송지: ${addressReview.courierAddress}\n\n같은 배송지이고 이 송장을 쿠팡에 등록해 실제로 출고했나요?`
       : hasSalesChannel
@@ -553,7 +553,7 @@ async function confirmDispatchRegistration(shipment, hasSalesChannel, feedback) 
     if (!window.confirm(prompt)) return;
   }
   setBusy(true); message('');
-  feedback.textContent = '확인 중…';
+  feedback.textContent = shipment.canCheckLogen ? '로젠 배송조회 중…' : '확인 중…';
   let notice = hasSalesChannel ? '판매채널 송장 등록 완료' : '출고 완료';
   try {
     if (shipment.canCheckNaver) {
@@ -564,10 +564,11 @@ async function confirmDispatchRegistration(shipment, hasSalesChannel, feedback) 
         return;
       }
     } else {
-      await api('/api/dispatch-completion', {
+      const result = await api('/api/dispatch-completion', {
         method: 'PATCH', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ boxIds: [shipment.boxId], completed: true, addressReviewKey: addressReview?.key }),
       });
+      if (shipment.canCheckLogen && result.boxes[0].reason) notice += ' · ' + result.boxes[0].reason;
     }
   } catch (error) {
     feedback.textContent = error.name === 'TimeoutError' ? '응답이 늦어지고 있습니다. 새로고침해 결과를 확인해 주세요.' : error.message;

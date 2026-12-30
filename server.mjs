@@ -15,7 +15,8 @@ import { listLlmPurposes, llmUsage } from './lib/llm.mjs';
 import { shippingBoard, shippingDates, shippingDayRange, listDispatchBoxes, dispatchCarryoverBoxIds,
   setShippingReadyStock, setShippingAdditionalProduction } from './lib/shipping.mjs';
 import { checkDispatchCancellations } from './lib/dispatch-cancellations.mjs';
-import { dispatchCompletionActions, getDispatchCompletion, pendingDispatchBoxIds, setDispatchCompletion } from './lib/dispatch-completion.mjs';
+import { checkLogenDispatch, dispatchCompletionActions, getDispatchCompletion, pendingDispatchBoxIds, setDispatchCompletion } from './lib/dispatch-completion.mjs';
+import { createLogenTracking } from './lib/logen-tracking.mjs';
 import { logenExport } from './lib/logen-export.mjs';
 import { createNaverClient } from './lib/naver.mjs';
 import { refreshOrderChannelStatus } from './lib/order-channel-status.mjs';
@@ -70,7 +71,7 @@ export async function createConfiguredApp(options = {}) {
 export function createApp({ databaseKey, databasePath = process.env.DATABASE_PATH || defaultDatabasePath(),
   model = process.env.OPENAI_MODEL || 'gpt-6.1-sol', client, dispatchAddressClient, naver = createNaverClient(),
   apiKey = process.env.OPENAI_API_KEY, publicOrigin = process.env.SYSTEM0_PUBLIC_ORIGIN || '', discordConfig = readDiscordConfig(),
-  resolveWebActor, resolveStaffId, adminSetupToken, isolatedTest = false } = {}) {
+  resolveWebActor, resolveStaffId, adminSetupToken, isolatedTest = false, logen = createLogenTracking(isolatedTest ? {} : process.env) } = {}) {
   let publicHost = '';
   if (publicOrigin) {
     let url;
@@ -636,16 +637,19 @@ export function createApp({ databaseKey, databasePath = process.env.DATABASE_PAT
     const selectedBoxIds = pending === '1' ? confirmationPendingBoxes(...(date ? shippingDayRange(date) : [])) : undefined;
     response.set('Cache-Control', 'no-store').json(listDispatchBoxes(db, date, { selectedBoxIds }));
   });
-  work('patch', '/api/dispatch-completion', 'dispatch.completion.edit', (request, response) => {
+  work('patch', '/api/dispatch-completion', 'dispatch.completion.edit', async (request, response) => {
     try {
+      const scope = targets => audit.scope(request, targets);
+      const logenChecks = await checkLogenDispatch(db, request.body, { scope, logen, readTracking: ids => dispatchBoxTracking(db, ids) });
       const result = audit.write(request, () => {
-        const saved = setDispatchCompletion(db, request.body || {}, { scope: targets => audit.scope(request, targets),
+        const saved = setDispatchCompletion(db, request.body, { scope, logenChecks,
           readTracking: (ids, addressReviewKey) => {
             if (addressReviewKey) confirmCoupangDispatchAddress(db, ids[0], addressReviewKey);
             return dispatchBoxTracking(db, ids);
           } });
         audit.scope(request, { unchanged: !saved.changedBoxIds.length, details: { completed: request.body.completed,
           changedBoxCount: saved.changedBoxIds.length, changedBoxIds: saved.changedBoxIds,
+          ...(logenChecks.size ? { logenScans: Object.fromEntries([...logenChecks].map(([id, check]) => [id, check.detail])) } : {}),
           ...(request.body.addressReviewKey && saved.changedBoxIds.length ? { addressReviewConfirmed: true } : {}) } });
         return saved;
       });

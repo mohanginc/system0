@@ -46,7 +46,7 @@ const scope = { guildId: '111111111111111111', channelId: '222222222222222222', 
 const discordConfig = { secret: 'carryover-scenario-local', guildId: scope.guildId, channelIds: [scope.channelId],
   userIds: [scope.userId], plainMessageChannelIds: [scope.channelId], publicOrigin: 'https://system0.example' };
 
-export async function launchScenario(t, { naver } = {}) {
+export async function launchScenario(t, { naver, logen } = {}) {
   let steps, step, failure, eventId = 666666666666666660n;
   const model = { responses: { async create(request) {
     if (request.text?.format.name === 'product_names') {
@@ -69,7 +69,7 @@ export async function launchScenario(t, { naver } = {}) {
       throw error;
     }
   } } };
-  const app = createApp({ databasePath: ':memory:', client: model, model: 'local-mock', naver, apiKey: '', discordConfig,
+  const app = createApp({ databasePath: ':memory:', client: model, model: 'local-mock', naver, logen, apiKey: '', discordConfig,
     publicOrigin: '' });
   const server = await new Promise(resolve => { const listener = app.listen(0, '127.0.0.1', () => resolve(listener)); });
   t.after(async () => {

@@ -18,7 +18,7 @@ function labelsFor(boxes) {
   ]);
 }
 
-async function prepare(t, count, orderOverrides) {
+async function prepare(t, count, orderOverrides, logen) {
   t.mock.timers.enable({ apis: ['Date'], now: dateAt(days.d2, '00:00:00') });
   const orders = Array.from({ length: count }, (_, index) => naverOrder(index + 1, orderOverrides));
   const registered = new Map(), lookupFailures = new Set(), reads = [];
@@ -35,7 +35,7 @@ async function prepare(t, count, orderOverrides) {
       });
     },
   };
-  const scenario = await launchScenario(t, { naver });
+  const scenario = await launchScenario(t, { naver, logen });
   await scenario.read('/api/order-intake/collect', json('POST', {}));
   const packing = await scenario.read('/api/order-intake/packing');
   const orderItemIds = orders.map(order => packing.orders.find(item => item.productOrderId === order.productOrderId).id);
@@ -228,7 +228,8 @@ test('테스트16 · 브라우저 송장 처리와 봇 보관본, 누락 상자�
 });
 
 test('7일 지난 송장 연결 상자는 출고 확인 전까지 이월 목록에 남는다', async t => {
-  const { app, baseUrl, boxes: [naver, noTracking], read, registered } = await prepare(t, 2);
+  const scans = new Map();
+  const { app, baseUrl, boxes: [naver, noTracking], read, registered } = await prepare(t, 2, {}, async () => scans);
   const match = await read(invoicePath + '/import', multipart({ sourceDate: days.d2, deliveryCompanyCode: 'KGB' },
     [['courierFiles', labelsFor([naver])]]), 201);
   // SQLite의 송장 등록 시각도 가상 업무 시각에 맞춥니다.
@@ -261,7 +262,7 @@ test('7일 지난 송장 연결 상자는 출고 확인 전까지 이월 목록�
   assert.equal(before.boxCount, 3);
   assert.deepEqual(before.boxes.filter(box => box.longUnconfirmed).map(box => box.id).sort((a, b) => a - b), [naver.id, phone.id]);
 
-  await t.test('출고보드에서 네이버와 전화 주문을 완료한다', {
+  await t.test('주문 관리에서 로젠 이동이 없는 전화 주문을 대기로 남기고 출고보드에서 재확인한다', {
     skip: browserModule ? false : 'SYSTEM0_TEST_BROWSER_MODULE에 Playwright 모듈 경로를 지정하면 실행합니다.',
   }, async browserTest => {
     const { chromium } = await import(browserModule);
@@ -269,6 +270,16 @@ test('7일 지난 송장 연결 상자는 출고 확인 전까지 이월 목록�
     browserTest.after(() => browser.close());
     const page = await browser.newPage();
     await page.clock.setFixedTime(new Date());
+    const verifyLogen = () => page.waitForResponse(response => response.url().endsWith(completionPath)
+      && response.request().method() === 'PATCH');
+    await page.goto(baseUrl + '/?dispatch=pending');
+    const intakeRow = page.locator('#intake-rows tr').filter({ hasText: '45689500999' });
+    const waiting = verifyLogen();
+    await intakeRow.getByRole('button', { name: /출고 확인/ }).click();
+    assert.equal((await waiting).status(), 409);
+    await intakeRow.getByRole('alert').filter({ hasText: '이동 기록' }).waitFor();
+    assert.equal((await board()).boxCount, 3);
+
     await page.goto(baseUrl + `/shipping-board.html?date=${today}`);
     const row = box => page.getByRole('row').filter({ hasText: `출고 상자 ${box.dispatchNumber}` });
     for (const box of [naver, phone]) {
@@ -293,9 +304,8 @@ test('7일 지난 송장 연결 상자는 출고 확인 전까지 이월 목록�
     assert.equal((await verified).status(), 200);
     await row(naver).waitFor({ state: 'hidden' });
 
-    page.once('dialog', dialog => dialog.accept());
-    const completed = page.waitForResponse(response => response.url().endsWith(completionPath)
-      && response.request().method() === 'PATCH');
+    scans.set('45689500999', { status: '터미널입고', scannedAt: '2026-12-09T17:00:00+09:00' });
+    const completed = verifyLogen();
     await row(phone).getByRole('button', { name: '출고 확인', exact: true }).click();
     assert.equal((await completed).status(), 200);
     await row(phone).waitFor({ state: 'hidden' });

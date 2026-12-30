@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import * as XLSX from 'xlsx';
 import { createDiscordHandler } from '../lib/discord-bot.mjs';
 import { dispatchReference } from '../lib/dispatch-reference.mjs';
+import { createLogenTracking } from '../lib/logen-tracking.mjs';
 
 process.env.SYSTEM0_ENV_FILE = join(tmpdir(), 'absent-system0-' + randomUUID());
 process.env.DISCORD_ENV_FILE = join(tmpdir(), 'absent-discord-' + randomUUID());
@@ -32,7 +33,7 @@ const [combinedA, combinedB, split, canceled] = [order(1, '가상 쿠션'), orde
 const orders = [combinedA, combinedB, split, canceled];
 const json = (method, body) => ({ method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
 
-async function launch(t) {
+async function launch(t, logen) {
   let steps, step, event = 666666666666666660n;
   const model = { responses: { async create(request) {
     assert.equal(request.store, false);
@@ -61,7 +62,7 @@ async function launch(t) {
     },
   };
   const adminSetupToken = setupCode();
-  const app = createApp({ databasePath: ':memory:', adminSetupToken, publicOrigin: '', client: model, model: 'local-mock', naver, apiKey: '', discordConfig: config });
+  const app = createApp({ databasePath: ':memory:', adminSetupToken, publicOrigin: '', client: model, model: 'local-mock', naver, logen, apiKey: '', discordConfig: config });
   const server = await new Promise(resolve => { const listening = app.listen(0, '127.0.0.1', () => resolve(listening)); });
   t.after(async () => {
     await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
@@ -163,9 +164,14 @@ test('웹과 디스코드의 합포장·분리 출고와 직전 취소 반영은
   assert.deepEqual(web.workbooks, [[splitRow, splitRow], [manualRow], [splitRow, splitRow, manualRow]]);
 });
 
-test('웹 출고 등록 후 디스코드가 이월 상자를 완료하고 웹에서 같은 상자를 되돌린다', async t => {
+test('디스코드는 로젠 이동이 확인된 이월 수동 상자만 완료하고 웹에서 같은 상자를 되돌린다', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: new Date(morning) });
-  const { web, read, bot, db } = await launch(t);
+  const scans = [], lookups = [];
+  const logen = createLogenTracking({ LOGEN_USER_ID: '12345678', LOGEN_LIVE_SECRET_KEY: 'fake' }, async (_url, options) => {
+    lookups.push(JSON.parse(options.body).data.map(row => row.slipNo));
+    return Response.json({ sttsCd: 'SUCCESS', data: [{ slipNo: '45681000001', resultCd: 'TRUE', data1: scans }] });
+  });
+  const { web, read, bot, db } = await launch(t, logen);
   const { order } = await read(intake + '/manual', json('POST', { requestId: randomUUID(), workDate: date,
     shipping: { recipient: '가상 이월 수취인', phone: destination.tel1, baseAddress: destination.baseAddress },
     product: { name: '가상 이월 상자', quantity: 1 }, paymentAmount: 10000 }));
@@ -200,17 +206,40 @@ test('웹 출고 등록 후 디스코드가 이월 상자를 완료하고 웹에
   const management = intake + '?view=management';
   assert.equal((await read(management)).orders.length, 0);
   const before = await read(management + '&dispatch=1');
-  assert.deepEqual(before.dispatchBoxes.map(item => [item.id, item.canComplete]), [[box.id, true]]);
+  assert.deepEqual(before.dispatchBoxes.map(item => [item.id, item.canComplete, item.canCheckLogen]), [[box.id, true, true]]);
   assert.deepEqual(before.orders.map(item => item.id), [order.id]);
-  const reply = await bot('어제 가상 이월 수취인 상자를 오늘 발송했으니 완료하고 아직 처리할 출고가 몇 개인지 확인해줘.', [
-    ['read_dispatch_boxes', { date: null, query: '가상 이월 수취인', offset: 0 }],
+  assert.deepEqual(lookups, []);
+  const search = ['read_dispatch_boxes', { date: null, query: '가상 이월 수취인', offset: 0 }];
+  const complete = ['set_dispatch_completion', { boxIds: [box.id], completed: true, addressReviewKey: null }];
+  const waiting = await bot('가상 이월 수취인 상자 출고 확인해 줘.', [
+    search, complete, result => {
+      assert.equal(result.ok, false);
+      assert.match(result.reason, /이동 기록/);
+      return '확인 대기로 남겼습니다.';
+    },
+  ]);
+  assert.match(waiting.content, /이동 기록/);
+  assert.doesNotMatch(waiting.content, /출고 완료 · 상자/);
+  assert.deepEqual((await read(management + '&dispatch=pending')).dispatchBoxes.map(item => item.id), [box.id]);
+  assert.equal((await read(boardPath)).fulfillment.boxCount, 1);
+
+  scans.push({ statNm: '터미널입고', scanDt: '20261127', scanTm: '170000' });
+  const reply = await bot('어제 가상 이월 수취인 상자의 로젠 이동을 다시 확인해서 완료하고 아직 처리할 출고가 몇 개인지 확인해줘.', [
+    search,
     result => {
       assert.equal(result.boxes[0].id, box.id);
       assert.equal(result.boxes[0].carriedOver, true);
-      return ['set_dispatch_completion', { boxIds: [result.boxes[0].id], completed: true, addressReviewKey: null }];
+      assert.equal(result.boxes[0].canCheckLogen, true);
+      return complete;
     },
-    ['get_shipping_board', { date: nextDate, batchId: null, registeredAt: null, search: null }],
-    '가상 상자를 출고 완료했고 남은 출고는 없습니다.',
+    result => {
+      assert.match(result.boxes[0].reason, /2026-11-27 17:00 터미널입고/);
+      return ['get_shipping_board', { date: nextDate, batchId: null, registeredAt: null, search: null }];
+    },
+    result => {
+      assert.equal(result.registered.boxCount, 0);
+      return '가상 상자를 출고 완료했고 남은 출고는 없습니다.';
+    },
   ]);
   assert.match(reply.content, /출고 완료 · 상자 1개/);
   assert.match(reply.content, /\?dispatch=pending#intake-results/);
@@ -224,8 +253,9 @@ test('웹 출고 등록 후 디스코드가 이월 상자를 완료하고 웹에
   assert.equal(todayBoard.fulfillment.boxCount, 1);
   assert.deepEqual(todayBoard.fulfillment.boxes.map(item => [item.id, item.carriedOver]), [[box.id, true]]);
   assert.deepEqual((await read(management + '&dispatch=pending')).dispatchBoxes.map(item => item.id), [box.id]);
+  assert.deepEqual(lookups, [['45681000001'], ['45681000001']]);
   const events = db.prepare(`SELECT source, outcome FROM work_audit WHERE action = 'dispatch.completion.edit' ORDER BY id`).all();
-  assert.deepEqual(events.map(event => [event.source, event.outcome]), [['discord', 'success'], ['web', 'success']]);
+  assert.deepEqual(events.map(event => [event.source, event.outcome]), [['discord', 'failed'], ['discord', 'success'], ['web', 'success']]);
 });
 
 test('포장계획의 웹 분할을 디스코드에서 합배송하고 웹에서 되돌린다', async t => {

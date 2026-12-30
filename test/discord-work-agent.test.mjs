@@ -203,7 +203,14 @@ test('디스코드는 저장된 상품주문 이력을 읽고 요청받은 경�
 });
 
 test('주소가 다른 로젠 원본의 수동 주문은 디스코드에서 송장을 연결하고 웹에서 실제 출고를 완료합니다', async t => {
-  const session = await boot(t, { naver: { async queryProductOrders() { assert.fail('수동 주문은 네이버 조회 대상이 아닙니다.'); } } });
+  const lookups = [], number = '45678600123';
+  const session = await boot(t, {
+    naver: { async queryProductOrders() { assert.fail('수동 주문은 네이버 조회 대상이 아닙니다.'); } },
+    async logen(numbers) {
+      lookups.push(numbers);
+      return new Map([[number, { status: '터미널입고', scannedAt: date + 'T17:00:00+09:00' }]]);
+    },
+  });
   const shipping = { recipient: '수동 주문 테스트 수취인', phone: '010-9001-0001', baseAddress: '서울 가상구 테스트로 25', detailedAddress: '302호' };
   const product = { name: '수동 주문 가상 쿠션', quantity: 1 };
   const { order } = await (await session.web('/api/order-intake/manual', json('POST', {
@@ -213,7 +220,7 @@ test('주소가 다른 로젠 원본의 수동 주문은 디스코드에서 송�
   const { date, dispatchBoxes: [box] } = await (await session.web('/api/order-intake/dispatch', json('POST', {
     expectedVersion: packing.version, boxIds: [], orderItemIds: [order.id],
   }))).json();
-  const number = '45678600123', dispatchPath = '/api/dispatch-completion';
+  const dispatchPath = '/api/dispatch-completion';
   const boxPath = `${dispatchPath}/${box.id}/manual-tracking`;
   const statusPath = `/api/order-intake/orders/${order.id}/status-history?boxId=${box.id}`;
   const file = courierFile([{ trackingNumber: number, internalId: dispatchReference(date, box.id), productName: product.name,
@@ -252,11 +259,16 @@ test('주소가 다른 로젠 원본의 수동 주문은 디스코드에서 송�
   assert.equal((await dispatch()).tracking.number, number);
   assert.equal((await dispatch()).completedAt, null);
   assert.deepEqual((await status()).entries.map(entry => entry.label), ['송장 연결', '출고 등록']);
+  assert.deepEqual(lookups, []);
 
   const completion = await (await session.web(dispatchPath, json('PATCH', { boxIds: [box.id], completed: true }))).json();
+  assert.deepEqual(lookups, [[number]]);
+  assert.match(completion.boxes[0].reason, /터미널입고/);
   assert.deepEqual(completion.changedBoxIds, [box.id]);
   assert.ok((await dispatch()).completedAt);
-  assert.deepEqual((await status()).entries.map(entry => entry.label), ['출고 완료', '송장 연결', '출고 등록']);
+  const { entries } = await status();
+  assert.deepEqual(entries.map(entry => entry.label), ['출고 완료', '송장 연결', '출고 등록']);
+  assert.match(entries[0].detail, /터미널입고/);
 });
 
 test('봇과 공용 감사 로그가 주문 저장, 네이버 발주확인 미완료와 배송지 확인을 구분합니다', async t => {

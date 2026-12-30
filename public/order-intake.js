@@ -1162,21 +1162,22 @@ async function saveBoxCompletion(box, feedback, hasSalesChannel) {
     ? hasSalesChannel ? `${box.title}의 송장 ${box.tracking.number}가 판매채널에 등록됐고 실제로 출고됐나요?`
       : `${box.title}의 송장 ${box.tracking.number}와 실제 출고를 확인했나요?`
     : `${box.title}의 ${completed ? '실제 출고를 완료 처리할까요?' : '출고 완료를 되돌릴까요?'}`;
-  if (!window.confirm(confirmation)) return;
-  setBusy(true); feedback.textContent = ''; message('');
+  if (!box.canCheckLogen && !window.confirm(confirmation)) return;
+  setBusy(true); feedback.textContent = box.canCheckLogen ? '로젠 배송조회 중…' : ''; message('');
   try {
     const { boxes: [updated] } = await api('/api/dispatch-completion', {
       method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ boxIds: [box.id], completed, addressReviewKey: addressReview?.key }),
     });
     const saved = ordersData.dispatchBoxes.find(row => row.id === box.id);
     Object.assign(saved, { completedAt: updated.completedAt, completionSource: updated.source,
-      canComplete: updated.canComplete, canUndo: updated.canUndo, canConfirmAddress: updated.canConfirmAddress,
+      canComplete: updated.canComplete, canUndo: updated.canUndo, canConfirmAddress: updated.canConfirmAddress, canCheckLogen: updated.canCheckLogen,
       tracking: updated.tracking ?? saved.tracking });
     renderOrders();
-    if (new URLSearchParams(activeSearch).get('dispatch') === 'pending') {
-      const error = await refreshAfterWrite();
+    const pending = new URLSearchParams(activeSearch).get('dispatch') === 'pending';
+    if (pending || box.canCheckLogen) {
+      const error = pending ? await refreshAfterWrite() : null;
       const label = !completed ? '완료 되돌림' : hasSalesChannel ? '판매채널 송장 등록 완료' : '출고 완료';
-      message([`${box.title} ${label}`, error].filter(Boolean).join(' · '), Boolean(error));
+      message([`${box.title} ${label}`, box.canCheckLogen && updated.reason, error].filter(Boolean).join(' · '), Boolean(error));
     }
   } catch (error) { feedback.textContent = error.message; }
   finally { setBusy(false); }
