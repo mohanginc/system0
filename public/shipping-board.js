@@ -566,7 +566,8 @@ async function confirmDispatchRegistration(shipment, hasSalesChannel, feedback) 
     } else {
       const result = await api('/api/dispatch-completion', {
         method: 'PATCH', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ boxIds: [shipment.boxId], completed: true, addressReviewKey: addressReview?.key }),
+        body: JSON.stringify({ boxIds: [shipment.boxId], completed: true, addressReviewKey: addressReview?.key,
+          confirmedLogen: shipment.canConfirmLogen ? { [shipment.boxId]: trackingNumber } : undefined }),
       });
       if (shipment.canCheckLogen && result.boxes[0].reason) notice += ' · ' + result.boxes[0].reason;
     }

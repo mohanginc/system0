@@ -164,6 +164,45 @@ test('웹과 디스코드의 합포장·분리 출고와 직전 취소 반영은
   assert.deepEqual(web.workbooks, [[splitRow, splitRow], [manualRow], [splitRow, splitRow, manualRow]]);
 });
 
+test('로젠 테스트 키만 있으면 직원이 확인한 송장만 수동 완료하고 이월·되돌리기를 웹과 봇에서 공유한다', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date(morning) });
+  const logen = createLogenTracking({ LOGEN_USER_ID: '12345678', LOGEN_TEST_SECRET_KEY: 'test' }, assert.fail);
+  const { read, bot } = await launch(t, logen);
+  const { order } = await read(intake + '/manual', json('POST', { requestId: randomUUID(), workDate: date,
+    shipping: { recipient: '가상 전화 주문', phone: destination.tel1, baseAddress: destination.baseAddress },
+    product: { name: '가상 수동 상품', quantity: 1 }, paymentAmount: 10000 }));
+  const draft = await read(packing);
+  const { dispatchBoxes: [box] } = await read(intake + '/dispatch', json('POST', { expectedVersion: draft.version, boxIds: [], orderItemIds: [order.id] }));
+  const path = '/api/dispatch-completion', number = '45681110001';
+  const save = (confirmedLogen, status) => read(path, json('PATCH', { boxIds: [box.id], completed: true, confirmedLogen }), status);
+  const confirmed = { [box.id]: number };
+  await save(confirmed, 409);
+  await read(path + '/' + box.id + '/manual-tracking', json('POST', { carrierCode: 'KGB', trackingNumber: number, reason: '실물 확인' }));
+  await save(undefined, 409);
+  await save({ [box.id]: '45681110002' }, 409);
+  const waiting = () => read(path + '?pending=1').then(result => result.boxes.map(item => item.id));
+  assert.deepEqual(await waiting(), [box.id]);
+  assert.equal((await save(confirmed, 200)).boxes[0].reason, null);
+  assert.deepEqual(await waiting(), []);
+  const undo = () => read(path, json('PATCH', { boxIds: [box.id], completed: false }));
+  assert.equal((await undo()).boxes[0].canConfirmLogen, true);
+  t.mock.timers.setTime(Date.parse('2026-11-28T00:30:00Z'));
+  const reply = await bot('어제 전화 주문의 송장과 실제 출고를 확인했어. 완료하고 남은 상자도 보여줘.', [
+    ['read_dispatch_boxes', { date: null, query: number, offset: 0 }],
+    result => {
+      const [target] = result.boxes;
+      assert.ok(target.carriedOver && target.canConfirmLogen && !target.canCheckLogen);
+      return ['set_dispatch_completion', { boxIds: [target.id], completed: true, addressReviewKey: null }];
+    },
+    ['read_dispatch_boxes', { date: null, query: null, offset: 0 }],
+    result => { assert.equal(result.boxes.length, 0); return '수동 출고 완료했습니다.'; },
+  ]);
+  assert.match(reply.content, /출고 완료 · 상자 1개/);
+  assert.deepEqual(await waiting(), []);
+  await undo();
+  assert.deepEqual(await waiting(), [box.id]);
+});
+
 test('디스코드는 로젠 이동이 확인된 이월 수동 상자만 완료하고 웹에서 같은 상자를 되돌린다', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: new Date(morning) });
   const scans = [], lookups = [];
@@ -220,6 +259,7 @@ test('디스코드는 로젠 이동이 확인된 이월 수동 상자만 완료�
   ]);
   assert.match(waiting.content, /이동 기록/);
   assert.doesNotMatch(waiting.content, /출고 완료 · 상자/);
+  await read('/api/dispatch-completion', json('PATCH', { boxIds: [box.id], completed: true, confirmedLogen: { [box.id]: '45681000001' } }), 409);
   assert.deepEqual((await read(management + '&dispatch=pending')).dispatchBoxes.map(item => item.id), [box.id]);
   assert.equal((await read(boardPath)).fulfillment.boxCount, 1);
 
@@ -253,9 +293,9 @@ test('디스코드는 로젠 이동이 확인된 이월 수동 상자만 완료�
   assert.equal(todayBoard.fulfillment.boxCount, 1);
   assert.deepEqual(todayBoard.fulfillment.boxes.map(item => [item.id, item.carriedOver]), [[box.id, true]]);
   assert.deepEqual((await read(management + '&dispatch=pending')).dispatchBoxes.map(item => item.id), [box.id]);
-  assert.deepEqual(lookups, [['45681000001'], ['45681000001']]);
+  assert.deepEqual(lookups, [['45681000001'], ['45681000001'], ['45681000001']]);
   const events = db.prepare(`SELECT source, outcome FROM work_audit WHERE action = 'dispatch.completion.edit' ORDER BY id`).all();
-  assert.deepEqual(events.map(event => [event.source, event.outcome]), [['discord', 'failed'], ['discord', 'success'], ['web', 'success']]);
+  assert.deepEqual(events.map(event => [event.source, event.outcome]), [['discord', 'failed'], ['web', 'failed'], ['discord', 'success'], ['web', 'success']]);
 });
 
 test('포장계획의 웹 분할을 디스코드에서 합배송하고 웹에서 되돌린다', async t => {

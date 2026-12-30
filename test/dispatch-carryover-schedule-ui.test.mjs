@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { dispatchReference } from '../lib/dispatch-reference.mjs';
+import { createLogenTracking } from '../lib/logen-tracking.mjs';
 import { listWorkAuditByRequest } from '../lib/work-audit.mjs';
 import { days, destination, json, launchScenario, multipart, naverOrder, workbook, workbookRows } from './fixtures/dispatch-carryover.mjs';
 
@@ -227,13 +228,9 @@ test('테스트16 · 브라우저 송장 처리와 봇 보관본, 누락 상자�
   }]);
 });
 
-test('7일 지난 송장 연결 상자는 출고 확인 전까지 이월 목록에 남는다', async t => {
-  const scans = new Map();
-  const { app, baseUrl, boxes: [naver, noTracking], read, registered } = await prepare(t, 2, {}, async () => scans);
-  const match = await read(invoicePath + '/import', multipart({ sourceDate: days.d2, deliveryCompanyCode: 'KGB' },
-    [['courierFiles', labelsFor([naver])]]), 201);
-  // SQLite의 송장 등록 시각도 가상 업무 시각에 맞춥니다.
-  app.locals.db.prepare('UPDATE invoice_runs SET created_at = ? WHERE id = ?').run(new Date().toISOString(), match.run.id);
+const completionPath = '/api/dispatch-completion';
+
+async function registerPhoneDispatch(read) {
   const { order } = await read('/api/order-intake/manual', json('POST', {
     requestId: '031a751c-6176-474a-80bf-56009b30ddf3', paymentAmount: 10000,
     shipping: { recipient: '가상 전화 주문', phone: destination.tel1, baseAddress: destination.baseAddress },
@@ -243,10 +240,54 @@ test('7일 지난 송장 연결 상자는 출고 확인 전까지 이월 목록�
   const { dispatchBoxes: [phone] } = await read('/api/order-intake/dispatch', json('POST', {
     expectedVersion: packing.version, boxIds: [], orderItemIds: [order.id],
   }));
-  const completionPath = '/api/dispatch-completion';
   await read(`${completionPath}/${phone.id}/manual-tracking`, json('POST', {
     carrierCode: 'KGB', trackingNumber: '45689500999', reason: '가상 실물 송장 확인',
   }));
+  return phone;
+}
+
+test('로젠 테스트 키만 있으면 출고보드에서 확인을 취소한 뒤 주문 관리에서 직접 출고를 확인할 수 있다', {
+  skip: browserModule ? false : 'SYSTEM0_TEST_BROWSER_MODULE에 Playwright 모듈 경로를 지정하면 실행합니다.',
+}, async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: dateAt(days.d2, '00:00:00') });
+  const request = t.mock.fn();
+  const logen = createLogenTracking({ LOGEN_USER_ID: '12345678', LOGEN_TEST_SECRET_KEY: 'test-only' }, request);
+  const { baseUrl, read } = await launchScenario(t, { logen });
+  const phone = await registerPhoneDispatch(read);
+  const { chromium } = await import(browserModule);
+  const browser = await chromium.launch({ executablePath: process.env.SYSTEM0_TEST_CHROME_PATH || undefined });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.clock.setFixedTime(new Date());
+  await page.goto(baseUrl + `/shipping-board.html?date=${days.d2}`);
+  await page.locator('#registered-groups summary').click();
+  let dismissed, accepted;
+  page.once('dialog', dialog => { dismissed = dialog.message(); return dialog.dismiss(); });
+  await page.getByRole('button', { name: '출고 확인', exact: true }).click();
+  assert.match(dismissed, /45689500999.*실제 출고/);
+  assert.deepEqual((await read(targetPath)).dispatchBoxes.map(box => box.id), [phone.id]);
+
+  await page.goto(baseUrl + '/?dispatch=pending');
+  page.once('dialog', dialog => { accepted = dialog.message(); return dialog.accept(); });
+  const saved = page.waitForResponse(response => response.url().endsWith(completionPath) && response.request().method() === 'PATCH');
+  await page.getByRole('button', { name: /출고 확인/ }).click();
+  assert.match(accepted, /45689500999.*실제 출고/);
+  const response = await saved;
+  assert.equal(response.status(), 200);
+  assert.deepEqual((await response.json()).changedBoxIds, [phone.id]);
+  await page.getByText('등록 확인을 기다리는 상자가 없습니다.').waitFor();
+  assert.deepEqual((await read(targetPath)).dispatchBoxes, []);
+  assert.equal(request.mock.callCount(), 0);
+});
+
+test('7일 지난 송장 연결 상자는 출고 확인 전까지 이월 목록에 남는다', async t => {
+  const scans = new Map();
+  const { app, baseUrl, boxes: [naver, noTracking], read, registered } = await prepare(t, 2, {}, async () => scans);
+  const match = await read(invoicePath + '/import', multipart({ sourceDate: days.d2, deliveryCompanyCode: 'KGB' },
+    [['courierFiles', labelsFor([naver])]]), 201);
+  // SQLite의 송장 등록 시각도 가상 업무 시각에 맞춥니다.
+  app.locals.db.prepare('UPDATE invoice_runs SET created_at = ? WHERE id = ?').run(new Date().toISOString(), match.run.id);
+  const phone = await registerPhoneDispatch(read);
 
   const today = '2026-12-10';
   const threshold = dateAt(today, '00:00:00');

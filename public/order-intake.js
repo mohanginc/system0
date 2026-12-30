@@ -1166,12 +1166,13 @@ async function saveBoxCompletion(box, feedback, hasSalesChannel) {
   setBusy(true); feedback.textContent = box.canCheckLogen ? '로젠 배송조회 중…' : ''; message('');
   try {
     const { boxes: [updated] } = await api('/api/dispatch-completion', {
-      method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ boxIds: [box.id], completed, addressReviewKey: addressReview?.key }),
+      method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ boxIds: [box.id], completed, addressReviewKey: addressReview?.key,
+        confirmedLogen: box.canConfirmLogen ? { [box.id]: box.tracking.number } : undefined }),
     });
     const saved = ordersData.dispatchBoxes.find(row => row.id === box.id);
     Object.assign(saved, { completedAt: updated.completedAt, completionSource: updated.source,
       canComplete: updated.canComplete, canUndo: updated.canUndo, canConfirmAddress: updated.canConfirmAddress, canCheckLogen: updated.canCheckLogen,
-      tracking: updated.tracking ?? saved.tracking });
+      canConfirmLogen: updated.canConfirmLogen, tracking: updated.tracking ?? saved.tracking });
     renderOrders();
     const pending = new URLSearchParams(activeSearch).get('dispatch') === 'pending';
     if (pending || box.canCheckLogen) {

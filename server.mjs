@@ -86,6 +86,7 @@ export function createApp({ databaseKey, databasePath = process.env.DATABASE_PAT
     throw new Error('업무 테스트는 기본 DB와 분리해 실행해야 합니다.');
   }
   const db = openDatabase(databasePath, databaseKey);
+  const manualLogen = logen.testOnly === true;
   const publicRoot = path.join(projectRoot, 'public');
   if (discordConfig) {
     initializeDiscordWorkflow(db);
@@ -537,7 +538,7 @@ export function createApp({ databaseKey, databasePath = process.env.DATABASE_PAT
     boardAudit, dispatchBoxIds: boardAudit.boxes.map(box => box.id),
   });
   work('get', '/api/shipping/board', 'shipping.board.view', (request, response) => response.json(shippingBoard(db,
-    request.query.date, request.query.batchId, request.query.registeredAt, { onAudit: onBoardAudit(request) })));
+    request.query.date, request.query.batchId, request.query.registeredAt, { onAudit: onBoardAudit(request), manualLogen })));
   work('put', '/api/shipping/ready-stock', 'shipping.ready_stock.update', (request, response) => {
     response.json(audit.write(request, () => {
       const { changed, ...result } = setShippingReadyStock(db, request.body || {});
@@ -635,14 +636,14 @@ export function createApp({ databaseKey, databasePath = process.env.DATABASE_PAT
   app.get('/api/dispatch-completion', (request, response) => {
     const { date, pending } = request.query;
     const selectedBoxIds = pending === '1' ? confirmationPendingBoxes(...(date ? shippingDayRange(date) : [])) : undefined;
-    response.set('Cache-Control', 'no-store').json(listDispatchBoxes(db, date, { selectedBoxIds }));
+    response.set('Cache-Control', 'no-store').json(listDispatchBoxes(db, date, { selectedBoxIds, manualLogen }));
   });
   work('patch', '/api/dispatch-completion', 'dispatch.completion.edit', async (request, response) => {
     try {
       const scope = targets => audit.scope(request, targets);
       const logenChecks = await checkLogenDispatch(db, request.body, { scope, logen, readTracking: ids => dispatchBoxTracking(db, ids) });
       const result = audit.write(request, () => {
-        const saved = setDispatchCompletion(db, request.body, { scope, logenChecks,
+        const saved = setDispatchCompletion(db, request.body, { scope, logenChecks, manualLogen,
           readTracking: (ids, addressReviewKey) => {
             if (addressReviewKey) confirmCoupangDispatchAddress(db, ids[0], addressReviewKey);
             return dispatchBoxTracking(db, ids);
@@ -722,7 +723,7 @@ export function createApp({ databaseKey, databasePath = process.env.DATABASE_PAT
         }),
       });
       response.json({ check, board: shippingBoard(db, date, undefined, undefined, {
-        onAudit: boardAudit => audit.scope(request, { boardAudit }),
+        onAudit: boardAudit => audit.scope(request, { boardAudit }), manualLogen,
       }) });
     } finally {
       cancellationChecks.delete(date);
@@ -771,7 +772,7 @@ export function createApp({ databaseKey, databasePath = process.env.DATABASE_PAT
       dispatchBoxIds = listDispatchBoxes(db, workDate || undefined, { includeTracking: false }).boxes.map(box => box.id);
     }
     const dates = dispatchBoxIds === undefined ? { workDate, ...range } : {};
-    const orders = view === 'management' ? getOrderManagement(db, { ...dates, keyword, recipient, orderNumber, dispatchBoxIds }) : getOrderIntake(db);
+    const orders = view === 'management' ? getOrderManagement(db, { ...dates, keyword, recipient, orderNumber, dispatchBoxIds, manualLogen }) : getOrderIntake(db);
     response.json({ ...orders, packing: getOrderPacking(db).summary, running: intakeRunning });
   });
   app.get('/api/order-intake/orders/:id/status-history', orderStatusRequest((request, response) => {
