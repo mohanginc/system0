@@ -39,8 +39,14 @@ table thead th { font-weight: 600; padding-block: 11px; }
 #review { padding: 0 20px 14px; font-size: 12px; }
 #review-title { color: #92375a; cursor: pointer; font-weight: 600; }
 ul { line-height: 1.8; padding-left: 18px; margin: 6px 0 0; }
+#review-items a {
+  margin-left: 5px; white-space: nowrap; color: var(--text); font-weight: 600;
+  text-decoration: underline; text-underline-offset: 3px;
+}
+#review-items a:hover, #review-items a:focus-visible { color: var(--danger); }
 #products { min-width: 780px; }
-#products tr > :nth-child(2) { width: 38%; white-space: normal; overflow-wrap: anywhere; }
+#products tr > * { width: 1%; padding-inline: 14px; }
+#products tr > :nth-child(2) { width: auto; white-space: normal; word-break: keep-all; overflow-wrap: anywhere; }
 #products td:nth-child(3) { font: 12px var(--mono); }
 #products td:nth-child(5) { font-weight: 600; }
 #empty { text-align: center; font-size: 13px; margin: 20px; }

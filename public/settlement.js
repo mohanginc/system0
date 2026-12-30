@@ -41,10 +41,10 @@ function renderProducts() {
   $('empty').hidden = rows.length > 0;
 }
 
-function render({ startDate, endDate, coupangCommissionRate, total, channels, undatedCount, reviews, products: items }) {
+function render({ startDate, endDate, coupangCommissionRate, total, channels, reviews, products: items }) {
   savedRate = coupangCommissionRate;
   $('rate-button').textContent = savedRate == null ? '쿠팡 수수료율 설정' : '쿠팡 수수료율 ' + savedRate + '%';
-  $('scope').textContent = startDate + ' ~ ' + endDate + ' · 수집 주문 기준';
+  $('scope').textContent = startDate + ' ~ ' + endDate + ' · 출고일 기준';
   $('totals').replaceChildren(...fields.map(([key, label, unit = '', style = '']) => {
     const row = document.createElement('tr');
     row.className = style;
@@ -56,10 +56,8 @@ function render({ startDate, endDate, coupangCommissionRate, total, channels, un
   }));
   const notes = [];
   if (total.excludedCount) notes.push('취소·반품 등 제외 ' + number(total.excludedCount) + '건');
-  if (total.undispatchedQuantity) notes.push('출고 미등록 ' + number(total.undispatchedQuantity) + '개');
   if (total.missingCostQuantity) notes.push('원가 미등록 ' + number(total.missingCostQuantity) + '개');
   if (total.shippingIncome == null) notes.push('몰 배송비 확인 필요');
-  if (undatedCount) notes.push('전체 주문 중 날짜 누락 ' + number(undatedCount) + '건');
   if (total.missingPaymentCount) {
     notes.push('결제액 누락 ' + number(total.missingPaymentCount) + '건 제외 소계 ' + number(total.knownPaymentAmount) + '원');
   }
@@ -69,6 +67,13 @@ function render({ startDate, endDate, coupangCommissionRate, total, channels, un
   $('review-items').replaceChildren(...reviews.map(item => {
     const li = document.createElement('li');
     li.textContent = [item.date, labels[item.provider], item.name, item.reason].join(' · ');
+    const link = document.createElement('a');
+    link.href = '/?' + new URLSearchParams({ orderNumber: item.productOrderId });
+    link.target = '_blank';
+    link.rel = 'noopener';
+    link.textContent = '주문 보기 ↗';
+    link.setAttribute('aria-label', '주문 보기 · ' + item.productOrderId + ' (새 탭)');
+    li.append(' ', link);
     return li;
   }));
   products = items;
@@ -89,7 +94,8 @@ async function loadReport() {
     if (!response.ok) throw new Error(data.error || '판매 정산을 조회하지 못했습니다.');
     render(data);
     $('message').hidden = true;
-    history.replaceState(null, '', '?' + query);
+    const today = data.startDate === data.endDate && data.startDate === koreaToday();
+    history.replaceState(null, '', today ? location.pathname : '?' + query);
   } catch (error) {
     if (version === request) $('message').textContent = error.message;
   }
@@ -156,5 +162,5 @@ const params = new URLSearchParams(location.search);
 if (params.has('startDate') || params.has('endDate')) {
   $('start').value = params.get('startDate') || '';
   $('end').value = params.get('endDate') || '';
-} else preset('month');
+} else preset('today');
 loadReport();

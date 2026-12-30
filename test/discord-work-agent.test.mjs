@@ -987,19 +987,31 @@ test('수동 주문 대상이 불명확하거나 요청에 없는 입금액은 �
   assert.ok(!session.calls.some(c => c.route.startsWith('/api/order-intake/') && c.method === 'PATCH'));
 });
 
-test('기간별 판매 정산은 웹과 같은 집계만 읽고 수동 주문 등록 후 다시 조회합니다', async t => {
-  const session = await boot(t), startDate = '2026-11-29', endDate = '2026-11-30';
-  const period = { startDate, endDate }, route = '/api/settlement?' + new URLSearchParams(period);
+async function dispatchSingleOrder(session) {
+  const { version, orders } = await (await session.web('/api/order-intake/packing')).json();
+  assert.equal(orders.length, 1);
+  const { date } = await (await session.web('/api/order-intake/dispatch', json('POST', {
+    expectedVersion: version, orderItemIds: [orders[0].id], boxIds: [],
+  }))).json();
+  return date;
+}
+
+test('봇과 웹은 수동 주문을 출고일로 집계하고 출고 전 입금액은 제외합니다', async t => {
+  const session = await boot(t);
   const shipping = { recipient: '정산 검증용 수령인', phone: '010-9000-0001', baseAddress: '서울 가상구 검증로 1' };
   const product = { name: '가상 정산 세트', quantity: 2 };
   await session.web('/api/order-intake/manual', json('POST', {
-    requestId: randomUUID(), workDate: startDate, shipping, product, paymentAmount: 18000,
+    requestId: randomUUID(), workDate: '2026-11-29', shipping, product, paymentAmount: 18000,
   }));
-  const check = async (result, amount) => {
+  const date = await dispatchSingleOrder(session);
+  const period = { startDate: date, endDate: date }, route = '/api/settlement?' + new URLSearchParams(period);
+  const check = async result => {
+    const amount = 18000;
     const web = await (await session.web(route)).json();
     assert.deepEqual(result.channels, web.channels);
     assert.deepEqual(result.total, web.total);
-    assert.equal(result.undatedCount, web.undatedCount);
+    assert.match(result.display, /출고일 기준/);
+    assert.equal(result.total.boxCount, 1);
     assert.equal(result.channels.manual.paymentAmount, amount);
     assert.equal(result.total.salesAmount, amount);
     assert.equal(result.total.productCost, null);
@@ -1009,37 +1021,38 @@ test('기간별 판매 정산은 웹과 같은 집계만 읽고 수동 주문 �
     assert.equal(result.total.expectedSettlementAmount, amount);
     assert.ok(!Object.hasOwn(result, 'products'));
     assert.deepEqual(result.webTarget, { page: 'settlement', ...period });
-    return `수집 주문 총 판매금액은 ${amount}원입니다.`;
+    return `출고일 기준 총 판매금액은 ${amount}원입니다.`;
   };
-  const reply = await session.run(`${startDate}부터 ${endDate}까지 채널별 매출을 알려줘.`, [
-    tool('read_sales_settlement', period), result => check(result, 18000),
+  const reply = await session.run('오늘 채널별 매출을 알려줘.', [
+    tool('read_sales_settlement', period), check,
   ]);
   assert.ok(reply.content.includes('https://system0.example/settlement.html?' + new URLSearchParams(period)));
   assert.ok(!JSON.stringify(session.modelRequests).includes(product.name));
-  const added = await session.run(`${endDate} 작업에 ${product.name} 2개, 입금 24000원으로 수동 주문을 등록해줘. `
-    + `${shipping.recipient} ${shipping.phone} ${shipping.baseAddress}. ${startDate}부터 ${endDate}까지 판매 정산에 반영됐는지도 확인해줘.`, [
-    tool('create_manual_order', { workDate: endDate, product, paymentAmount: 24000,
+  const added = await session.run(`${date} 작업에 ${product.name} 2개, 입금 24000원으로 수동 주문을 등록해줘. `
+    + `${shipping.recipient} ${shipping.phone} ${shipping.baseAddress}. 오늘 판매 정산에 반영됐는지도 확인해줘.`, [
+    tool('create_manual_order', { workDate: date, product, paymentAmount: 24000,
       shipping: { ...shipping, detailedAddress: null, postalCode: null, memo: null } }),
     result => {
       assert.equal(result.paymentAmount, 24000);
       return tool('read_sales_settlement', period);
     },
-    result => check(result, 42000),
+    check,
   ]);
-  assert.match(added.content, /42000원/);
+  assert.match(added.content, /18000원/);
   assert.deepEqual(session.calls.filter(call => call.route === '/api/settlement').map(call => call.method), ['GET', 'GET']);
 });
 
 test('봇이 쿠팡 수수료율을 조회·저장하고 웹과 같은 상품 결제액 기준으로 정산예정액을 읽습니다', async t => {
-  const session = await boot(t), date = '2026-12-01', period = { startDate: date, endDate: date };
+  const session = await boot(t);
   const path = '/api/settlement/coupang-commission';
   const read = tool('read_coupang_commission', {}), save = rate => tool('set_coupang_commission', { rate });
   const form = new FormData();
   form.append('file', new Blob([workbookBytes([
-    ['주문번호', '묶음배송번호', '옵션ID', '등록상품명', '등록옵션명', '구매수(수량)', '수취인이름', '수취인 주소', '운송장번호', '출고일(발송일)', '주문일', '결제액', '배송비'],
-    ['100', '200', '300', original[1][0], original[1][1], 2, '가상 고객', '가상 배송지', '', '', date, 24000, 3500],
+    ['주문번호', '묶음배송번호', '옵션ID', '등록상품명', '등록옵션명', '구매수(수량)', '수취인이름', '수취인 주소', '운송장번호', '출고일(발송일)', '주문일', '결제액', '배송비', '수취인전화번호'],
+    ['100', '200', '300', original[1][0], original[1][1], 2, '가상 고객', '서울 가상구 검증로 1', '', '', '2026-12-01', 24000, 3500, '010-9000-0001'],
   ])]), 'DeliveryList.xlsx');
   await session.web('/api/order-intake/coupang', { method: 'POST', body: form });
+  const date = await dispatchSingleOrder(session), period = { startDate: date, endDate: date };
   const reply = await session.run(`쿠팡 수수료율을 10.25%로 저장하고 ${date}의 예상 수수료와 정산액을 확인해줘.`, [
     read,
     result => { assert.equal(result.rate, null); return save(10.25); },

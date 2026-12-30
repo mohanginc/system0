@@ -7,9 +7,11 @@ import { createApp } from '../server.mjs';
 const intake = '/api/order-intake', day = '2026-12-01';
 const report = '/api/settlement?startDate=' + day + '&endDate=' + day;
 const shipping = { recipient: '가상 수취인', phone: '010-0000-0002', baseAddress: '서울특별시 가상구 가상로 24' };
+const sourcePayload = { productOrder: { shippingAddress: { name: shipping.recipient, tel1: shipping.phone, baseAddress: shipping.baseAddress } } };
 const json = (data, method = 'POST') => ({ method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) });
 
-async function start(t, orders = [], queryProductOrders) {
+async function start(t, orders = [], queryProductOrders, time = '00:00:00') {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date(day + 'T' + time + '+09:00') });
   const adminSetupToken = randomUUID();
   const app = createApp({ databasePath: ':memory:', adminSetupToken, naver: { queryProductOrders, listNewOrders: async () => ({ orders }) },
     apiKey: '', discordConfig: null, publicOrigin: '' });
@@ -29,43 +31,48 @@ async function start(t, orders = [], queryProductOrders) {
   };
 }
 
-test('한국 날짜 양끝의 결제와 주문을 포함하고 묶음배송비는 한 번만 집계한다', async t => {
-  const naver = (id, paidAt, status = 'DELIVERED') => ({
+async function dispatch(request, select = () => true) {
+  const { version, orders } = await request(intake + '/packing');
+  const orderItemIds = orders.filter(select).map(order => order.id);
+  return request(intake + '/dispatch', json({ expectedVersion: version, boxIds: [], orderItemIds }));
+}
+
+test('세 채널 모두 한국 시간 출고일로 조회하고 묶음배송비는 한 번만 집계한다', async t => {
+  const naver = id => ({
     productOrderId: 'item-' + id, orderId: '1000', shippingGroupId: '100', productName: '테스트 상품 ' + id,
-    status, orderedAt: '2026-11-30T00:00:00Z', paidAt, quantity: 1,
+    orderedAt: '2026-11-29T00:00:00Z', paidAt: '2026-11-30T00:00:00Z', quantity: 1,
     financial: { orderedQuantity: 2, initialPaymentAmount: 40000, paymentAmount: 20000, productAmount: 21000,
       productDiscountAmount: 1000, sellerDiscountAmount: 700, paymentCommissionAmount: 500, expectedSettlementAmount: 19200,
       shippingFeeAmount: 3500, shippingExtraAmount: 0, shippingDiscountAmount: 0 },
-    sourcePayload: { content: { productOrder: { knowledgeShoppingSellingInterlockCommission: 600 } } },
+    sourcePayload: { productOrder: { ...sourcePayload.productOrder, knowledgeShoppingSellingInterlockCommission: 600 } },
   });
-  const request = await start(t, [
-    naver(1, '2026-11-30T14:59:59.999Z'), naver(2, '2026-11-30T15:00:00Z'),
-    naver(3, '2026-12-01T14:59:59.999Z'), naver(4, '2026-12-01T15:00:00Z'),
-    naver(5, '2026-12-01T01:00:00Z', 'CANCELED'), naver(6, '2026-12-01T02:00:00Z', 'RETURNED'),
-  ]);
-  await request(intake + '/collect', json({ workDate: '2026-12-02' }));
+  const request = await start(t, [naver(1), naver(2), naver(3)]);
+  await request(intake + '/collect', json({ workDate: '2026-11-30' }));
   const book = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet([
     ['묶음배송번호', '주문번호', '운송장번호', '출고일(발송일)', '주문일', '등록상품명', '옵션ID', '결제액',
-      '배송비', '도서산간 추가배송비', '구매수(수량)', '옵션판매가(판매단가)', '수취인이름', '수취인 주소'],
-    ['100', '1000', '', '', '2026-12-01 00:00:00', '가상 쿠팡', '7', 24000, 2500, 0, 3, 8000, shipping.recipient, shipping.baseAddress],
+      '배송비', '도서산간 추가배송비', '구매수(수량)', '옵션판매가(판매단가)', '수취인이름', '수취인 주소', '수취인전화번호'],
+    ['100', '1000', '', '', '2026-11-28 00:00:00', '가상 쿠팡', '7', 24000, 2500, 0, 3, 8000, shipping.recipient, shipping.baseAddress, shipping.phone],
   ]), 'Delivery');
   const form = new FormData();
   form.append('file', new Blob([XLSX.write(book, { type: 'buffer', bookType: 'xlsx' })]), 'DeliveryList.xlsx');
-  form.append('workDate', '2026-12-03');
+  form.append('workDate', '2026-11-30');
   await request(intake + '/coupang', { method: 'POST', body: form });
+  assert.equal((await request(report)).total.quantity, 0);
+  await dispatch(request, order => order.productOrderId !== 'item-3');
   const { channels, total } = await request(report);
   assert.partialDeepStrictEqual(channels.naver, { orderCount: 1, quantity: 2, productAmount: 42000, paymentAmount: 40000,
     discountAmount: 2000, sellerDiscountAmount: 1400, commission: 2200, expectedSettlementAmount: 38400,
-    shippingIncome: 3500, salesAmount: 43500, excludedCount: 2 });
+    shippingIncome: 3500, salesAmount: 43500, excludedCount: 0 });
   assert.partialDeepStrictEqual(channels.coupang, { orderCount: 1, quantity: 3, productAmount: 24000, paymentAmount: 24000,
     shippingIncome: 2500, salesAmount: 26500 });
   assert.partialDeepStrictEqual(total, { orderCount: 2, quantity: 5, paymentAmount: 64000, shippingIncome: 6000, salesAmount: 70000 });
   assert.equal(channels.coupang.expectedSettlementAmount, null);
   assert.equal(total.expectedSettlementAmount, null);
 
-  await request(intake + '/manual', json({ requestId: randomUUID(), workDate: day, shipping,
+  await request(intake + '/manual', json({ requestId: randomUUID(), workDate: '2026-11-29', shipping,
     product: { name: '가상 수동 상품', quantity: 2 }, paymentAmount: 18000 }));
+  await dispatch(request, order => order.provider === 'manual');
   await request('/api/settlement/coupang-commission', json({ rate: 10.82, expected: null }, 'PUT'));
   const calculated = await request(report);
   assert.equal(calculated.coupangCommissionRate, 10.82);
@@ -90,7 +97,7 @@ test('쿠팡 수수료율은 소수 둘째 자리까지 저장하고 0%와 미�
   assert.equal((await request(report)).coupangCommissionRate, null);
 });
 
-test('수동 주문 수정은 같은 작업일에 한 번만 집계하고 출고 뒤에는 금액만 정정한다', async t => {
+test('수동 주문은 출고 뒤에만 집계하고 입금액 정정을 반영한다', async t => {
   const request = await start(t), barcode = '8809538930184';
   await request('/api/products/' + barcode + '/costs', json({ unitCostKrw: 8000, effectiveDate: day }), 201);
   const input = { requestId: randomUUID(), workDate: day, product: { name: '가상 세트', quantity: 1 }, paymentAmount: 16000, shipping };
@@ -113,7 +120,7 @@ test('수동 주문 수정은 같은 작업일에 한 번만 집계하고 출고
   assert.equal((await request(intake + '/manual', json(input))).created, false);
   await edit(order, { paymentAmount: 999 }, 409);
   assert.partialDeepStrictEqual((await request(report)).channels.manual,
-    { orderCount: 1, quantity: 2, paymentAmount: 37000, productCost: 16000 });
+    { orderCount: 0, quantity: 0, paymentAmount: 0, productCost: 0 });
   const packing = () => request(intake + '/packing');
   const packed = await request(intake + '/packing', json({ expectedVersion: (await packing()).version, removeBoxIds: [],
     boxes: [{ items: [{ orderItemId: order.id, quantity: 2 }] }] }, 'PATCH'));
@@ -150,7 +157,7 @@ test('수동 취소·복원, 합포장·분리포장, 교환과 출고 되돌리
   const canceled = await request(cancelPath, json({ expected: second.reviewVersion, canceled: true }, 'PATCH'));
   await request(intake + '/orders/' + second.id + '/manual', json({ expected: canceled.order.reviewVersion, paymentAmount: 0 }, 'PATCH'), 409);
   const sales = async () => (await request(report)).channels.manual;
-  assert.partialDeepStrictEqual(await sales(), { orderCount: 1, quantity: 2, paymentAmount: 40000, productCost: 16000, excludedCount: 1 });
+  assert.partialDeepStrictEqual(await sales(), { orderCount: 0, quantity: 0, paymentAmount: 0, productCost: 0, excludedCount: 0 });
   await request(cancelPath, json({ expected: canceled.order.reviewVersion, canceled: false }, 'PATCH'));
   await addCost(standard, 9000, day);
   const packing = intake + '/packing', member = order => ({ orderItemId: order.id, quantity: 1 });
@@ -167,17 +174,18 @@ test('수동 취소·복원, 합포장·분리포장, 교환과 출고 되돌리
     productCost: 28000, boxCount: 2, shippingCost: 8300, missingPaymentCount: 0 });
   const split = dispatchBoxes.find(box => box.packingBoxId === packed.boxes[1].id);
   await request(intake + '/dispatch/revert', json({ boxId: split.id }));
-  assert.partialDeepStrictEqual(await sales(), { quantity: 3, salesAmount: 70000, productCost: 28000, boxCount: 1, shippingCost: 4500 });
+  assert.partialDeepStrictEqual(await sales(), { quantity: 2, salesAmount: 50000, productCost: 20000, boxCount: 1, shippingCost: 4500 });
 });
 
 test('잘못된 기간을 거부하고 결제액 누락과 0원을 구분하며 확인된 소계만 제공한다', async t => {
   const request = await start(t, [12000, null, 0].map((paymentAmount, index) => ({
     productOrderId: 'item-' + index, orderId: 'order-' + index, quantity: 1, paidAt: day + 'T02:00:00Z',
-    productName: '가상 품목', financial: { initialPaymentAmount: 15000, paymentAmount, shippingFeeAmount: 0 },
+    productName: '가상 품목', sourcePayload, financial: { initialPaymentAmount: 15000, paymentAmount, shippingFeeAmount: 0 },
   })));
   for (const query of ['', 'startDate=' + day, 'endDate=' + day, 'startDate=2026-11-31&endDate=' + day,
     'startDate=2026-12-02&endDate=' + day]) await request('/api/settlement?' + query, undefined, 400);
   await request(intake + '/collect', json({ workDate: day }));
+  await dispatch(request);
   const { channels, total } = await request(report);
   for (const value of [channels.naver, total]) {
     assert.partialDeepStrictEqual(value, { orderCount: 3, quantity: 3, knownPaymentAmount: 12000, missingPaymentCount: 1,
@@ -185,12 +193,36 @@ test('잘못된 기간을 거부하고 결제액 누락과 0원을 구분하며 
   }
 });
 
+test('자정을 넘긴 분리 출고는 수량과 금액을 나누고 같은 배송비를 다음 날 다시 더하지 않는다', async t => {
+  const request = await start(t, [1, 2].map(index => ({
+    orderId: 'same-order', productOrderId: 'part-' + index, shippingGroupId: 'shared',
+    productName: '분리 ' + index, quantity: index === 1 ? 2 : 1, paidAt: '2026-11-30T04:00:00Z', sourcePayload,
+    financial: { paymentAmount: index === 1 ? 20001 : 9000, shippingFeeAmount: 3500, expectedSettlementAmount: index === 1 ? 18001 : 8000 },
+  })), undefined, '23:59:59.999');
+  await request(intake + '/collect', json({ workDate: '2026-11-30' }));
+  const packing = await request(intake + '/packing');
+  const firstId = packing.orders.find(order => order.productOrderId === 'part-1').id;
+  const packed = await request(intake + '/packing', json({ expectedVersion: packing.version, removeBoxIds: [],
+    boxes: [{ items: [{ orderItemId: firstId, quantity: 1 }] }] }, 'PATCH'));
+  await request(intake + '/dispatch', json({ expectedVersion: packed.version, boxIds: [packed.boxes[0].id], orderItemIds: [] }));
+  t.mock.timers.tick(1);
+  await dispatch(request);
+  const first = await request(report);
+  assert.partialDeepStrictEqual(first.total, { quantity: 1, paymentAmount: 10001, expectedSettlementAmount: 9001, shippingIncome: 3500, boxCount: 1 });
+  assert.partialDeepStrictEqual(first.products[0], { quantity: 1, paymentAmount: 10001 });
+  const next = await request('/api/settlement?startDate=2026-12-02&endDate=2026-12-02');
+  assert.partialDeepStrictEqual(next.total, { quantity: 2, paymentAmount: 19000, expectedSettlementAmount: 17000, shippingIncome: 0, boxCount: 2 });
+  const both = await request('/api/settlement?startDate=2026-12-01&endDate=2026-12-02');
+  assert.partialDeepStrictEqual(both.total, { orderCount: 1, quantity: 3, paymentAmount: 29001, expectedSettlementAmount: 26001,
+    shippingIncome: 3500, boxCount: 3 });
+});
+
 test('합포장 첫 상품의 채널 반품이 완료돼도 나머지 판매와 그 상품의 상자 운임은 남는다', async t => {
   const orders = ['8809538930177', '8809538930184'].map((barcode, index) => ({
     orderId: 'same-order', productOrderId: 'item-' + index, shippingGroupId: 'same-shipping',
     sellerProductCode: barcode, productName: '가상 상품 ' + index, quantity: index === 0 ? 2 : 1, paidAt: day + 'T04:00:00Z',
     financial: { paymentAmount: index === 0 ? 30000 : 20000, shippingFeeAmount: 3500 },
-    sourcePayload: { productOrder: { shippingAddress: { name: shipping.recipient, tel1: shipping.phone, baseAddress: shipping.baseAddress } } },
+    sourcePayload,
   }));
   const remote = { orderId: 'same-order', productOrderId: 'item-0', status: 'DELIVERED', claimStatus: 'RETURN_REQUEST', remainQuantity: 2 };
   const request = await start(t, orders, async () => [remote]);
@@ -202,7 +234,12 @@ test('합포장 첫 상품의 채널 반품이 완료돼도 나머지 판매와 
   const firstId = packing.orders.find(order => order.productOrderId === remote.productOrderId).id;
   const check = () => request(intake + '/orders/' + firstId + '/channel-status/check', json({}));
   await check();
-  assert.partialDeepStrictEqual((await request(report)).total, { quantity: 3, paymentAmount: 50000, boxCount: 1, shippingCost: 4500, reviewCount: 1 });
+  const reviewed = await request(report);
+  assert.partialDeepStrictEqual(reviewed.total, { quantity: 3, paymentAmount: 50000, boxCount: 1, shippingCost: 4500, reviewCount: 1 });
+  assert.deepEqual(reviewed.reviews.map(item => item.productOrderId), [remote.productOrderId]);
+  const lookup = new URLSearchParams({ view: 'management', orderNumber: reviewed.reviews[0].productOrderId });
+  const target = await request(intake + '?' + lookup);
+  assert.deepEqual(target.orders.map(order => order.id), [firstId]);
   Object.assign(remote, { claimStatus: 'RETURN_DONE', remainQuantity: 1 });
   await check();
   assert.partialDeepStrictEqual((await request(report)).total, { quantity: 1, paymentAmount: 20000, reviewCount: 1 });
