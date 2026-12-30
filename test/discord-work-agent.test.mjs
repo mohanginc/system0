@@ -1363,7 +1363,7 @@ test('봇은 자동 포장과 같은 구성으로 다시 저장해도 학습을 
   assert.equal(after.summary.unallocatedQuantity, 2);
 });
 
-test('배송비 묶음이 다른 웹 합포장을 학습한 추천을 봇에서 조회하고 직원 요청으로 적용·학습 제외·재포함·해제합니다', async t => {
+test('배송비 묶음이 다른 웹 합포장을 한 번 학습하면 봇 수집 즉시 묶고, 해제와 학습 변경이 웹에 반영됩니다', async t => {
   const first = '2026112701000011', next = '2026112701000022';
   const separate = id => packingPair(id).map(row => ({ ...row, shippingGroupId: row.productOrderId }));
   const orders = separate(first);
@@ -1377,6 +1377,64 @@ test('배송비 묶음이 다른 웹 합포장을 학습한 추천을 봇에서 
   await session.web(route, json('PATCH', { expectedVersion: (await packing()).version, automaticPackingEnabled: true }));
   orders.push(...separate(next));
   const read = tool('read_order_packing', { offset: 0, query: next });
+  const collected = await session.run(`주문 수집하고 ${next} 자동 포장됐는지 보여줘.`, [
+    tool('collect_naver_orders', { lookbackDays: null, workDate: null }),
+    result => {
+      assert.deepEqual(result.autoPacking, { automatic: 1, suggested: 0 });
+      return read;
+    },
+    result => {
+      assert.equal(result.learning.length, 1);
+      const [entry] = result.learning;
+      assert.equal(entry.status, 'auto');
+      assert.match(entry.reason, /배송비 묶음/);
+      assert.equal(entry.predictionStatus, 'auto');
+      assert.equal(entry.learningState, 'none');
+      assert.equal(entry.canRelease, true);
+      assert.equal(entry.evidenceCount, 1);
+      assert.equal(result.boxes.length, 1);
+      assert.equal(result.boxes[0].items.length, 2);
+      return '수집할 때 두 상품이 한 상자로 자동 포장됐습니다.';
+    },
+  ]);
+  assert.match(collected.content, /🤖 자동 포장 1건/);
+  assert.ok(!session.calls.some(call => call.route === route && call.method === 'PATCH'));
+  const auto = await packing();
+  assert.equal(auto.boxes.length, 2);
+  assert.equal(auto.summary.unallocatedQuantity, 0);
+  const id = auto.orders.find(order => order.orderId === next).id;
+  const change = kind => tool('update_packing_learning', { kind, orderItemId: id });
+  await session.run(`${next} 자동 포장 풀고 이번만 학습에서 빼줘.`, [
+    read, change('release'), result => {
+      assert.equal(result.boxes.length, 0);
+      assert.equal(result.learning[0].learningState, 'applied');
+      return change('exclude');
+    }, '해제한 구성을 학습에서 제외했습니다.',
+  ]);
+  const excluded = await packing();
+  assert.equal(excluded.learning.find(row => row.orderItemIds.includes(id)).learningState, 'excluded');
+  assert.equal(excluded.boxes.length, 1);
+  assert.equal(excluded.summary.unallocatedQuantity, 2);
+  await session.run(`${next} 해제한 구성을 학습에 다시 포함해줘.`, [read, change('include'), '다시 포함했습니다.']);
+  const included = await packing();
+  assert.equal(included.learning.find(row => row.orderItemIds.includes(id)).learningState, 'applied');
+  assert.deepEqual(included.boxes, excluded.boxes);
+});
+
+test('웹 분리포장을 학습한 추천을 봇에서 조회하고 직원 요청으로 적용·학습 제외·재포함·해제합니다', async t => {
+  const first = '2026112701000011', next = '2026112701000022';
+  const lot = id => ({ ...packingPair(id)[0], quantity: 2 });
+  const orders = [lot(first)];
+  const session = await boot(t, { naver: { async listNewOrders() { return { orders }; } } });
+  const route = '/api/order-intake/packing';
+  const packing = async () => (await session.web(route)).json();
+  await session.web('/api/order-intake/collect', json('POST', {}));
+  const initial = await packing();
+  const box = { items: [{ orderItemId: initial.orders[0].id, quantity: 1 }] };
+  await session.web(route, json('PATCH', { expectedVersion: initial.version, removeBoxIds: [], boxes: [box, box] }));
+  await session.web(route, json('PATCH', { expectedVersion: (await packing()).version, automaticPackingEnabled: true }));
+  orders.push(lot(next));
+  const read = tool('read_order_packing', { offset: 0, query: next });
   const change = (kind, orderItemId) => tool('update_packing_learning', { kind, orderItemId });
   let id;
   const collected = await session.run(`주문 수집하고 ${next} 포장 추천이 있는지 보여줘.`, [
@@ -1389,15 +1447,13 @@ test('배송비 묶음이 다른 웹 합포장을 학습한 추천을 봇에서 
       assert.equal(result.learning.length, 1);
       const [entry] = result.learning;
       assert.equal(entry.status, 'suggested');
-      assert.match(entry.reason, /배송비 묶음/);
       assert.equal(entry.predictionStatus, 'suggested');
       assert.equal(entry.learningState, 'none');
       assert.equal(entry.evidenceCount, 1);
-      assert.equal(entry.boxes.length, 1);
-      assert.equal(entry.boxes[0].items.length, 2);
+      assert.deepEqual(entry.boxes.map(box => box.items[0].quantity), [1, 1]);
       assert.equal(result.boxes.length, 0);
       id = result.orders[0].id;
-      return '두 상품을 한 상자에 넣는 포장 추천이 있습니다.';
+      return '두 상자에 한 개씩 담는 분리포장 추천이 있습니다.';
     },
   ]);
   assert.match(collected.content, /포장 추천 1건/);
@@ -1419,7 +1475,7 @@ test('배송비 묶음이 다른 웹 합포장을 학습한 추천을 봇에서 
     read, change('apply', id), result => {
       assert.equal(result.learning[0].status, 'edited');
       assert.equal(result.learning[0].learningState, 'applied');
-      assert.equal(result.boxes.length, 1);
+      assert.equal(result.boxes.length, 2);
       return change('exclude', id);
     },
     result => {
@@ -1432,7 +1488,7 @@ test('배송비 묶음이 다른 웹 합포장을 학습한 추천을 봇에서 
   assert.match(saved.content, /이번 포장 구성 학습 제외/);
   const excluded = await packing();
   assert.equal(excluded.learning.find(row => row.orderItemIds.includes(id)).status, 'excluded');
-  assert.equal(excluded.boxes.length, 2);
+  assert.equal(excluded.boxes.length, 4);
   const repeated = await session.run(`${next} 학습에서 제외해줘.`, [read, change('exclude', id), '이미 제외한 구성입니다.']);
   assert.match(repeated.content, /이미 학습에서 제외/);
   await session.run(`${next} 포장을 학습에 다시 포함해줘.`, [read, change('include', id), result => {
@@ -1458,15 +1514,15 @@ test('배송비 묶음이 다른 웹 합포장을 학습한 추천을 봇에서 
     },
     result => {
       assert.equal(result.boxes.length, 0);
-      assert.deepEqual(result.orders.map(order => order.availableQuantity), [1, 1]);
+      assert.deepEqual(result.orders.map(order => order.availableQuantity), [2]);
       return '추천 적용을 해제했습니다.';
     },
   ]);
   assert.match(released.content, /포장 해제 · 미배정 복원/);
   const after = await packing();
-  assert.equal(after.boxes.length, 1);
+  assert.equal(after.boxes.length, 2);
   assert.equal(after.summary.unallocatedQuantity, 2);
-  assert.ok(after.boxes[0].items.every(item => initial.orders.some(order => order.id === item.orderItemId)));
+  assert.ok(after.boxes.every(box => box.items.every(item => item.orderItemId === initial.orders[0].id)));
   assert.ok(!JSON.stringify(session.modelRequests).includes('서울 가상구 학습로 15'));
 });
 

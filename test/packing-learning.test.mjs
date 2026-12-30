@@ -36,13 +36,22 @@ function scenario(t, enable = true) {
 
 // Simulate a database from before learning was installed. All order and dispatch
 // data uses normal business functions. Only the dates and tracking evidence are fixtures.
-async function history(t) {
+async function history(t, count = 2) {
   const s = scenario(t);
-  await s.collect(...pair('past1'), ...pair('past2'));
-  const state = s.edit([box(1, 2), box(3, 4)]);
+  const past = Array.from({ length: count }, (_, i) => pair('past' + (i + 1)));
+  await s.collect(...past.flat());
+  const state = s.edit(past.map((_, i) => box(2 * i + 1, 2 * i + 2)));
   const boxes = s.dispatch(state.boxes.map(row => row.id));
   s.db.exec('DELETE FROM packing_learning_cases; DELETE FROM packing_learning_models');
   for (const { id } of boxes) verify(s.db, id);
+  return s;
+}
+
+async function historyWithSplit(t) {
+  const s = await history(t);
+  await s.collect(item('split-seed', 0, { quantity: 2 }));
+  const saved = s.edit([box(5), box(5)]);
+  for (const { id } of s.dispatch(saved.boxes.map(b => b.id))) verify(s.db, id);
   return s;
 }
 
@@ -52,6 +61,24 @@ function verify(db, id, day = id) {
   db.prepare(`INSERT INTO order_dispatch_manual_tracking VALUES (?, 'KGB', '로젠택배', ?, ?, '가상 이력')`)
     .run(id, String(10000000000 + id), at);
 }
+
+test('동일한 합포장 송장 이력 한 건이면 수집 즉시 한 상자에 저장하고 직원이 풀면 다음 자동 합포장을 막는다', async t => {
+  const { collect, current, act } = await history(t, 1);
+  assert.deepEqual((await collect(...pair('new'))).autoPacking, { automatic: 1, suggested: 0 });
+  const { boxes, learning: [entry] } = current();
+  assert.equal(boxes.length, 1);
+  assert.deepEqual(boxes[0].items, box(3, 4).items);
+  assert.equal(entry.status, 'auto');
+  assert.equal(entry.canRelease, true);
+  assert.equal(entry.evidenceCount, 1);
+  assert.equal(entry.evidenceDays, 1);
+  assert.equal(entry.learningState, 'none');
+  assert.throws(() => act('apply', 3), { status: 409 });
+  assert.equal((await collect(...pair('new'))).autoPacking, undefined);
+  assert.deepEqual(current().boxes, boxes);
+  assert.equal(act('release', 3).boxes.length, 0);
+  assert.equal((await collect(...pair('after-release'))).autoPacking, undefined);
+});
 
 test('기존 출고와 송장으로 학습해 신규 주문만 자동 합포장하고 무수정 자동 결과는 정답에서 제외한다', async t => {
   const { db, current, collect, act, dispatch } = await history(t);
@@ -180,18 +207,18 @@ test('학습 제외는 같은 포장 구성에만 유지하고 수량 구성을 
 });
 
 test('이전 버전에서 학습할 내용 없이 제외한 자동 포장과 추천도 다음 수정은 학습한다', async t => {
-  const { db, collect, current, act } = await history(t);
-  await collect(...pair('auto'), ...pair('suggestion', { option: '레드' }));
+  const { db, collect, current, act } = await historyWithSplit(t);
+  await collect(...pair('auto'), item('suggestion', 0, { quantity: 2 }));
   db.exec('UPDATE packing_learning_cases SET excluded=1');
   assert.deepEqual(current().learning.map(e => [e.status, e.learningState]), [['auto', 'none'], ['suggested', 'none']]);
-  assert.throws(() => act('include', 5), { status: 409 });
-  assert.throws(() => act('exclude', 7), { status: 409 });
-  assert.equal(act('release', 5).learning[0].learningState, 'applied');
-  assert.equal(act('apply', 7).learning[1].learningState, 'applied');
+  assert.throws(() => act('include', 6), { status: 409 });
+  assert.throws(() => act('exclude', 8), { status: 409 });
+  assert.equal(act('release', 6).learning[0].learningState, 'applied');
+  assert.equal(act('apply', 8).learning[1].learningState, 'applied');
   assert.equal((await collect(...pair('next'))).autoPacking, undefined);
 });
 
-test('AM021은 배송비 묶음 구성이 같으면 수동 합포장을 추천하고 서로 다른 이틀의 송장 확인 후에만 자동 합포장한다', async t => {
+test('AM021은 배송비 묶음 구성이 같으면 수동 합포장 한 건으로 자동 합포장하고 자동 결과는 다시 학습하지 않는다', async t => {
   const { db, collect, current, edit, act, dispatch } = scenario(t);
   const trio = (id, groups = 'ABB') => ['패드', '쿠션', '손수건'].map((productName, i) => item(id, i, {
     productName, productId: String(100 + i), category: '조합형옵션상품', shippingGroupId: id + groups[i],
@@ -203,13 +230,13 @@ test('AM021은 배송비 묶음 구성이 같으면 수동 합포장을 추천�
   assert.equal(act('include', 3).learning[0].learningState, 'applied');
   for (const day of [1, 2]) {
     const result = await collect(...trio('repeat' + day, 'BAA').reverse());
-    assert.deepEqual(result.autoPacking, { automatic: 0, suggested: 1 });
-    const entry = current().learning.find(row => row.status === 'suggested');
-    assert.equal(entry.evidenceCount, day);
+    assert.deepEqual(result.autoPacking, { automatic: 1, suggested: 0 });
+    const packed = current();
+    const entry = packed.learning.find(row => row.status === 'auto');
+    assert.equal(entry.evidenceCount, 1);
     assert.equal(entry.evidenceDays, 1);
-    const applied = act('apply', entry.orderItemIds[0]);
-    assert.ok(applied.learning.every(row => row.learningState === 'applied'));
-    for (const { id } of dispatch(applied.boxes.map(b => b.id))) verify(db, id, day);
+    assert.equal(entry.learningState, 'none');
+    for (const { id } of dispatch(packed.boxes.map(b => b.id))) verify(db, id, day);
   }
 
   const other = trio('elsewhere');
@@ -217,7 +244,7 @@ test('AM021은 배송비 묶음 구성이 같으면 수동 합포장을 추천�
   assert.equal((await collect(...trio('same', 'AAA'), ...trio('regrouped', 'AAB'), ...other)).autoPacking, undefined);
   assert.deepEqual((await collect(...trio('next'))).autoPacking, { automatic: 1, suggested: 0 });
   const { boxes, orders, learning: [automatic] } = current();
-  assert.equal(automatic.evidenceDays, 2);
+  assert.equal(automatic.evidenceDays, 1);
   assert.deepEqual(boxes[0].items, box(...orders.filter(o => o.orderId === 'next').map(o => o.id)).items);
   assert.equal(act('release', automatic.orderItemIds[0]).learning[0].learningState, 'applied');
   assert.equal((await collect(...trio('after-release'))).autoPacking, undefined);
@@ -232,7 +259,7 @@ test('같은 묶음 이력을 다른 배송 요청·연락처·묶음 구성·�
   assert.equal((await collect(item('later', 1))).autoPacking, undefined);
   db.exec('DELETE FROM order_dispatch_manual_tracking WHERE dispatch_box_id=1');
   const oneDay = await collect(...pair('one-day'));
-  assert.deepEqual(oneDay.autoPacking, { automatic: 0, suggested: 1 });
+  assert.equal(oneDay.autoPacking, undefined);
   assert.equal(current().boxes.length, 0);
 });
 
@@ -275,7 +302,7 @@ test('전체 포장계획 시작은 학습하지 않고 실제 합포장과 되�
   const merged = save({ planOps: [{ kind: 'seed', orderItemIds: [1, 2, 3, 4] }, { kind: 'merge', boxes: ['1', '2'] }] });
   assert.deepEqual(merged.learning.map(entry => entry.orderItemIds), [[1, 2]]);
   assert.equal(db.prepare('SELECT count(*) n FROM packing_learning_cases').get().n, 1);
-  assert.equal((await collect(...pair('c'))).autoPacking.suggested, 1);
+  assert.equal((await collect(...pair('c'))).autoPacking.automatic, 1);
   save({ planOps: [{ kind: 'undo', box: '5' }] });
   assert.equal((await collect(...pair('d'))).autoPacking, undefined);
 });
@@ -293,7 +320,7 @@ test('포장계획 기본 상자는 수정으로 잡지 않고 두 주문의 되
 
 test('포장계획에 넣은 자동 상자는 다른 주문과 합쳤다가 되돌려도 자동 상태와 학습 근거를 보존한다', async t => {
   const { collect, current, save, act } = await history(t);
-  await collect(...pair('auto'), item('single', 0), ...pair('suggestion', { option: '분홍' }));
+  await collect(...pair('auto'), item('single', 0), ...pair('unmatched', { option: '분홍' }, { productId: '101' }));
   const initial = current();
   const seeded = save({ planOps: [{ kind: 'seed', boxIds: [initial.boxes[0].id], orderItemIds: [7, 8, 9] }] });
   assert.deepEqual(seeded.learning, [initial.learning.find(e => e.status === 'auto')]);
@@ -326,7 +353,7 @@ test('계획 편입된 자동 상자도 배송 조건 변경 시 출고를 차�
   assert.equal(db.prepare('SELECT sum(quantity) AS n FROM active_dispatch_items').get().n, 6);
 });
 
-test('공통 특징은 검증된 날에 한 번만 갱신하고 다른 옵션에는 추천만 한다', async t => {
+test('공통 특징은 검증된 날에 한 번만 갱신하고 다른 옵션도 동봉 판단이 나오면 즉시 합포장한다', async t => {
   const { db, collect, current } = await history(t);
   refreshPackingModel(db);
   refreshPackingModel(db);
@@ -334,9 +361,10 @@ test('공통 특징은 검증된 날에 한 번만 갱신하고 다른 옵션에
   assert.equal(models.length, 1);
   assert.equal(models[0].promoted, 1);
   assert.equal(JSON.parse(models[0].metrics_json).validation, 1);
-  assert.deepEqual((await collect(...pair('variant', { option: '레드' }))).autoPacking, { automatic: 0, suggested: 1 });
+  assert.deepEqual((await collect(...pair('variant', { option: '레드' }))).autoPacking, { automatic: 1, suggested: 0 });
   assert.match(current().learning[0].reason, /추가구성상품/);
-  assert.equal(current().boxes.length, 0);
+  assert.equal(current().learning[0].status, 'auto');
+  assert.equal(current().boxes.length, 1);
 });
 
 test('자동 저장 실패 시 수집은 보존하고 일부 상자와 예측 기록은 남기지 않는다', async t => {
@@ -359,7 +387,7 @@ test('수집 당시 미추천과 판정 제외를 구분하고 직원의 재포�
   await collect(...mixed('one'), item('solo', 0), ...pair('other', {}, { memo: '따로' }));
   const first = read();
   assert.deepEqual(first.map(row => row.status), ['no_match', 'skipped', 'skipped']);
-  assert.match(first[0].model_version, /^perceptron-v1\//);
+  assert.match(first[0].model_version, /^perceptron-v2\//);
   assert.equal(first[0].prediction_json, null);
   assert.deepEqual(JSON.parse(first[0].items_json).map(i => [i.orderItemId, i.productId, i.quantity, i.shippingGroupId]),
     [[1, '100', 1, 'a'], [2, '100', 1, 'b']]);
@@ -368,9 +396,9 @@ test('수집 당시 미추천과 판정 제외를 구분하고 직원의 재포�
   await collect(...mixed('two'));
   const next = read();
   assert.deepEqual(next.slice(0, 3), first);
-  assert.equal(next[3].status, 'suggested');
+  assert.equal(next[3].status, 'auto');
   assert.equal(JSON.parse(next[3].prediction_json).boxes[0].items.length, 2);
-  act('apply', 6);
+  act('release', 6);
   act('exclude', 6);
   await collect(...mixed('two'));
   assert.deepEqual(read(), next);
@@ -386,17 +414,17 @@ test('설정이 없을 때 자동 포장은 꺼져 있고 그동안 저장한 �
   assert.equal((await collect(...pair('paused'))).autoPacking, undefined);
   save({ automaticPackingEnabled: true });
   assert.deepEqual(current().boxes, manual.boxes);
-  assert.deepEqual((await collect(...pair('new'))).autoPacking, { automatic: 0, suggested: 1 });
-  const recommendation = current().learning.find(row => row.status === 'suggested');
-  assert.deepEqual(recommendation.orderItemIds.toSorted(), [5, 6]);
-  assert.equal(recommendation.evidenceCount, 1);
+  assert.deepEqual((await collect(...pair('new'))).autoPacking, { automatic: 1, suggested: 0 });
+  const automatic = current().learning.find(row => row.status === 'auto');
+  assert.deepEqual(automatic.orderItemIds.toSorted(), [5, 6]);
+  assert.equal(automatic.evidenceCount, 1);
   const log = db.prepare('SELECT status FROM packing_intake_decisions ORDER BY first_item_id').all();
-  assert.deepEqual(log.map(row => row.status), ['disabled', 'disabled', 'suggested']);
+  assert.deepEqual(log.map(row => row.status), ['disabled', 'disabled', 'auto']);
 });
 
 test('자동 포장 끄기는 기존 상자를 보존하고 새 추천·자동 배정·과거 추천 적용을 모두 차단한다', async t => {
-  const { current, collect, save, act, edit } = await history(t);
-  await collect(...pair('on'), ...pair('variant', { option: '분홍' }));
+  const { current, collect, save, act, edit } = await historyWithSplit(t);
+  await collect(...pair('on'), item('variant', 0, { quantity: 2 }));
   const original = current();
   assert.equal(original.automaticPackingEnabled, true);
   assert.deepEqual(original.learning.map(row => row.status), ['auto', 'suggested']);
@@ -407,7 +435,7 @@ test('자동 포장 끄기는 기존 상자를 보존하고 새 추천·자동 �
   assert.deepEqual(off.boxes, original.boxes);
   assert.deepEqual(off.learning.map(row => row.status), ['auto']);
   assert.throws(() => save({ expectedVersion: original.version, automaticPackingEnabled: true }), { status: 409 });
-  assert.throws(() => act('apply', 7), { status: 409 });
+  assert.throws(() => act('apply', 8), { status: 409 });
   assert.equal((await collect(...pair('paused'), item('manual', 0, { quantity: 2 }))).autoPacking, undefined);
   const manual = edit([box(11), box(11)]);
   assert.equal(manual.automaticPackingEnabled, false);
