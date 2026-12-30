@@ -72,6 +72,17 @@ test('직접 교환은 원주문과 연결되고 회수·정산·출고를 독�
   const history = await getOrders(oldDate);
   const [firstShipment, secondShipment] = history.dispatchBoxes;
   assert.equal(history.orders.find(item => item.id === original.id).exchangeEligible, true);
+  // 교환 전 원상자 두 개에도 실제 로젠 출력 내역을 연결한다. 송장이 없으면 오늘 엑셀에 이월된다.
+  const originalLabels = new FormData();
+  originalLabels.append('sourceDate', oldDate);
+  originalLabels.append('deliveryCompanyCode', 'KGB');
+  const [, ...oldBoxes] = rowsFrom(await request('/api/shipping/logen-export?date=' + oldDate));
+  assert.equal(oldBoxes.length, 2);
+  originalLabels.append('courierFiles', new Blob([workbook([
+    ['운송장번호', '주문번호', '차수', '원송장번호', '발행횟수', '출력시간', '이름', '전화', '주소'],
+    ...oldBoxes.map((row, i) => [String(45670000101 + i), row[13], 1, '', 1, '10:00:00', row[0], row[2], row[3]]),
+  ])]), '원판매 로젠 출력완료.xlsx');
+  await read('/api/invoices/import', { method: 'POST', body: originalLabels }, 201);
   t.mock.timers.setTime(Date.parse(date + 'T01:00:00Z'));
   await write(exchanges, input, 409);
   const selected = { ...input, originalBoxId: secondShipment.id, shipping: { memo: '가상 교환품 문 앞' } };
@@ -115,6 +126,8 @@ test('직접 교환은 원주문과 연결되고 회수·정산·출고를 독�
   assert.equal(board.registered.groups.filter(group => group.directExchange).length, 2);
   const [headers, ...rows] = rowsFrom(await request('/api/shipping/logen-export?date=' + date));
   const logen = rows.map(row => Object.fromEntries(headers.map((header, index) => [header, row[index]])));
+  assert.equal(logen.length, 3);
+  assert.ok(logen.every(row => row['체결번호'] !== originalOrder.orderId));
   const replacement = logen.find(row => row['체결번호'] === exchange.orderId);
   assert.equal(replacement['주소'], `${buyer.baseAddress} 202호`);
   assert.equal(rows.find(row => row[15] === exchange.orderId)[6], '가상 교환품 문 앞');

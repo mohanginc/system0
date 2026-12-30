@@ -111,6 +111,11 @@ async function matchAndExport(scenario, mode, date, carrierFile, targetFile) {
   return { view, rows: naverRows(reply.files[0].attachment) };
 }
 
+function logenReferences(bytes) {
+  const [header, ...rows] = workbookRows(bytes, 'rus00');
+  return rows.map(row => row[header.indexOf('주문번호')]);
+}
+
 test('테스트7 쿠팡 송장 연결 여부와 웹·디스코드 완료·되돌리기', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: dayStart(days.d2) });
   const naverProduct = naverOrder(41);
@@ -127,10 +132,15 @@ test('테스트7 쿠팡 송장 연결 여부와 웹·디스코드 완료·되돌
   await read(invoice + '/import', multipart({ sourceDate: days.d2, deliveryCompanyCode: 'KGB' }, [
     ['courierFiles', printedFile([[tracking, dispatchReference(days.d2, linked.id)], ['45682000402', dispatchReference(days.d2, naver.id)]])],
   ]), 201);
+  const sameDay = await app.web(logenPath(days.d2));
+  assert.deepEqual(logenReferences(await sameDay.arrayBuffer()).sort(),
+    initial.map(box => dispatchReference(days.d2, box.id)).sort());
   t.mock.timers.setTime(dayStart(days.d));
   const queue = async () => (await read(management + '&dispatch=pending')).dispatchBoxes;
   const packingBoard = async () => (await read(boardPath(days.d))).fulfillment.boxes;
   assert.ok((await packingBoard()).some(box => box.id === linked.id && box.carriedOver && box.tracking?.number === tracking));
+  const carried = await app.web(logenPath(days.d));
+  assert.deepEqual(logenReferences(await carried.arrayBuffer()), [dispatchReference(days.d2, unprinted.id)]);
   assert.deepEqual((await queue()).filter(box => box.canComplete).map(box => [box.id, box.tracking.number]), [[linked.id, tracking]]);
 
   const invalid = await read(completion, json('PATCH', { boxIds: [unprinted.id], completed: true }), 409);
@@ -229,7 +239,7 @@ test('완료 추적 이전 쿠팡 송장은 웹과 봇의 확인 대기에만 �
   assert.deepEqual((await read(completion + '?pending=1')).boxes, []);
 });
 
-test('테스트8 미등록 주문과 등록한 이월 상자를 구분하고 당일 로젠 업로드 범위를 확인한다', async t => {
+test('테스트8 오늘 전체 로젠 엑셀은 미연결 이월을 포함하고 개별 작업과 등록 전 주문을 구분한다', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: dayStart(days.d2) });
   const [unregistered, carryover, current] = [51, 52, 53].map((id, index) => naverOrder(id, { date: index === 2 ? days.d : days.d2 }));
   const naver = testNaver([unregistered, carryover, current]);
@@ -244,11 +254,16 @@ test('테스트8 미등록 주문과 등록한 이월 상자를 구분하고 당
 
   const { orders } = await read(management);
   assert.deepEqual(orders.map(item => item.productOrderId).sort(), [unregistered.productOrderId, current.productOrderId].sort());
-  const { fulfillment } = await read(boardPath(days.d));
+  const { fulfillment, dispatchJobs, logenExportableCount } = await read(boardPath(days.d));
   assert.deepEqual(fulfillment.boxes.map(box => [box.id, box.dispatchDate, box.carriedOver]), [[old.id, days.d2, true], [today.id, days.d, false]]);
+  const expected = [dispatchReference(days.d2, old.id), dispatchReference(days.d, today.id)];
   const downloaded = await web(logenPath(days.d));
-  const [header, ...rows] = workbookRows(Buffer.from(await downloaded.arrayBuffer()), 'rus00');
-  assert.deepEqual(rows.map(row => row[header.indexOf('주문번호')]), [dispatchReference(days.d, today.id)]);
+  assert.deepEqual(logenReferences(await downloaded.arrayBuffer()), expected);
+  assert.equal(logenExportableCount, expected.length);
+  const job = await web(logenPath(days.d) + '&registeredAt=' + encodeURIComponent(dispatchJobs[0].registeredAt));
+  assert.deepEqual(logenReferences(await job.arrayBuffer()), [expected[1]]);
+  const original = await web(logenPath(days.d2));
+  assert.deepEqual(logenReferences(await original.arrayBuffer()), [expected[0]]);
 
   const reply = await bot('오늘 포장 목록과 등록 전 주문을 구분해서 보고, 오늘 출고분 로젠 업로드 파일도 줘.', [
     managementQuery(null), result => {
@@ -260,11 +275,17 @@ test('테스트8 미등록 주문과 등록한 이월 상자를 구분하고 당
       assert.deepEqual(result.registered.groups.flatMap(group => group.carryovers || []), [{ dispatchDate: days.d2, dispatchNumber: old.dispatchNumber }]);
       return ['get_logen_export', { date: days.d, registeredAt: null }];
     }, result => {
-      assert.equal(result.boxCount, 1);
+      assert.equal(result.boxCount, 2);
+      assert.equal(result.carriedOverBoxCount, 1);
       return '오늘 로젠 업로드 파일의 링크를 확인했습니다.';
     },
   ]);
   assert.match(reply.content, /logen-export\?date=2026-12-05/);
+  const attached = await bot('오늘 전체 로젠 업로드 엑셀을 여기 첨부해줘.', [
+    ['attach_logen_export', { date: days.d, registeredAt: null }],
+    result => { assert.equal(result.attached, true); return '파일을 첨부했습니다.'; },
+  ]);
+  assert.deepEqual(logenReferences(attached.files[0].attachment), expected);
 });
 
 test('테스트9 토요일·일요일 상자를 월요일에 처음 송장 연결하면 네이버 등록 확인까지 이월 포장에 남는다', async t => {
@@ -288,7 +309,10 @@ test('테스트9 토요일·일요일 상자를 월요일에 처음 송장 연�
       issued.push([String(45682000611 + index), dispatchReference(date, box.id)]);
     }
     t.mock.timers.setTime(dayStart(monday));
-    const carrier = printedFile(issued);
+    const download = await scenario.web(logenPath(monday));
+    const references = logenReferences(await download.arrayBuffer());
+    assert.deepEqual(references, issued.map(([, reference]) => reference));
+    const carrier = printedFile(issued.map(([number], index) => [number, references[index]]));
     const checksBefore = query.mock.callCount();
     const before = (await scenario.read(boardPath(monday))).fulfillment;
     assert.equal(before.boxCount, 2);
@@ -298,6 +322,8 @@ test('테스트9 토요일·일요일 상자를 월요일에 처음 송장 연�
     const after = (await scenario.read(boardPath(monday))).fulfillment;
     assert.equal(after.boxCount, 2);
     assert.equal(after.carriedOverBoxCount, 2);
+    assert.equal((await scenario.read(boardPath(monday))).logenExportableCount, 0);
+    await scenario.web(logenPath(monday), undefined, 404);
     assert.deepEqual(after.boxes.map(box => [box.id, box.dispatchDate, box.tracking?.number]),
       [[boxes[0].id, saturday, issued[0][0]], [boxes[1].id, sunday, issued[1][0]]]);
     await scenario.bot('월요일 포장 대상에 지난 주말 송장 연결 상자가 있는지 확인해줘.', [
@@ -361,6 +387,9 @@ test('테스트10 송장 누락·무효 키·중복 번호는 유효한 행과 �
     }
     const { fulfillment } = await scenario.read(boardPath(days.d));
     assert.ok(fulfillment.boxes.some(box => box.id === absent.id && box.carriedOver));
+    const remaining = await scenario.web(logenPath(days.d));
+    assert.deepEqual(logenReferences(await remaining.arrayBuffer()).sort(), [ref(absent), ref(blank)].sort(),
+      '미발급 상자만 포함하고 중복 번호로 검토 중인 상자는 다시 출력하지 않는다.');
     assert.ok(!(await scenario.read(`${completion}?pending=1`)).boxes.some(box => box.id === absent.id));
     await scenario.bot('이월 포장 목록에서 로젠에 없는 상자가 남아 있는지 확인해줘.', [
       shippingQuery(days.d), result => {

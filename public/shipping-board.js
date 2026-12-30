@@ -15,6 +15,7 @@ const allJobsSelected = () => selectedBatchId === null && selectedRegisteredAt =
 function canDownloadLogen() {
   if (selectedBatchId !== null || boardData?.selectedBatchId !== null || boardData.date !== selectedDate
     || (boardData.selectedRegisteredAt ?? null) !== selectedRegisteredAt) return false;
+  if (Number.isSafeInteger(boardData.logenExportableCount)) return boardData.logenExportableCount > 0;
   if (!boardData.registered?.boxes) return boardData.registered?.boxCount > 0;
   const completed = new Set((boardData.fulfillment?.boxes || []).filter(box => box.completedAt).map(box => box.id));
   return boardData.registered.boxes.some(box => box.dispatchState === 'ready' && !completed.has(box.id));

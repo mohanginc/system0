@@ -166,6 +166,14 @@ test('테스트16 · 브라우저 송장 처리와 봇 보관본, 누락 상자�
   await page.locator('.dispatch-detail').getByText(included.trackingNumber, { exact: false }).waitFor();
   assert.equal(await page.locator('#bundle-count').textContent(), '2');
   assert.doesNotMatch(await page.locator('#registered-count').textContent(), /판매채널 등록 확인 대기/);
+  const logen = page.locator('#logen-export-button');
+  assert.ok(await logen.isVisible(), '오늘 등록분 없이 송장 미연결 이월만 있어도 다운로드할 수 있어야 합니다.');
+  const downloadingLogen = page.waitForEvent('download');
+  await logen.click();
+  const logenChunks = [];
+  for await (const chunk of await (await downloadingLogen).createReadStream()) logenChunks.push(chunk);
+  const [columns, ...labels] = workbookRows(Buffer.concat(logenChunks));
+  assert.deepEqual(labels.map(row => row[columns.indexOf('주문번호')]), [dispatchReference(days.d2, omitted.id)]);
 
   const reply = await bot('오늘 포장 대상과 판매채널 등록 확인 대기를 보고 이미 만든 네이버 파일을 다시 줘.', [
     boardTool(days.d), result => {
@@ -220,6 +228,7 @@ test('테스트16 · 브라우저 송장 처리와 봇 보관본, 누락 상자�
   await remainingBox.waitFor();
   assert.equal(await todayCards.filter({ hasText: `출고 상자 ${included.dispatchNumber}` }).count(), 0);
   assert.equal(await page.locator('#bundle-count').textContent(), '1');
+  assert.ok(await logen.isVisible());
 
   await bot('12월 3일 작업에서 판매채널 등록 확인이 끝난 상자를 확인해줘.', [boxesTool(days.d2), result => {
     assert.ok(result.boxes.find(box => box.id === included.id)?.completedAt);
@@ -379,6 +388,7 @@ test('당일 송장이 연결되어도 재고를 편집하고 출고 완료 때�
   const detail = card.locator('.dispatch-detail');
   await detail.getByText('송장 연결', { exact: true }).waitFor();
   assert.equal(await color(), rose);
+  assert.ok(await page.locator('#logen-export-button').isVisible(), '당일 송장 연결 후에도 재다운로드할 수 있어야 합니다.');
   assert.equal(await card.locator('.bundle-number strong').textContent(), '1');
   assert.equal(await page.locator('#bundle-count').textContent(), '1');
   assert.ok(await detail.getByText(box.trackingNumber, { exact: true }).isVisible());
@@ -397,6 +407,7 @@ test('당일 송장이 연결되어도 재고를 편집하고 출고 완료 때�
   await detail.getByRole('button', { name: '판매채널 등록 확인', exact: true }).click();
   await card.getByText('판매채널 송장 등록 완료', { exact: true }).waitFor();
   assert.equal(await color(), 'rgb(240, 240, 239)');
+  assert.equal(await page.locator('#logen-export-button').isVisible(), false);
   assert.equal(await page.locator('#bundle-count').textContent(), '0');
   assert.equal(await stock.count(), 0);
   assert.deepEqual((await read(boardPath)).fulfillment.boxes.map(box => Boolean(box.completedAt)), [true]);
