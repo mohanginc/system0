@@ -15,6 +15,7 @@ const tests = [
   'business-scenario-parity', 'discord-invoice-agent', 'discord-button-state', 'discord-tracking-integration', 'discord-work-agent',
   'discord-conversation-flow', 'discord-conversation-storage', 'work-audit',
   'dispatch-carryover-normal', 'dispatch-carryover-handoff', 'dispatch-carryover-exceptions', 'dispatch-carryover-schedule-ui',
+  'channel-registration-file', 'channel-ui',
 ];
 
 const disabledEnvFile = fileURLToPath(new URL('../.work/absent-business-config-' + randomUUID(), import.meta.url));

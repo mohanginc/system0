@@ -29,24 +29,24 @@
         <div class="calendar-bottom"><span class="calendar-legend"><i aria-hidden="true"></i>작업 있는 날</span><button id="today-button" type="button">오늘</button></div>
       </section>
       <section class="board-jobs" aria-labelledby="jobs-title"><div class="jobs-heading"><h2 id="jobs-title">작업 목록</h2><span id="job-count">0개</span></div><div id="job-list" class="job-list"></div></section>
-      <p class="sidebar-note">한국 시간의 작업 등록일 기준입니다.</p>
     </aside>
     <section class="board-content" aria-labelledby="board-title">
       <div class="board-heading"><div><p id="board-date" class="board-date"></p><h1 id="board-title">출고 목록</h1></div><div class="board-actions"><button id="refresh-button" type="button">새로고침</button><button id="fullscreen-button" type="button">전체 화면</button></div></div>
+      <div id="cancellation-warning" role="alert" hidden>
+        <div id="cancellation-alerts"></div>
+        <p id="cancellation-alert-error" hidden>취소 알림을 갱신하지 못했습니다. 인계 전 판매처에서 취소 여부를 확인하세요.</p>
+      </div>
       <div id="board-message" class="board-message" role="status" hidden></div>
-      <div class="board-summary" aria-label="출고 집계"><div class="summary-count"><span id="quantity-label">출고 묶음</span><strong id="bundle-count">—</strong></div><div class="summary-count"><span>출고 항목</span><strong id="group-count">—</strong></div><div class="summary-count attention-count"><span id="attention-label">미정리 묶음</span><strong id="unprepared-count">—</strong></div><div class="invoice-note"><span id="invoice-status" class="invoice-status">송장 정보 연결 전</span><p id="invoice-description">현재 색상은 송장 완료 여부를 나타내지 않습니다.</p></div></div>
+      <div class="board-summary" aria-label="출고 집계"><div class="summary-count"><span id="quantity-label">출고 묶음</span><strong id="bundle-count">—</strong></div><div class="summary-count"><span>출고 항목</span><strong id="group-count">—</strong></div><div class="summary-count attention-count"><span id="attention-label">미정리 묶음</span><strong id="unprepared-count">—</strong></div><div class="invoice-note"><span id="invoice-status" class="invoice-status">송장 정보 연결 전</span><p id="invoice-description"></p><p id="updated-at">조회 중</p></div></div>
       <p id="preview-range" class="preview-range" hidden></p>
       <div id="board-notices" class="board-notices" hidden><ul id="notice-list"></ul></div>
-      <div class="list-heading"><p id="list-description">상품명을 누르면 상자별 수취인·전화번호·동네·판매채널이 펼쳐집니다.</p><span id="updated-at">조회 중</span></div>
       <section id="registered-section" aria-labelledby="registered-title" hidden>
         <div class="list-heading registered-heading">
           <div class="registered-info">
             <h2 id="registered-title">등록한 출고</h2>
             <p id="registered-count"></p>
-            <p id="cancellation-checked-at" hidden></p>
           </div>
           <div class="registered-actions">
-            <button id="check-cancellations-button" type="button" hidden disabled>네이버 취소 상태 확인</button>
             <button id="logen-export-button" type="button" hidden disabled>로젠 업로드 엑셀 다운로드</button>
           </div>
         </div>

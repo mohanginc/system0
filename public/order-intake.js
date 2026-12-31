@@ -19,6 +19,7 @@ const deliveryFields = {
 let busy = false, editedName = null, barcodeOrder = null, editedDelivery = null, ordersData = null, activeSearch = '', dispatchNavigation = false;
 let pendingNaverFile = null, manualOrder = null, manualSubmission = null;
 let statusInspection = null;
+let accounts = [];
 const editor = createPackingEditor({ api, providerNames, isBusy: () => busy, setBusy, message, renderOrders, reloadOrders: () => loadOrders(),
   isEditingName: () => editedName && $(`intake-name-${editedName.id}`),
   getOrders: () => ordersData ? [...new Set(orderListEntries(ordersData).map(({ order }) => order))] : [],
@@ -59,13 +60,16 @@ function message(text, error = false) {
   node.classList.toggle('error', error);
 }
 
-function setBusy(value, collectLabel = '네이버 수집·발주확인') {
+const legacyNaver = () => !accounts.length || $('collection-account').value === 'legacy-naver';
+
+function setBusy(value, collectLabel = legacyNaver() ? '네이버 수집·발주확인' : '주문 수집·발주확인') {
   busy = value;
   $('intake-results').setAttribute('aria-busy', String(value));
   $('collect-button').textContent = collectLabel;
   for (const control of document.querySelectorAll('.intake-heading button, .intake-heading input, .intake-heading select, #intake-search button, #intake-search input, .intake-views button, #retry-button, #naver-password-dialog button, #naver-password-dialog input, #order-review button, #order-review select, #order-delivery button, #order-delivery input, #order-delivery textarea, .intake-name-edit, .intake-name-editor input, .intake-name-editor button, .intake-order-actions button, .intake-status-button, .dispatch-completion-action')) {
     control.disabled = value;
   }
+  syncCollectionButtons();
   editor.syncControls();
 }
 
@@ -204,10 +208,17 @@ function saveManualTracking(event) {
   return writeStatusHistory(`/api/dispatch-completion/${manual.boxId}/manual-tracking`, { carrierCode, trackingNumber, reason }, '송장을 연결했습니다.');
 }
 
-function dispatchBlockReason(order, box, destinationReady) {
-  if (order.canceled || order.manuallyCanceled || order.state === 'closed' || order.dispatchHeld || order.exchangeAwaitingReturn) return '';
+function dispatchBlockReason(order, box, destinationReady, account) {
+  if (order.canceled || order.manuallyCanceled || order.state === 'closed' || order.exchangeAwaitingReturn) return '';
+  if (order.dispatchHeld) return account && order.channelShipping ? order.holdReason : '';
   if (order.naverAddressRefreshPending) return '네이버에서 변경된 배송지를 아직 확인하지 못했습니다. ‘최신 배송지 확인’을 눌러 주세요.';
   if (order.doorEntrySuggestion) return '상세주소의 별표가 출입 안내인지 확인해 주세요.';
+  if (order.holdReason && ['hold', 'unverified'].includes(order.state)) {
+    if (account?.provider === 'coupang' && order.claimStatus && order.state === 'hold') {
+      return order.holdReason + ' · WING에서 처리 후 쿠팡을 선택해 ‘수집만’을 눌러 주세요.';
+    }
+    return order.holdReason;
+  }
   if (order.state === 'unverified') return '판매채널의 최신 주문 상태를 확인하지 못했습니다.';
   if (order.state === 'hold' && order.giftReceivingStatus === 'WAIT_FOR_RECEIVING') return '선물 수령인이 배송지를 입력하기 전입니다.';
   if (order.state === 'hold') return '판매채널의 주문 상태와 송장·취소·교환·반품 내역을 확인해 주세요.';
@@ -432,7 +443,7 @@ function renderOrders() {
   if (requestedOrder) details.push(`주문번호 ${requestedOrder}`);
   if (!pending && updatedAt) details.push(`최근 수집 ${collectedAt(updatedAt)}`);
   if (!pending && from && to) details.push(`네이버 결제 기간 ${paidDate(from)}~${paidDate(to)}`);
-  if (!pending && providers?.coupang?.updatedAt) details.push(`쿠팡 업로드 ${collectedAt(providers.coupang.updatedAt)}`);
+  if (!pending && providers?.coupang?.updatedAt) details.push(`쿠팡 ${accounts.some(account => account.provider === 'coupang') ? '수집' : '업로드'} ${collectedAt(providers.coupang.updatedAt)}`);
   if (summary.heldCount) details.push(`보류 ${count(summary.heldCount)}건`);
   if (summary.unverifiedCount) details.push(`상태 미확인 ${count(summary.unverifiedCount)}건`);
   $('intake-summary').textContent = details.join(' · ');
@@ -489,7 +500,8 @@ function renderOrders() {
       && !order.manuallyCanceled && order.quantity > 0 && order.reviewVersion != null;
     if (kind && first) source.append(element('span', split ? '분리배송' : '합배송', split ? 'pack-kind pack-kind-split' : 'pack-kind'));
     const meta = element('div', '', 'intake-order-meta');
-    meta.append(element('strong', providerNames[provider] || provider || '—'), element('small', number, 'intake-order-number'));
+    const account = accounts.find(entry => entry.provider === provider && entry.store === order.store);
+    meta.append(element('strong', account?.label || providerNames[provider] || provider || '—'), element('small', number, 'intake-order-number'));
     if (order.workDate) meta.append(element('small', `작업일 ${order.workDate}`));
     source.append(meta);
     if (order.exchangeId) {
@@ -539,7 +551,8 @@ function renderOrders() {
     const addStatus = (text, style) => addStatusButton(labels, text, style, order, box);
     const external = order.channelStatus;
     const canceledInBox = box?.canceledProductOrderIds?.includes(order.productOrderId);
-    if (canceledInBox) addStatus('취소 완료', 'attention');
+    if (order.provider === 'coupang' && external?.code === 'return_completed') addStatus('반품 완료', 'attention');
+    else if (canceledInBox || (order.provider === 'coupang' && external?.code === 'canceled')) addStatus('취소 완료', 'attention');
     else if (external?.label && external.highlight !== false) addStatus(external.label, 'attention');
     else {
       if (box?.tracking?.registrationRecheck) addStatus('판매채널 송장 재확인 필요', 'attention');
@@ -553,7 +566,7 @@ function renderOrders() {
     }
     if (order.manuallyCanceled) addStatus('수동 취소', 'manual-canceled');
     status.append(labels);
-    const dispatchNotice = !dispatched && dispatchBlockReason(order, box, destinationReady);
+    const dispatchNotice = !dispatched && dispatchBlockReason(order, box, destinationReady, account);
     if (dispatchNotice) status.append(element('small', dispatchNotice, 'destination-attention'));
     if (registered && !dispatched && reviewHere) status.append(element('small', `등록 ${count(order.registeredQuantity)}개 · 남음 ${count(order.quantity)}개`));
     if (!dispatched && order.namingNote) status.append(element('small', order.namingNote));
@@ -721,6 +734,96 @@ function naverConfirmationMessage(confirmation) {
     parts.push(`배송지 확인 필요 ${count(confirmation.addressPendingCount)}건${sample} · 확인 전 출고 보류`);
   }
   return parts.join(' · ');
+}
+
+function selectedAccounts() {
+  const id = $('collection-account').value;
+  return accounts.filter(account => !id || account.id === id);
+}
+
+function syncCollectionButtons() {
+  if ($('collect-button').dataset.unavailable) {
+    $('collect-button').disabled = true;
+    return;
+  }
+  if (!accounts.length) return;
+  const legacy = legacyNaver();
+  if (!busy) $('collect-button').textContent = legacy ? '네이버 수집·발주확인' : '주문 수집·발주확인';
+  $('collect-only').hidden = legacy;
+  document.querySelector('label[for="collection-range"]').textContent = legacy ? '결제 기간' : '조회 기간';
+  const range = $('collection-range');
+  if (!legacy && Number(range.value) > 31) range.value = '7';
+  for (const option of range.options) if (Number(option.value) > 31) option.disabled = option.hidden = !legacy;
+  const readOnly = !legacy && selectedAccounts().some(account => !account.canConfirm);
+  $('collect-button').disabled = busy || readOnly;
+  $('collect-button').title = readOnly ? '발주확인 권한이 있는 판매처를 선택하세요.' : '';
+  for (const button of $('collection-results').querySelectorAll('button')) button.disabled = busy;
+}
+
+async function loadAccounts() {
+  const result = await api('/api/sales-channels');
+  if (!result.accounts?.length) {
+    if (result.integratedNaver) {
+      $('collect-button').dataset.unavailable = 'true';
+      $('collect-button').disabled = true;
+      $('collect-button').title = '사용 가능한 판매처가 없습니다.';
+    }
+    return;
+  }
+  accounts = result.accounts;
+  const select = $('collection-account');
+  if (!result.integratedNaver && !accounts.some(a => a.provider === 'naver')) {
+    select.add(new Option('네이버', 'legacy-naver'));
+  }
+  if (accounts.length > 1) select.add(new Option(`전체 판매처 (${accounts.length})`, ''));
+  for (const account of accounts) select.add(new Option(account.label + (account.canConfirm ? '' : ' · 수집만'), account.id));
+  select.hidden = false;
+  select.parentElement.setAttribute('aria-label', '판매채널 주문 수집');
+  select.addEventListener('change', syncCollectionButtons);
+}
+
+async function collectChannels(confirm, scope = selectedAccounts(), lookbackDays = Number($('collection-range').value), retryLine) {
+  if (!canUpdateOrders() || !scope.length || confirm && scope.some(account => !account.canConfirm)) return;
+  const panel = $('collection-results');
+  setBusy(true, confirm ? '수집·발주확인 중…' : '수집 중…');
+  message(`${scope.map(account => account.label).join(' · ')} 주문을 수집하고 있습니다.`);
+  try {
+    const { results } = await api('/api/order-intake/collections', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ accountIds: scope.map(account => account.id), lookbackDays, confirm, requestId: crypto.randomUUID() }),
+    });
+    const refreshError = await refreshAfterWrite();
+    const lines = results.map(result => {
+      const line = element('div', '');
+      const account = scope.find(entry => entry.id === result.accountId);
+      const stats = [['수집', result.collected], ['신규', result.newCount], ['변경', result.updatedCount],
+        ['기존', result.unchangedCount ?? result.unchanged], ['발주확인', confirm ? result.confirmed : null], ['발주 실패', result.failed || null],
+        ['확인 필요', result.held || null]].filter(([, value]) => value != null);
+      line.append(element('strong', result.label || account?.label || result.accountId),
+        element('span', stats.map(([name, n]) => `${name} ${count(n)}건`).join(' · ')));
+      if (result.lastSuccessAt) line.append(element('small', '최근 성공 ' + collectedAt(result.lastSuccessAt)));
+      if (result.notice) line.append(element('span', result.notice));
+      if (result.error || result.failed || result.held || result.namingError) {
+        line.classList.add('collection-problem');
+        if (result.error || result.namingError) line.append(element('span', result.error || result.namingError));
+      }
+      if (account && (result.error || result.failed)) {
+        const button = element('button', confirm ? '수집·발주확인 재시도' : '수집 재시도');
+        button.type = 'button';
+        button.addEventListener('click', () => collectChannels(confirm, [account], lookbackDays, line));
+        line.append(button);
+      }
+      return line;
+    });
+    if (retryLine && lines.length === 1) retryLine.replaceWith(lines[0]);
+    else panel.replaceChildren(...lines);
+    panel.hidden = false;
+    message(refreshError || '', Boolean(refreshError));
+  } catch (error) {
+    message(error.name === 'TimeoutError' ? '수집이 지연되고 있습니다. 목록과 발주 상태를 다시 확인해 주세요.' : error.message, true);
+  } finally {
+    setBusy(false);
+  }
 }
 
 async function runIntake(action, { file, naverPassword } = {}) {
@@ -1029,6 +1132,14 @@ function openDelivery(order, box = null, { fromDispatchExclusion = false, addres
   $('delivery-title').textContent = box ? `${box.title} 배송 정보 ${addressReview ? '확인' : '수정'}`
     : `주문 배송 정보 ${addressReview ? '확인' : '수정'}`;
   $('delivery-original').textContent = [orderNumber(order), order.cleanedName || order.productName].join(' · ');
+  const latest = !box && canEdit && order.provider === 'coupang' && order.dispatchHeld
+    && accounts.some(account => account.provider === 'coupang' && account.store === order.store) && order.channelShipping;
+  $('delivery-channel').hidden = !latest;
+  $('delivery-channel-details').textContent = latest ? [
+    [latest.recipient, latest.phone].filter(Boolean).join(' · '),
+    [latest.postalCode, latest.baseAddress, latest.detailedAddress].filter(Boolean).join(' '),
+    '배송 메모 · ' + (latest.memo || '없음'),
+  ].join('\n') : '';
   $('delivery-dispatch-hint').hidden = !fromDispatchExclusion;
   $('delivery-address-review').textContent = addressReview?.reason || '';
   $('delivery-address-review').hidden = !addressReview;
@@ -1273,7 +1384,8 @@ $('intake-search').addEventListener('submit', event => { event.preventDefault();
 $('collected-order-list').addEventListener('click', () => openOrderList(false));
 $('dispatch-pending-list').addEventListener('click', () => openOrderList(true));
 $('reset-search').addEventListener('click', () => openOrderList(new URLSearchParams(activeSearch).get('dispatch') === 'pending'));
-$('collect-button').addEventListener('click', () => runIntake('collect'));
+$('collect-button').addEventListener('click', () => legacyNaver() ? runIntake('collect') : collectChannels(true));
+$('collect-only').addEventListener('click', () => collectChannels(false));
 for (const [provider, action] of [['naver', 'naver-file'], ['coupang', 'coupang']]) {
   const input = $(`${provider}-file`);
   $(`${provider}-button`).addEventListener('click', () => { if (canUpdateOrders()) input.click(); });
@@ -1315,6 +1427,12 @@ $('review-form').addEventListener('submit', saveBarcode);
 $('close-review').addEventListener('click', () => $('order-review').close());
 $('order-review').addEventListener('cancel', event => { if (busy) event.preventDefault(); });
 $('delivery-form').addEventListener('submit', saveDelivery);
+$('apply-channel-shipping').addEventListener('click', () => {
+  if (busy || $('delivery-channel').hidden) return;
+  const shipping = editedDelivery.order.channelShipping;
+  for (const [field, id] of Object.entries(deliveryFields)) $(id).value = shipping[field] || '';
+  $('delivery-error').hidden = true;
+});
 $('confirm-door-entry').addEventListener('click', event => saveDelivery(event, { confirmDoorEntry: true }));
 $('confirm-dispatch-address').addEventListener('click', confirmDispatchAddress);
 $('close-delivery').addEventListener('click', () => $('order-delivery').close());
@@ -1342,4 +1460,12 @@ if (linkedDispatchMode === '1' || linkedDispatchMode === 'pending') {
   syncDispatchSearch(linkedDispatchMode);
 }
 setSearchFields(initialSearch);
-loadOrders(initialSearch.toString());
+setBusy(true);
+loadAccounts().catch(() => {
+  // 통합 네이버 계정의 독립 발주 제한은 서버에서도 검사한다.
+  $('collection-results').hidden = false;
+  $('collection-results').textContent = '판매채널 설정을 불러오지 못했습니다. 새로고침해 주세요.';
+}).finally(() => {
+  setBusy(false);
+  loadOrders(initialSearch.toString());
+});

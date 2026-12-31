@@ -62,7 +62,9 @@ function harness(initial = detail()) {
     };
     renderItems(); renderIssues = () => {}; loadHistory = async () => {};
     showRun = data => { current = data; itemChanges.clear(); issueChanges.clear(); trackingChanges.clear(); };`, context);
-  return { context, calls, nodes, confirms, run: code => vm.runInContext(code, context),
+  const fileButton = () => childrenWith(nodes.get('registration-rows'), 'button').find(node => node.classList.contains('registration-file'));
+  const fileCount = () => childrenWith(nodes.get('registration-rows'), 'span').find(node => node.classList.contains('registration-count')).textContent;
+  return { context, calls, nodes, fileButton, fileCount, confirms, run: code => vm.runInContext(code, context),
     plain: code => JSON.parse(JSON.stringify(vm.runInContext(code, context))) };
 }
 
@@ -176,13 +178,13 @@ test('선택한 합배송 상품주문만 등록용 엑셀로 요청하며 같�
   h.context.fetch = async url => {
     h.calls.push({ url }); return { ok: false, json: async () => ({ error: '전송 실패' }) };
   };
-  await h.nodes.get('export-button').listeners.get('click')();
+  await h.fileButton().listeners.get('click')();
   assert.deepEqual(h.calls, [
     { url: '/api/invoices/8/additional-files', body: { expectedVersion: 'version-1', mode: 'pending', productOrderIds: ['product-1', 'product-2'] } },
     { url: '/api/invoices/8/additional-files/22' },
   ]);
   assert.equal(h.nodes.get('message').textContent, '전송 실패');
-  assert.equal(h.nodes.get('export-button').disabled, false);
+  assert.equal(h.fileButton().disabled, false);
 });
 
 test('전체 확인용 엑셀은 선택과 무관하게 미리보기 후 내려받는다', async () => {
@@ -263,10 +265,10 @@ test('등록용 엑셀은 등록할 주문이 없으면 비활성화된다', () 
   Object.assign(initial.items[1], { canExport: true, productOrderId: 'product-2' });
   const h = harness(initial);
   h.run('refreshControls()');
-  assert.equal(h.nodes.get('export-button').disabled, false);
-  assert.match(h.nodes.get('export-note').textContent, /대상 1건/);
+  assert.equal(h.fileButton().disabled, false);
+  assert.equal(h.fileCount(), '1건 선택');
   h.run("current.items[1].registrationState = 'complete'; current.fileActions = { create: true, pendingCount: 0, reason: '동일 송장이 이미 등록되어 있습니다.' }; refreshControls();");
-  assert.equal(h.nodes.get('export-button').disabled, true);
+  assert.equal(h.fileButton().disabled, true);
   assert.equal(h.nodes.get('export-select-all').hidden, true);
   assert.equal(h.nodes.get('full-export-button').disabled, false);
   assert.match(h.nodes.get('export-note').textContent, /이미 등록/);
@@ -290,9 +292,9 @@ test('확인한 미등록 주문의 엑셀을 다운로드할 때 네이버를 �
     return { ...initial, run: { ...initial.run, generatedAt: '2026-12-07T01:01:00Z' } };
   };
   h.run('refreshControls()');
-  const button = h.nodes.get('export-button');
+  const button = h.fileButton();
   assert.equal(button.disabled, false);
-  assert.equal(h.nodes.get('export-note').textContent, '등록용 엑셀 대상 1건 · 1건 선택');
+  assert.equal(h.fileCount(), '1건 선택');
   await button.listeners.get('click')();
   assert.deepEqual(h.calls, [
     { url: '/api/invoices/8/file', method: 'POST', body: { mode: 'export', expectedVersion: 'version-1' } },
@@ -317,14 +319,14 @@ test('이전 경고 확인과 실제 배송지 확인을 구분하고 체크한 
     trackingReview: { groups: [], pendingCount: 0 },
   }));
   h.run('refreshControls()');
-  assert.equal(h.nodes.get('export-button').disabled, false);
+  assert.equal(h.fileButton().disabled, false);
   const warning = h.run('warningReview([current.issues[0]])');
   const [checkbox] = childrenWith(warning, 'input');
   assert.equal(checkbox.checked, false);
   assert.equal(checkbox.disabled, false);
   assert.equal(childrenWith(warning, 'label')[0].children[1].textContent, '실제 배송지가 같습니다');
   checkbox.checked = true; checkbox.listeners.get('change')();
-  assert.equal(h.nodes.get('export-button').disabled, true);
+  assert.equal(h.fileButton().disabled, true);
   await h.run('saveReview()');
   assert.deepEqual(h.calls, [{ url: '/api/invoices/8/items', body: {
     expectedVersion: 'version-1', changes: [], issueResolutions: [{ key: 'address-1', note: '', addressConfirmed: true }],
@@ -442,13 +444,13 @@ test('저장된 전화·쿠팡 상자만 있으면 네이버 등록 영역을 �
       loadArchivedFiles = () => {}; showRunForTest(current);`);
     assert.equal(h.nodes.get('naver-result-section').hidden, hidden, name);
     assert.equal(h.nodes.get('naver-result-note').hidden, !hidden, name);
-    if (input === mixed) assert.equal(h.nodes.get('export-button').disabled, false);
+    if (input === mixed) assert.equal(h.fileButton().disabled, false);
   }
 });
 
 test('송장 선택이 남으면 새 파일 생성을 막고 정확한 남은 건수를 표시한다', () => {
   const h = harness(); h.run('refreshControls()');
-  assert.equal(h.nodes.get('export-button').disabled, true);
+  assert.equal(h.fileButton().disabled, true);
   assert.equal(h.nodes.get('tracking-review-count').textContent, '송장 선택 남음 1건');
   assert.match(h.nodes.get('export-note').textContent, /송장 선택 1건/);
 });
@@ -535,11 +537,13 @@ test('네이버 등록용 버튼은 최신 매칭을 저장한 뒤에도 등록�
     fileActions: readyToExport, trackingReview: { groups: [reviewGroup({ mode: 'replace', needsSelection: false })], pendingCount: 0 } });
   Object.assign(initial.items[0], { productOrderId: 'product-1', canExport: true });
   const h = harness(initial), calls = [];
+  h.run('refreshControls()');
+  assert.equal(h.fileButton().disabled, false);
   h.context.fetch = async (url, options) => {
     calls.push({ url, method: options.method, body: JSON.parse(options.body) });
     return { ok: false, json: async () => ({ error: '최신 작업을 확인해 주세요.' }) };
   };
-  await h.nodes.get('export-button').listeners.get('click')();
+  await h.fileButton().listeners.get('click')();
   assert.deepEqual(calls, [{ url: '/api/invoices/8/file', method: 'POST',
     body: { mode: 'export', expectedVersion: 'version-1' } }]);
 });
@@ -729,7 +733,7 @@ test('단독 행 등록 상태는 번호 중복 없이 불일치·이전 조회�
   assert.ok(stale.some(value => value.startsWith('이전 조회')));
   assert.ok(stale.includes('네이버: 45500000002')); assert.ok(!stale.some(value => ['송장 일치', '송장 다름'].includes(value)));
   const pending = registrationView({ ...item, registrationPrecheck: 'pending', naverRegistration: { ...remote, trackingNumber: '', matches: null } });
-  assert.deepEqual(pending, ['네이버 미등록']);
+  assert.deepEqual(pending, ['미등록']);
   const unverified = registrationView({ ...item, registrationPrecheck: 'failed', registrationNote: '네이버 응답에서 상품주문을 찾지 못했습니다.' });
   assert.deepEqual(unverified, ['네이버 조회 실패', '네이버 응답에서 상품주문을 찾지 못했습니다.']);
   const returned = registrationView({ ...item, registrationPrecheck: 'conflict', registrationNote: '취소·클레임 확인 필요',
@@ -793,16 +797,16 @@ test('현재 작업 조회가 끝나면 같은 행에서 상품주문별 결과�
     return new Promise(resolve => { respond = resolve; });
   };
   assert.deepEqual(cells(rows()[0]), ['naver-1', '등록 미조회', 'naver-2', '등록 미조회', 'naver-4', '등록 미조회']);
-  assert.equal(h.nodes.get('export-button').disabled, true);
+  assert.equal(h.fileButton().disabled, true);
   assert.equal(h.nodes.get('export-select-all').hidden, true);
   assert.equal(h.nodes.get('full-export-button').disabled, false);
   const check = h.nodes.get('check-button').listeners.get('click')();
   assert.equal(h.nodes.get('check-button').textContent, '조회 중…');
-  assert.equal(h.nodes.get('export-button').disabled, true);
+  assert.equal(h.fileButton().disabled, true);
   respond(updated); await check;
   assert.deepEqual(h.calls, [{ url: '/api/invoices/8/check', method: 'POST', body: { includeCarryover: true } }]);
   assert.deepEqual(rowOrder(), previousOrder);
-  assert.deepEqual(cells(rows()[0]), ['naver-1', '네이버 미등록', 'naver-2', '네이버 등록 확인 완료', 'naver-4', '반품 요청',
+  assert.deepEqual(cells(rows()[0]), ['naver-1', '미등록', 'naver-2', '네이버 등록 확인 완료', 'naver-4', '반품 요청',
     'system0: 45500000001', '네이버: 송장 정보 없음']);
   const reviewBadges = rows()[0].children[3].children.filter(node => node.classList.contains('invoice-review-status'));
   assert.deepEqual(reviewBadges.map(node => node.textContent), ['송장 연결', '동일 송장 등록 완료', '반품 요청']);
@@ -812,7 +816,7 @@ test('현재 작업 조회가 끝나면 같은 행에서 상품주문별 결과�
   assert.deepEqual(cells(rows().find(row => row.children[0].children[0].textContent === missing.recipient)),
     ['네이버 조회 실패', '네이버 응답에서 상품주문을 찾지 못했습니다.']);
   assert.deepEqual(cells(rows().find(row => row.children[0].children[0].textContent === manual.recipient)), ['—']);
-  assert.equal(h.nodes.get('export-button').disabled, false);
+  assert.equal(h.fileButton().disabled, false);
   assert.equal(h.nodes.get('export-select-all').checked, true);
   assert.deepEqual(h.plain('selectedExportIds()'), ['naver-1']);
 });
@@ -829,7 +833,7 @@ test('조회 전체가 실패하면 서버가 반환한 실패 상태를 표시�
   await h.nodes.get('check-button').listeners.get('click')();
   assert.deepEqual(h.calls, [{ url: '/api/invoices/8/check', method: 'POST' }]);
   assert.equal(h.run('current.items[0].registrationPrecheck'), 'failed');
-  assert.equal(h.nodes.get('export-button').disabled, true);
+  assert.equal(h.fileButton().disabled, true);
   assert.equal(h.nodes.get('export-select-all').hidden, true);
   assert.equal(h.nodes.get('full-export-button').disabled, false);
   assert.match(h.nodes.get('registration-result').textContent, /네이버 API 응답 오류/);

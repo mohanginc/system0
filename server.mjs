@@ -1,4 +1,8 @@
 import express from 'express';
+import { configuredAccounts, channelAccounts, visibleAccounts } from './lib/channels/accounts.mjs';
+import { installChannelRoutes, checkChannelBox, nightlyChannelChecks } from './lib/channels/routes.mjs';
+import { recheckChannelPacking } from './lib/channels/collection.mjs';
+import { dispatchSelectionIds } from './lib/order-packing.mjs';
 import multer from 'multer';
 import OpenAI from 'openai';
 import { existsSync, realpathSync } from 'node:fs';
@@ -15,6 +19,8 @@ import { listLlmPurposes, llmUsage } from './lib/llm.mjs';
 import { shippingBoard, shippingDates, shippingDayRange, listDispatchBoxes, dispatchCarryoverBoxIds,
   setShippingReadyStock, setShippingAdditionalProduction } from './lib/shipping.mjs';
 import { checkDispatchCancellations } from './lib/dispatch-cancellations.mjs';
+import { createCancellationMonitor } from './lib/dispatch-cancellation-monitor.mjs';
+import { kstDate } from './lib/channels/units.mjs';
 import { checkLogenDispatch, dispatchCompletionActions, getDispatchCompletion, pendingDispatchBoxIds, setDispatchCompletion } from './lib/dispatch-completion.mjs';
 import { createLogenTracking } from './lib/logen-tracking.mjs';
 import { logenExport } from './lib/logen-export.mjs';
@@ -64,14 +70,16 @@ export async function createConfiguredApp(options = {}) {
   const databasePath = options.databasePath || process.env.DATABASE_PATH;
   const databaseKey = await readDatabaseKey(databasePath);
   try {
-    return createApp({ ...options, databasePath, databaseKey });
+    return createApp({ channelAccounts: configuredAccounts(), ...options, databasePath, databaseKey });
   } finally { databaseKey?.fill(0); }
 }
 
 export function createApp({ databaseKey, databasePath = process.env.DATABASE_PATH || defaultDatabasePath(),
   model = process.env.OPENAI_MODEL || 'gpt-6.1-sol', client, dispatchAddressClient, naver = createNaverClient(),
   apiKey = process.env.OPENAI_API_KEY, publicOrigin = process.env.SYSTEM0_PUBLIC_ORIGIN || '', discordConfig = readDiscordConfig(),
+  channelAccounts: configured = [],
   resolveWebActor, resolveStaffId, adminSetupToken, isolatedTest = false, logen = createLogenTracking(isolatedTest ? {} : process.env) } = {}) {
+  const accounts = channelAccounts(configured);
   let publicHost = '';
   if (publicOrigin) {
     let url;
@@ -260,7 +268,15 @@ export function createApp({ databaseKey, databasePath = process.env.DATABASE_PAT
   work('get', '/api/invoices/lookup', 'invoice.order.lookup', (request, response) => {
     response.json({ matches: lookupInvoiceOrder(db, request.query.productOrderId) });
   });
-  work('post', '/api/invoices/check-date', 'invoice.registration.check_date', async (request, response) => {
+  // 기존 일괄 조회는 계정별로 대상을 나누지 않으므로 일부 계정만 볼 수 있는 직원은 통합 조회를 사용한다.
+  function allowNaverBatch(request, response, next) {
+    const visible = visibleAccounts(accounts, request);
+    if (accounts.some(a => a.provider === 'naver' && !visible.some(v => v.id === a.id))) {
+      return response.status(403).json({ error: '네이버 계정 조회 권한을 확인해 주세요. 허용된 판매처는 송장 처리에서 개별 조회할 수 있습니다.' });
+    }
+    next();
+  }
+  work('post', '/api/invoices/check-date', 'invoice.registration.check_date', allowNaverBatch, async (request, response) => {
     if (!request.body || Object.keys(request.body).some(key => key !== 'date')) throw new Error('등록 상태를 확인할 날짜만 지정해 주세요.');
     const date = request.body.date, scope = invoiceDateCheckScope(db, date), { runIds } = scope;
     const dispatchBoxIds = scope.targets.map(target => target.boxId);
@@ -489,7 +505,7 @@ export function createApp({ databaseKey, databasePath = process.env.DATABASE_PAT
       else throw error;
     }
   });
-  work('post', '/api/invoices/:id/check', 'invoice.registration.check', async (request, response) => {
+  work('post', '/api/invoices/:id/check', 'invoice.registration.check', allowNaverBatch, async (request, response) => {
     const id = ensureInvoice(request, response, true);
     if (!id) return;
     const includeCarryover = request.body?.includeCarryover;
@@ -534,11 +550,22 @@ export function createApp({ databaseKey, databasePath = process.env.DATABASE_PAT
   });
   app.use('/api/shipping', (_request, response, next) => { response.set('Cache-Control', 'no-store'); next(); });
   const cancellationChecks = new Set();
+  const cancellationMonitor = createCancellationMonitor(db, { accounts, naver });
+  app.get('/api/shipping/cancellation-status', (request, response) =>
+    response.json(cancellationMonitor.status(visibleAccounts(accounts, request))));
   const onBoardAudit = request => boardAudit => audit.scope(request, {
     boardAudit, dispatchBoxIds: boardAudit.boxes.map(box => box.id),
   });
-  work('get', '/api/shipping/board', 'shipping.board.view', (request, response) => response.json(shippingBoard(db,
-    request.query.date, request.query.batchId, request.query.registeredAt, { onAudit: onBoardAudit(request), manualLogen })));
+  work('get', '/api/shipping/board', 'shipping.board.view', (request, response) => {
+    const channelAccounts = visibleAccounts(accounts, request);
+    const board = shippingBoard(db, request.query.date, request.query.batchId, request.query.registeredAt,
+      { onAudit: onBoardAudit(request), manualLogen, channelAccounts });
+    if (board.date === kstDate() && !board.selectedBatchId && !board.selectedRegisteredAt) {
+      const status = cancellationMonitor.status(channelAccounts);
+      if (status.alerts.length || status.failedChannels.length) board.cancellationWarnings = status;
+    }
+    response.json(board);
+  });
   work('put', '/api/shipping/ready-stock', 'shipping.ready_stock.update', (request, response) => {
     response.json(audit.write(request, () => {
       const { changed, ...result } = setShippingReadyStock(db, request.body || {});
@@ -607,12 +634,20 @@ export function createApp({ databaseKey, databasePath = process.env.DATABASE_PAT
           audit.scheduledNaverCheck({ ...event, error }, reference);
         }
       }
+      if (!scheduleStopped) await nightlyChannelChecks(db, accounts, invoiceChecking);
       return summary;
     },
   });
   app.locals.runInvoiceUnpackedExpiry = () => expireInvoiceUnpacked(db, audit.scheduledInvoiceUnpackedExpiry);
-  let naverCheckTimer, naverCheck;
+  let naverCheckTimer, naverCheck, cancellationCheck;
   function runScheduledNaverCheck() {
+    // 30초 타이머를 공유한다. 외부 취소 조회는 monitor가 30분 간격으로만 실행한다.
+    if (!scheduleStopped && !cancellationCheck) {
+      cancellationCheck = cancellationMonitor.tick()
+        .then(result => { if (result) console.log('출고 취소 경고 조회 ' + JSON.stringify(result)); })
+        .catch(() => { console.error('출고 취소 경고를 조회하지 못했습니다.'); })
+        .finally(() => { cancellationCheck = null; });
+    }
     try { refreshPackingModel(db); }
     catch { console.error('포장 이력 야간 학습을 마치지 못했습니다.'); }
     try { app.locals.runInvoiceUnpackedExpiry(); }
@@ -631,16 +666,18 @@ export function createApp({ databaseKey, databasePath = process.env.DATABASE_PAT
   app.locals.stopNaverDispatchSchedule = () => {
     scheduleStopped = true;
     clearInterval(naverCheckTimer);
-    return naverCheck;
+    return Promise.all([naverCheck, cancellationCheck]);
   };
   app.get('/api/dispatch-completion', (request, response) => {
     const { date, pending } = request.query;
     const selectedBoxIds = pending === '1' ? confirmationPendingBoxes(...(date ? shippingDayRange(date) : [])) : undefined;
-    response.set('Cache-Control', 'no-store').json(listDispatchBoxes(db, date, { selectedBoxIds, manualLogen }));
+    response.set('Cache-Control', 'no-store').json(listDispatchBoxes(db, date, { selectedBoxIds, manualLogen, channelAccounts: visibleAccounts(accounts, request) }));
   });
   work('patch', '/api/dispatch-completion', 'dispatch.completion.edit', async (request, response) => {
     try {
       const scope = targets => audit.scope(request, targets);
+      const checked = await checkChannelBox(db, request, accounts, invoiceChecking, scope);
+      if (checked) return response.set('Cache-Control', 'no-store').json(checked);
       const logenChecks = await checkLogenDispatch(db, request.body, { scope, logen, readTracking: ids => dispatchBoxTracking(db, ids) });
       const result = audit.write(request, () => {
         const saved = setDispatchCompletion(db, request.body, { scope, logenChecks, manualLogen,
@@ -674,7 +711,7 @@ export function createApp({ databaseKey, databasePath = process.env.DATABASE_PAT
     const boxId = Number(request.params.boxId);
     if (Number.isSafeInteger(boxId) && boxId > 0) audit.scope(request, { dispatchBoxIds: [boxId] });
     const result = audit.write(request, () => {
-      const saved = completePartialCancellation(db, boxId, request.body, { source: request.workAudit.source, name: request.user?.name });
+      const saved = completePartialCancellation(db, boxId, request.body, { source: request.workAudit.source, name: request.user?.name }, visibleAccounts(accounts, request));
       const { runId, completedAt, clearedUnpacked, canceledProductOrderIds, shippedProductOrderIds } = saved;
       audit.scope(request, { details: { runId, completedAt, clearedUnpacked, canceledProductOrderIds, shippedProductOrderIds } });
       return saved;
@@ -723,7 +760,7 @@ export function createApp({ databaseKey, databasePath = process.env.DATABASE_PAT
         }),
       });
       response.json({ check, board: shippingBoard(db, date, undefined, undefined, {
-        onAudit: boardAudit => audit.scope(request, { boardAudit }), manualLogen,
+        onAudit: boardAudit => audit.scope(request, { boardAudit }), manualLogen, channelAccounts: visibleAccounts(accounts, request),
       }) });
     } finally {
       cancellationChecks.delete(date);
@@ -813,7 +850,14 @@ export function createApp({ databaseKey, databasePath = process.env.DATABASE_PAT
     finally { intakeRunning = false; }
   };
   const onCollected = request => orderItemIds => audit.scope(request, { orderItemIds, committed: true });
-  work('post', '/api/order-intake/collect', 'order.collect.naver', runIntake(request => collectOrderIntake(db,
+  installChannelRoutes({ app, db, accounts, work, runIntake, audit, invoiceChecking, discordConfig, intakeOptions, sendInvoiceFile });
+  work('post', '/api/order-intake/collect', 'order.collect.naver', (request, response, next) => {
+    if (!accounts.some(a => a.provider === 'naver')) return next();
+    const allowed = visibleAccounts(accounts, request).some(a => a.provider === 'naver' && a.canConfirm);
+    response.status(allowed ? 409 : 403).json({
+      error: allowed ? '판매채널 주문 수집에서 네이버를 선택해 주세요.' : '네이버 발주 권한을 확인해 주세요.',
+    });
+  }, runIntake(request => collectOrderIntake(db,
     { ...intakeOptions, lookbackDays: request.body?.lookbackDays, workDate: request.body?.workDate, onCollected: onCollected(request),
       onCollectionAudit: collectionAudit => audit.scope(request, { collectionAudit }) })));
   work('post', '/api/order-intake/naver-file', 'order.collect.naver_file', naverOrderUpload, runIntake(request => {
@@ -907,6 +951,8 @@ export function createApp({ databaseKey, databasePath = process.env.DATABASE_PAT
         audit.scope(request, targets);
         if (intakeRunning) return response.status(409).json({ error: '주문 수집·상품명 정리가 진행 중입니다.' });
       }
+      await recheckChannelPacking(db, { accounts: visibleAccounts(accounts, request), orderItemIds: dispatchSelectionIds(db, input) });
+      if (intakeRunning) return response.status(409).json({ error: '주문 수집이 진행 중입니다.' });
       response.json(audit.write(request, () => registerOrderDispatch(db, input,
         dispatchBoxIds => audit.scope(request, { dispatchBoxIds }))));
     }
@@ -1077,7 +1123,7 @@ export function createApp({ databaseKey, databasePath = process.env.DATABASE_PAT
       ...(error.discordWorkflow ? { code: error.code, ...(error.request ? { request: error.request } : {}) }
         : naverPasswordError ? { code: error.code } : {}) };
     if (_request.workAudit) _request.workAudit.errorCode = error.code;
-    response.status(error.discordWorkflow ? error.httpStatus : auditFailure ? 500 : 400).json(body);
+    response.status(error.discordWorkflow ? error.httpStatus : auditFailure ? 500 : error.code === 'channel_pending' ? 409 : 400).json(body);
   });
   return app;
 }

@@ -11,6 +11,15 @@
 .intake-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .intake-collection-controls { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 16px; }
 .intake-range { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: 12px; }
+#collection-account { min-width: 0; max-width: min(260px, 100%); }
+#collection-results { margin-bottom: 12px; max-height: 25vh; overflow: auto; font-size: 13px; }
+#collection-results > div { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 12px; padding: 6px 0; border-bottom: 1px solid var(--line); }
+#collection-results .collection-problem { color: var(--danger); }
+#collection-results small { color: var(--muted); }
+#collection-results button { margin-left: auto; }
+@media (max-width: 540px) {
+  .intake-collection-controls .intake-actions #collection-account { flex-basis: 100%; }
+}
 .intake-search {
   display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto;
   align-items: center; gap: 8px; padding: 12px 20px 16px;
@@ -175,6 +184,10 @@
 #review-error, #delivery-error, #naver-password-error, #manual-order-error, #exchange-management-error { color: var(--intake-danger); }
 .intake-delivery-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .intake-delivery-fields .intake-field { margin: 0; }
+#delivery-channel { padding-block: 8px; margin-bottom: 12px; border-block: 1px solid var(--border); font-size: 13px; }
+#delivery-channel > div { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px; }
+#delivery-channel p { margin: 4px 0; white-space: pre-line; }
+#delivery-channel:not([hidden]) ~ .intake-delivery-fields :is(input, textarea) { width: 100%; min-width: 0; }
 .intake-field-wide { grid-column: 1 / -1; }
 .manual-order-dialog { width: min(560px, calc(100% - 32px)); max-height: calc(100% - 32px); }
 .manual-order-dialog h2 { margin: 0; }

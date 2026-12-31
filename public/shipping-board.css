@@ -53,8 +53,7 @@ main.board-layout { max-width: 1920px; margin: 0 auto; padding: 20px 28px; displ
 .job-button strong { display: block; font-size: 12px; line-height: 18px; overflow-wrap: anywhere; }
 .job-button small { display: block; color: var(--board-muted); font-size: 10px; line-height: 16px; margin-top: 3px; font-weight: 400; }
 .job-button[aria-pressed=true] { background: var(--board-rose); border-color: var(--board-rose-line); }
-.job-empty, .sidebar-note { color: var(--board-muted); font-size: 11px; line-height: 1.7; }
-.sidebar-note { margin: 16px 3px; }
+.job-empty { color: var(--board-muted); font-size: 11px; line-height: 1.7; }
 .board-content { min-width: 0; }
 .board-heading { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin: 3px 0 20px; }
 .board-date { margin: 0 0 7px; font-size: 11px; letter-spacing: .5px; color: var(--board-muted); }
@@ -72,8 +71,22 @@ main.board-layout { max-width: 1920px; margin: 0 auto; padding: 20px 28px; displ
 .invoice-status { display: inline-flex; align-items: center; gap: 7px; font-size: 11px; font-weight: 600; color: #596075; }
 .invoice-status::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: #8490ac; }
 .invoice-note p { margin: 6px 0 0; font-size: 10px; color: var(--board-muted); }
+.invoice-note p:empty { display: none; }
 .board-message { margin: 0 0 14px; padding: 12px 16px; border-radius: 10px; border: 1px solid #e4d1a6; background: #faf1df; font-size: 13px; line-height: 1.6; }
 .board-message.error { border-color: #e7c3d0; background: #faeaf0; }
+#cancellation-warning {
+  position: sticky; top: 6px; z-index: 2; max-height: 30vh; overflow-y: auto;
+  margin-bottom: 14px; padding: 10px 14px; border: 1px solid var(--board-rose-line);
+  border-inline-start: 4px solid var(--danger); border-radius: 10px; background: var(--board-rose);
+  font-size: 13px; line-height: 1.6; overflow-wrap: anywhere;
+}
+#cancellation-warning strong, #cancellation-alert-error { color: var(--danger); }
+#cancellation-warning ul { padding: 0; margin: 6px 0; }
+#cancellation-warning li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; }
+#cancellation-warning li + li { margin-top: 6px; }
+#cancellation-warning a { color: var(--text); font-weight: 600; text-underline-offset: 3px; }
+#cancellation-warning p { font-size: 12px; margin: 0; }
+#cancellation-warning p + p { margin-top: 4px; }
 .board-notices { padding: 10px 14px; margin-top: 14px; border: 1px solid #e4d1a6; border-radius: 10px; background: #fbf4e7; }
 .board-notices ul { margin: 0; padding-left: 16px; font-size: 12px; line-height: 1.8; }
 .list-heading { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin: 17px 0 12px; color: var(--board-muted); font-size: 11px; }
@@ -139,6 +152,7 @@ main.board-layout { max-width: 1920px; margin: 0 auto; padding: 20px 28px; displ
 .shipment-table .carryover-badge { margin-inline-start: 6px; }
 .shipment-table .long-unconfirmed-badge { background: var(--pink); color: var(--navy); }
 .shipment-table :is(.dispatch-revert, .dispatch-confirm) { padding-inline: 10px; font-size: 12px; white-space: nowrap; }
+.shipment-table .dispatch-confirm.auxiliary-confirm { max-width: 100%; white-space: normal; word-break: keep-all; }
 .shipment-table .dispatch-detail > button { margin-top: 6px; }
 .shipment-table .dispatch-tracking { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 7px; }
 .shipment-table .dispatch-tracking strong { font-variant-numeric: tabular-nums; }
@@ -199,7 +213,6 @@ html:fullscreen .bundle-number strong { font-size: 62px; }
   .board-sidebar { display: grid; grid-template-columns: minmax(200px, 1fr) minmax(0, 1fr); gap: 16px; }
   .board-jobs { margin-top: 0; }
   .job-list { max-height: 275px; }
-  .sidebar-note { grid-column: 1 / -1; margin: -6px 0 0; }
   .board-heading { align-items: flex-start; }
   .board-heading h1 { font-size: 23px; }
   .board-actions { flex-direction: column; gap: 5px; }

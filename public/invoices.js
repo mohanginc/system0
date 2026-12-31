@@ -8,11 +8,21 @@ let failedRegistrationRunId = null;
 let unpackedBoxWrites = 0, unpackedBoxRequest = 0;
 let dayBatches = [], previewOrders = [], previewReady = false, selectedSourceDate = workDate();
 let showRecentHistory = false;
+let salesAccounts = [], dispatchGroup = null, integratedNaver = false;
+let openInvoices = null;
+const naverAccessDenied = () => integratedNaver && !salesAccounts.some(account => account.provider === 'naver');
+const separateNaverCheck = data => !integratedNaver && (data.items.length > 0
+  || data.outsideOrders?.some(order => !['naver_not_applicable', 'exchange'].includes(order.state)));
+const channelStates = {
+  unchecked: '등록 미조회', unregistered: '미등록', registered: '등록 확인 완료', mismatch: '송장 불일치', hold: '보류',
+  cancelled: '취소', returned: '반품', unknown: '확인 필요', pending: '등록 결과 확인 중', failed: '실패',
+};
+const submissionStates = { registered: '신규 등록 확인', existing: '기등록', pending: '미확정', failed: '실패', excluded: '전송 제외' };
 let dateCheckAvailable = false;
 const selectedBatches = new Map();
 const itemChanges = new Map(), issueChanges = new Map(), trackingChanges = new Map();
 const heldAddressReviews = new Set();
-const registrationLabels = { unchecked: '등록 미조회', pending: '네이버 미등록', complete: '네이버 등록 확인 완료', conflict: '송장 불일치', failed: '네이버 조회 실패' };
+const registrationLabels = { unchecked: '등록 미조회', pending: '미등록', complete: '네이버 등록 확인 완료', conflict: '송장 불일치', failed: '네이버 조회 실패' };
 const outsideLabels = { external_registered: '네이버 등록 확인 완료', pending: '발송대기 · 파일 누락 가능성', canceled: '취소 확인', returned: '반품 확인', attention: '일부 등록·상태 확인 필요', unknown: '등록 여부 미확인', naver_not_applicable: '네이버 조회 대상 아님', exchange: '맞교환 · 별도 출고' };
 const salesChannelLabels = new Map([['naver', '네이버'], ['coupang', '쿠팡'], ['manual', '수동 주문'], ['kakao', '카카오']]);
 
@@ -24,6 +34,7 @@ function element(tag, text, className) {
 }
 function message(text, error = false) {
   $('message').textContent = text; $('message').hidden = !text; $('message').classList.toggle('error', error);
+  $('review-error').textContent = error && isDirty() ? text : '';
 }
 function isDirty() { return itemChanges.size > 0 || issueChanges.size > 0 || trackingChanges.size > 0; }
 function draftItem(item) { return { ...item, ...itemChanges.get(String(item.id)) }; }
@@ -39,12 +50,99 @@ function canExportRegistration() {
 // 합배송 행은 함께 선택하고, 분리배송으로 반복되는 상품주문은 한 번만 내보낸다.
 const omittedExports = new Set();
 const exportChecks = new Map();
+function unitKey(unit) {
+  return unit.invoiceItemId != null ? 'item:' + unit.invoiceItemId : 'channel:' + unit.id;
+}
+function excelKey(item) {
+  return dispatchGroup ? 'item:' + item.id : item.productOrderId;
+}
+function excelEligible(item) {
+  const unit = dispatchGroup?.units.find(unit => unit.invoiceItemId === item.id);
+  return item.canExport && (!unit || unit.state === 'unregistered');
+}
+function dispatchEligible(unit) {
+  return unit.eligible && salesAccounts.some(account => account.id === unit.accountId && account.canDispatch);
+}
+const selectableUnit = unit => unit.excelEligible || dispatchEligible(unit);
+function channelFileTargets() {
+  return salesAccounts.filter(a => dispatchGroup?.units.some(u => u.accountId === a.id && u.excelEligible != null));
+}
+function selectedFileUnits(accountId) {
+  if (failedRegistrationRunId === current.run.id) return [];
+  const visible = new Set([...exportChecks.values()].flat());
+  return dispatchGroup.units.filter(u => u.accountId === accountId && u.excelEligible &&
+    visible.has(unitKey(u)) && !omittedExports.has(unitKey(u)));
+}
+function dispatchScope(accountId) {
+  if (failedRegistrationRunId === current.run.id) return { included: [], hidden: [] };
+  const visible = new Set([...exportChecks.values()].flat());
+  const selected = dispatchGroup.units.filter(u => dispatchEligible(u) && (accountId === undefined || u.accountId === accountId)
+    && !omittedExports.has(unitKey(u)));
+  return { included: selected.filter(unit => visible.has(unitKey(unit))), hidden: selected.filter(unit => !visible.has(unitKey(unit))) };
+}
+function pendingSubmissions() {
+  const latest = dispatchGroup.lastSubmission;
+  const all = [...(dispatchGroup.pendingSubmissions || [])];
+  if (latest?.results.some(entry => entry.state === 'pending') && !all.some(entry => entry.id === latest.id)) all.push(latest);
+  return all;
+}
+function updateDispatchActions(active) {
+  $('export-select-all').setAttribute('aria-label', active ? '표시된 등록 대상 전체 선택' : '표시된 등록용 엑셀 대상 전체 선택');
+  $('dispatch-hidden-selection').hidden = $('channel-result').hidden = true;
+  if (!active) return;
+  const { hidden } = dispatchScope();
+  const results = dispatchGroup.lastSubmission?.results || [];
+  const pending = pendingSubmissions();
+  const locked = busy || isDirty() || failedRegistrationRunId === current.run.id;
+  $('dispatch-hidden-selection').hidden = !hidden.length;
+  $('dispatch-visibility').textContent = '필터로 가려진 선택 ' + count(hidden.length) + '건은 이번 등록에서 제외됩니다.';
+  $('dispatch-clear-hidden').disabled = locked;
+  $('channel-result').hidden = !results.length && !pending.length;
+  const totals = Object.entries(submissionStates).map(([state, label]) => {
+    const total = results.filter(entry => entry.state === state).length;
+    return total ? label + ' ' + count(total) + '건' : '';
+  }).filter(Boolean).join(' · ');
+  const previous = pending.filter(entry => entry.id !== dispatchGroup.lastSubmission?.id);
+  $('channel-result-note').textContent = [totals && '최근 등록 · ' + totals,
+    previous.length && '이전 작업 ' + count(previous.length) + '건에도 미확정 송장이 있습니다.'].filter(Boolean).join(' / ');
+  $('dispatch-reconcile').hidden = !pending.length;
+  $('dispatch-reconcile').disabled = busy || isDirty();
+  $('dispatch-retry').hidden = !results.some(entry => entry.state === 'failed');
+  $('dispatch-retry').disabled = locked || !dispatchGroup.units.some(unit => dispatchEligible(unit)
+    && results.some(entry => entry.unitId === unit.id && entry.state === 'failed'));
+}
 function visibleExportItems() {
   const visible = new Set([...exportChecks.values()].flat());
-  return current.items.filter(item => item.canExport && visible.has(item.productOrderId));
+  return current.items.filter(item => excelEligible(item) && visible.has(excelKey(item)));
 }
-function selectedExportIds() {
-  return visibleExportItems().map(item => item.productOrderId).filter(id => !omittedExports.has(id));
+function selectedExportIds(accountId) {
+  const multiple = salesAccounts.filter(a => a.provider === 'naver').length > 1;
+  const matching = multiple && new Set(dispatchGroup?.units.filter(u => u.accountId === accountId).map(u => u.invoiceItemId));
+  return visibleExportItems().filter(item => !omittedExports.has(excelKey(item)) && (!matching || matching.has(item.id)))
+    .map(item => item.productOrderId);
+}
+function registrationRow(account, locked) {
+  const row = element('div', undefined, 'invoice-export');
+  row.dataset.accountId = account.id;
+  const apiCount = account.canDispatch && dispatchGroup ? dispatchScope(account.id).included.length : 0;
+  const fileCount = channelFileTargets().includes(account) ? selectedFileUnits(account.id).length
+    : account.provider === 'naver' && canExportRegistration() ? selectedExportIds(account.id).length : 0;
+  const summary = account.canDispatch && apiCount !== fileCount
+    ? 'API ' + count(apiCount) + '건 · 엑셀 ' + count(fileCount) + '건' : count(fileCount) + '건 선택';
+  const status = element('span', summary, 'registration-count');
+  status.setAttribute('aria-live', 'polite');
+  const send = element('button', account.label + ' 송장 등록(API)', 'primary dispatch-preview');
+  const file = element('button', account.label + ' 등록용 엑셀', 'registration-file');
+  send.type = file.type = 'button';
+  send.disabled = locked || !apiCount;
+  file.disabled = locked || !fileCount;
+  if (!account.canDispatch) send.title = '이 판매처에 API 송장 등록 권한이 없습니다.';
+  send.addEventListener('click', () => previewDispatch(account));
+  file.addEventListener('click', () => downloadRegistrationExcel(account));
+  const tally = element('div', undefined, 'registration-tally');
+  tally.append(element('strong', account.label), status);
+  row.append(tally, send, file);
+  return row;
 }
 function setExportChecked(ids, checked) {
   for (const id of ids) {
@@ -56,38 +154,58 @@ function setExportChecked(ids, checked) {
 function refreshExportSelection() {
   const all = $('export-select-all'), ready = canExportRegistration();
   const visible = ready ? visibleExportItems() : [];
-  const selected = new Set(visible.map(item => item.productOrderId).filter(id => !omittedExports.has(id)));
-  const locked = !ready || busy || isDirty();
-  all.hidden = !visible.length;
-  all.disabled = locked || !visible.length;
-  all.checked = selected.size > 0 && selected.size === visible.length;
-  all.indeterminate = selected.size > 0 && selected.size < visible.length;
+  const selectable = new Set(visible.map(excelKey));
+  if (dispatchGroup && failedRegistrationRunId !== current.run.id) {
+    const shown = new Set([...exportChecks.values()].flat());
+    for (const unit of dispatchGroup.units) if (selectableUnit(unit) && shown.has(unitKey(unit))) selectable.add(unitKey(unit));
+  }
+  const selected = new Set([...selectable].filter(id => !omittedExports.has(id)));
+  const locked = busy || isDirty();
+  all.hidden = !selectable.size;
+  all.disabled = locked || !selectable.size;
+  all.checked = selected.size > 0 && selected.size === selectable.size;
+  all.indeterminate = selected.size > 0 && selected.size < selectable.size;
   for (const [check, ids] of exportChecks) {
-    check.disabled = locked;
+    check.disabled = locked || !ids.some(id => selectable.has(id));
     check.checked = ids.every(id => selected.has(id));
     check.indeterminate = !check.checked && ids.some(id => selected.has(id));
   }
-  $('export-button').disabled = locked || !selected.size;
-  if (!current) return;
-  $('export-note').textContent = isDirty() ? '변경한 검토 내용을 먼저 저장하세요.'
-    : failedRegistrationRunId === current.run.id ? '등록 상태를 다시 확인해 주세요.'
-    : ready ? `${visible.length < current.fileActions.pendingCount ? '표시된 주문 중 ' : ''}등록용 엑셀 대상 ${count(visible.length)}건 · ${count(selected.size)}건 선택`
-    : current.fileActions?.reason || '등록 상태를 확인한 뒤 엑셀을 만들어 주세요.';
+  if (!current) { $('channel-dispatch').hidden = true; return; }
+  const active = Boolean(dispatchGroup?.units.length);
+  const accounts = [...salesAccounts];
+  const hasNaver = !$('naver-result-section').hidden && !naverAccessDenied() && (current.items.length || !accounts.length);
+  if (hasNaver && !accounts.some(a => a.provider === 'naver')) {
+    accounts.unshift({ id: 'legacy-naver', label: '네이버', provider: 'naver' });
+  }
+  const failed = failedRegistrationRunId === current.run.id;
+  updateDispatchActions(active);
+  $('registration-rows').replaceChildren(...accounts.map(account => registrationRow(account, locked || failed)));
+  $('channel-dispatch').hidden = !accounts.length && $('channel-result').hidden;
+  $('full-export-button').hidden = !hasNaver || scopeUnavailable() || current.rematchRequired || !current.items.length;
+  $('unpacked-boxes-action').hidden = !hasNaver || !current.items.some(item => item.sourceRows?.some(source => source.dispatchBoxId))
+    || scopeUnavailable() || current.rematchRequired;
+  const note = $('export-note');
+  note.textContent = isDirty() ? '변경한 검토 내용을 먼저 저장하세요.'
+    : failed ? '등록 상태를 다시 확인해 주세요.'
+    : !active && !ready ? current.fileActions?.reason || '등록 상태를 확인한 뒤 엑셀을 만들어 주세요.' : '';
+  note.hidden = !note.textContent;
 }
 function appendExportChoice(recipient, order, linked) {
-  const ids = linked.filter(item => item.canExport).map(item => item.productOrderId);
+  const units = order.units || [];
+  const ids = [...new Set([...linked.filter(excelEligible).map(excelKey), ...units.filter(selectableUnit).map(unitKey)])];
   const registered = ['complete', 'external_registered'].includes(order.state) || linked.some(item => registrationPrecheck(item) === 'complete');
-  if (!ids.length && (!registered || order.nonNaverDispatch)) return;
+  if (!ids.length && !units.length && (!registered || order.nonNaverDispatch)) return;
   const check = element('input', undefined, 'invoice-export-check');
   check.type = 'checkbox';
   if (ids.length) {
-    check.setAttribute('aria-label', `${order.recipient || ''} ${ids.join(', ')} 등록용 엑셀 선택`);
+    const numbers = units.length ? units.map(unit => unit.productOrderId || unit.orderId) : linked.map(item => item.productOrderId);
+    check.setAttribute('aria-label', [order.recipient, numbers.join(', '), units.length ? '등록 대상 선택' : '등록용 엑셀 선택'].filter(Boolean).join(' '));
     check.addEventListener('change', () => setExportChecked(ids, check.checked));
     exportChecks.set(check, ids);
   } else {
     check.disabled = true;
     check.dataset.locked = 'true';
-    check.title = '네이버 송장 등록 완료';
+    check.title = units.length ? units.map(unit => unit.excelIssue || unit.reason || channelStates[unit.state] || '등록 제외').join(' · ') : '네이버 송장 등록 완료';
     check.setAttribute('aria-label', `${order.recipient || ''} ${check.title}`);
   }
   recipient.classList.add('invoice-export-recipient');
@@ -97,7 +215,7 @@ function appendDownloadTime(cell, linked) {
   for (const item of linked) {
     if (!item.lastDownloadedAt) continue;
     const time = formatTime(item.lastDownloadedAt);
-    const prefix = linked.length > 1 ? item.productOrderId + ' · ' : '';
+    const prefix = linked.length > 1 ? (item.orderId || item.productOrderId) + ' · ' : '';
     const stamp = workDate(item.lastDownloadedAt) === workDate() ? time.slice(-5) : time;
     cell.append(element('small', `${prefix}다운로드 ${stamp}`, 'invoice-download-time'));
   }
@@ -107,12 +225,7 @@ function refreshControls() {
   const pendingTracking = current?.trackingReview?.pendingCount || 0;
   const collected = current?.run.targetSource === 'collected_orders';
   for (const control of document.querySelectorAll('button, input, select, textarea')) control.disabled = busy || control.dataset.locked === 'true';
-  const hasNaverFiles = Boolean($('naver-files').files.length);
-  const carrier = $('carrier');
-  if (!hasNaverFiles) carrier.value = 'KGB';
-  carrier.disabled = busy || !hasNaverFiles;
-  $('naver-password-label').hidden = !hasNaverFiles;
-  $('import-button').disabled = busy || !previewReady || !$('courier-files').files.length || !carrier.value;
+  $('import-button').disabled = busy || !previewReady || !$('courier-files').files.length;
   $('rematch-saved-form').hidden = !current?.run.rematchAvailable;
   if ($('rematch-saved-form').hidden || collected) $('saved-naver-password').value = '';
   $('saved-naver-password-label').hidden = $('saved-naver-password').hidden = collected;
@@ -120,14 +233,16 @@ function refreshControls() {
   $('saved-naver-password').disabled = busy || dirty || collected;
   $('save-button').disabled = busy || !dirty || scopeUnavailable() || current?.rematchRequired;
   refreshExportSelection();
-  $('unpacked-boxes-action').hidden = !current?.items.some(item => item.sourceRows?.some(source => source.dispatchBoxId))
-    || scopeUnavailable() || current.rematchRequired;
   $('unpacked-boxes-button').disabled = busy || dirty;
-  $('check-button').disabled = busy || !current || dirty || (!current.items.length && !current.outsideOrders?.length) || scopeUnavailable() || current.rematchRequired;
+  $('check-button').disabled = busy || !current || dirty || (!dispatchGroup?.units.length && (naverAccessDenied()
+    || !current.items.length && !current.outsideOrders?.length)) || scopeUnavailable() || current.rematchRequired;
   $('check-button').textContent = checkingRegistration ? '조회 중…' : '등록 상태 확인';
   $('date-check-button').hidden = Boolean(current);
-  $('date-check-button').disabled = busy || dirty || !dateCheckAvailable;
+  $('date-check-button').disabled = busy || dirty || !dateCheckAvailable || naverAccessDenied();
   $('date-check-button').textContent = checkingRegistration ? '조회 중…' : '등록 상태 확인';
+  $('carryover-check').hidden = !openInvoices?.runId || Boolean(current && dispatchGroup?.units.length);
+  $('carryover-check').disabled = busy || dirty;
+  if (openInvoices?.runId) $('carryover-check').textContent = '미완료 송장 확인 · ' + count(openInvoices.boxCount) + '상자';
   $('refresh-run').disabled = busy || !current;
   $('tracking-review-controls').hidden = !current?.trackingReview?.groups.length || scopeUnavailable();
   $('tracking-review-count').textContent = pendingTracking ? `송장 선택 남음 ${count(pendingTracking)}건` : '송장 선택 완료';
@@ -135,13 +250,12 @@ function refreshControls() {
   const replacements = replacementChoices();
   $('replace-tracking-button').hidden = !replacements.length;
   $('replace-tracking-button').disabled = busy || dirty || !replacements.length;
-  $('full-export-button').hidden = !current || scopeUnavailable() || current.rematchRequired || !current.items.length;
   $('full-export-button').disabled = busy || dirty;
   for (const button of document.querySelectorAll('.manual-tracking-button')) button.disabled = busy || dirty;
-  $('dirty-note').textContent = dirty ? '검토 내용이 변경되었습니다. 저장해 주세요.' : '';
+  if (!dirty) $('review-error').textContent = '';
   if (current) {
     const generated = Boolean(current.run.generatedAt || current.run.fileCreatedAt);
-    $('run-state').textContent = dirty ? `${generated ? '파일 생성됨' : '작성 중'} · 검토 내용 저장 전` : generated ? '파일 생성됨' : '작성 중 · 저장됨';
+    $('run-state').textContent = dirty ? '저장 전' : dispatchGroup?.lastSubmission ? '송장 등록 이력 있음' : generated ? '파일 생성됨' : '작성 중 · 저장됨';
     $('run-state').classList.toggle('is-generated', generated); $('run-state').classList.toggle('is-dirty', dirty);
   }
   $('save-button').textContent = busy && dirty ? '저장 중…' : '검토 내용 저장';
@@ -208,6 +322,7 @@ async function openUnpackedBoxes() {
           const result = await api(url, { method: 'PUT', headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ boxId: box.boxId, trackingNumber: box.trackingNumber, unpacked }) });
           Object.assign(box, result.box);
+          if (dispatchGroup) dialog.dataset.changed = 'true';
           renderUnpackedBoxTracking(tracking, box);
         } catch (error) {
           errorNote.textContent = error.message;
@@ -242,10 +357,9 @@ function orderChannels(order) {
 }
 function allowDiscard() { return !isDirty() || window.confirm('저장하지 않은 검토 내용이 있습니다. 변경 내용을 버리고 이동할까요?'); }
 function clearMatch() {
+  dispatchGroup = null;
   current = null; itemChanges.clear(); issueChanges.clear(); trackingChanges.clear(); $('run-section').hidden = true; $('preview-section').hidden = false;
   $('saved-files').hidden = true; $('import-form').hidden = false; $('import-form').reset();
-  $('naver-file-list').textContent = '선택한 파일이 없습니다. 여러 파일을 함께 올릴 수 있습니다.';
-  $('courier-file-list').textContent = '송장번호가 들어 있는 택배사 출력파일을 선택하세요.';
   renderHistory(); message('');
 }
 function sourceLocation(source) {
@@ -307,14 +421,14 @@ function renderPreview() {
 }
 async function loadPreview() {
   previewReady = false; dateCheckAvailable = false;
-  if (!selectedBatches.size) { previewOrders = []; previewReady = true; renderPreview(); $('preview-message').textContent = '이 날짜에 등록한 주문이 없어도 파일을 올리면 다른 날짜의 주문을 찾아 매칭합니다.'; return; }
+  if (!selectedBatches.size) { previewOrders = []; previewReady = true; renderPreview(); $('preview-message').textContent = ''; return; }
   $('preview-message').textContent = '해당 날짜의 확인한 주문 전체를 불러오고 있습니다.';
   try {
     const query = new URLSearchParams({ batchIds: JSON.stringify([...selectedBatches.keys()]) });
     const data = await api(`/api/invoices/orders?${query}`);
     if (!Array.isArray(data.orders)) throw new Error('현재 실행 중인 서버가 이전 버전입니다. system0 서버를 재시작해 주세요.');
     previewOrders = data.currentOrders || data.orders; dateCheckAvailable = data.checkAvailable ?? Boolean(dayBatches.length);
-    previewReady = true; renderPreview(); $('preview-message').textContent = '선택한 날짜의 원본 주문과 최근 연결 결과입니다. 파일에 해당하는 주문은 다른 날짜에서도 찾습니다.';
+    previewReady = true; renderPreview(); $('preview-message').textContent = '';
   } catch (error) { previewOrders = []; renderPreview(); $('preview-message').textContent = error.message; }
 }
 async function resumeSavedMatch() {
@@ -322,14 +436,15 @@ async function resumeSavedMatch() {
     const data = await api(`/api/invoices/latest?date=${encodeURIComponent(selectedSourceDate)}`);
     if (!Object.hasOwn(data, 'invoice')) throw new Error('저장된 매칭을 읽을 수 없습니다.');
     if (data.invoice) {
-      showRun(data.invoice); message('저장된 파일과 송장 매칭·검토 내용을 불러왔습니다.');
+      await showRun(data.invoice); message('저장된 파일과 송장 매칭·검토 내용을 불러왔습니다.');
     }
   } catch { $('source-message').textContent += ' · 저장된 매칭을 확인하지 못했습니다. 서버를 재시작한 뒤 날짜를 다시 선택해 주세요.'; }
 }
 async function loadSourceDate({ discardConfirmed = false, restoreSaved = true } = {}) {
   if (!discardConfirmed && !allowDiscard()) { $('source-date').value = selectedSourceDate; return; }
   clearMatch(); selectedSourceDate = $('source-date').value; showRecentHistory = false; setBusy(true);
-  const history = loadHistory().catch(error => { $('history-message').textContent = error.message; });
+  const showHistoryError = error => { $('history-message').textContent = error.message; };
+  const history = loadHistory({ includeOpen: false }).catch(showHistoryError);
   try {
     const data = await api(`/api/batches?date=${encodeURIComponent(selectedSourceDate)}`); dayBatches = data.batches || [];
     selectedBatches.clear(); for (const batch of dayBatches) selectedBatches.set(batch.id, batch);
@@ -339,21 +454,18 @@ async function loadSourceDate({ discardConfirmed = false, restoreSaved = true } 
   finally {
     if (restoreSaved) await resumeSavedMatch();
     await history;
+    await loadOpenInvoices().catch(showHistoryError);
     setBusy(false);
   }
-}
-function fileList(inputId, listId, emptyText) {
-  const files = [...$(inputId).files];
-  $(listId).textContent = files.length ? files.map(file => file.name).join('\n') : emptyText;
-  refreshControls();
 }
 function renderHistory() {
   const fragment = document.createDocumentFragment();
   for (const run of runs) {
     const button = element('button', undefined, 'run-button'); button.type = 'button'; button.disabled = busy;
     button.setAttribute('aria-pressed', String(current?.run.id === run.id));
-    const fileCreatedAt = run.fileCreatedAt || run.generatedAt;
-    button.append(element('strong', `파일 생성 ${formatTime(fileCreatedAt)}`), element('small', run.carrierName || '네이버'));
+    const fileCreatedAt = run.apiSubmittedAt || run.fileCreatedAt || run.generatedAt || run.createdAt;
+    const verb = run.apiSubmitted ? run.fileCreatedAt || run.generatedAt ? '송장 등록 · 파일 생성' : '송장 등록' : '파일 생성';
+    button.append(element('strong', verb + ' ' + formatTime(fileCreatedAt)), element('small', run.carrierName || '네이버'));
     if (run.sourceDate && run.sourceDate !== workDate(fileCreatedAt)) button.append(element('small', `작업일 ${run.sourceDate}`));
     for (const file of run.files || []) button.append(element('small', `파일: ${file.name}`));
     button.addEventListener('click', () => {
@@ -364,12 +476,23 @@ function renderHistory() {
     fragment.append(button);
   }
   $('run-list').replaceChildren(fragment);
-  $('history-message').textContent = runs.length ? `${showRecentHistory ? '최근' : selectedSourceDate} 생성 파일 ${count(runs.length)}개 내역` : `${showRecentHistory ? '최근' : selectedSourceDate} 송장 파일 생성 내역이 없습니다.`;
+  if (salesAccounts.length) {
+    $('history-title').textContent = '송장 처리 내역';
+    $('history-message').textContent = (showRecentHistory ? '최근' : selectedSourceDate) + ' 등록·파일 생성 ' + count(runs.length) + '건';
+  } else $('history-message').textContent = runs.length ? `${showRecentHistory ? '최근' : selectedSourceDate} 생성 파일 ${count(runs.length)}개 내역` : `${showRecentHistory ? '최근' : selectedSourceDate} 송장 파일 생성 내역이 없습니다.`;
 }
-async function loadHistory() {
+async function loadHistory({ includeOpen = true } = {}) {
   const query = new URLSearchParams({ view: 'cards' });
   if (!showRecentHistory) query.set('date', selectedSourceDate);
   const data = await api(`/api/invoices?${query}`); runs = data.runs || []; renderHistory();
+  if (includeOpen) await loadOpenInvoices();
+}
+async function loadOpenInvoices() {
+  // 열린 작업에 이미 이월 상자가 포함되면 별도 미완료 버튼과 집계가 필요 없다.
+  openInvoices = null;
+  if (!salesAccounts.length || current && dispatchGroup?.units.length) return;
+  openInvoices = await api('/api/invoice-groups');
+  refreshControls();
 }
 function saveItemDraft(item, fields) {
   const key = String(item.id), next = { ...draftItem(item), ...fields };
@@ -443,11 +566,11 @@ async function resolveAddressReview(review, decision) {
   try {
     const next = await api(`/api/invoices/${id}/address-reviews`, invoiceActionOptions({ key: review.key, expectedVersion, decision }));
     if (decision === 'hold') heldAddressReviews.add(review.key);
-    showRun(next, { keepAddressReviewDrafts: true });
+    await showRun(next, { keepAddressReviewDrafts: true });
     addressReviewFeedback(`${review.trackingNumber} 송장을 ${decision === 'hold' ? '보류했습니다.' : '연결했습니다.'}`);
   } catch (error) {
     if (error.status === 409) {
-      try { showRun(await api(`/api/invoices/${id}`), { keepAddressReviewDrafts: true }); }
+      try { await showRun(await api(`/api/invoices/${id}`), { keepAddressReviewDrafts: true }); }
       catch (refreshError) { addressReviewFeedback(`${error.message} 결과를 갱신하지 못했습니다. ${refreshError.message}`, true); return; }
     }
     addressReviewFeedback(error.message, true);
@@ -789,10 +912,51 @@ function displayedOrders() {
     }
     rows.splice(position, 0, { ...order, nonNaverDispatch: true });
   }
-  return rows;
+  if (!dispatchGroup?.units.length) return rows;
+  // 송장 행은 네이버 상품 항목 또는 출고 상자 ID로만 매칭한다. 다른 판매처의 같은 주문번호와 혼동하지 않는다.
+  const matched = rows.map(order => {
+    const boxIds = new Set([order.source?.dispatchBoxId, ...(order.dispatchBoxes || []).map(box => box.id)]);
+    const units = dispatchGroup.units.filter(unit => !unit.carriedOver && (unit.invoiceItemId != null
+      ? order.itemIds.includes(unit.invoiceItemId)
+      : order.nonNaverDispatch && unit.boxIds.some(id => boxIds.has(id))));
+    return { ...order, units };
+  });
+  const shown = new Set(matched.flatMap(order => order.units.map(unit => unit.id)));
+  for (const unit of dispatchGroup.units) if (!shown.has(unit.id)) {
+    matched.push({ units: [unit], nonNaverDispatch: true, itemIds: [], productOrderIds: [unit.productOrderId || unit.orderId],
+      sourceType: 'registered_dispatch', source: { dispatchBoxId: unit.boxIds[0], batchCreatedAt: unit.registeredAt || current.run.createdAt },
+      internalId: unit.dispatchNumber, channels: [unit.provider], recipient: unit.recipient, cleanedName: unit.productName,
+      trackingNumbers: unit.trackingNumber ? [unit.trackingNumber] : [], state: unit.trackingNumber ? 'ready' : 'hold', issues: [] });
+  }
+  return matched;
 }
 function hasLinkedTracking(order) {
   return order.state === 'ready' && order.trackingNumbers.length > 0;
+}
+function needsChannelReview(unit) {
+  return !['unchecked', 'registered', 'unregistered'].includes(unit.state) ||
+    (unit.state === 'unregistered' && dispatchGroup.lastSubmission?.results.some(entry => entry.unitId === unit.id && ['failed', 'excluded'].includes(entry.state)));
+}
+function appendChannelStatus(cell, review, order) {
+  for (const unit of order.units || []) {
+    const latest = dispatchGroup.lastSubmission?.results.find(entry => entry.unitId === unit.id);
+    const entry = element('div', undefined, 'channel-unit');
+    if (order.units.length > 1) entry.append(element('small', unit.productOrderId || unit.orderId));
+    if (order.nonNaverDispatch || unit.state === 'pending') {
+      const tone = { registered: 'registered', cancelled: 'is-canceled', returned: 'is-returned' }[unit.state] || (needsChannelReview(unit) ? 'conflict' : '');
+      entry.append(element('span', channelStates[unit.state] || '확인 필요', 'registration-badge ' + tone));
+    }
+    const issue = needsChannelReview(unit);
+    if (unit.excelIssue) review.append(element('small', unit.excelIssue, 'match-reason'));
+    else if (issue && unit.reason) review.append(element('small', unit.reason, 'match-reason'));
+    else if (unit.reason && !selectableUnit(unit) && unit.state === 'unregistered') entry.append(element('small', unit.reason));
+    if (latest) {
+      const result = ['최근 전송', submissionStates[latest.state], latest.reason !== unit.reason && latest.reason].filter(Boolean);
+      (issue ? review : entry).append(element('small', result.join(' · '), issue ? 'match-reason' : ''));
+    }
+    if (unit.unpacked) review.append(element('small', '미포장', 'dispatch-caution'));
+    cell.append(entry);
+  }
 }
 function renderItems() {
   exportChecks.clear();
@@ -808,12 +972,13 @@ function renderItems() {
     const readonly = readOnlyOrder(order);
     const orderCases = orderReviews.get(order);
     const statuses = filter === 'include' ? orderReviewStatuses(order, linked) : [];
-    const matches = filter === 'all' || (filter === 'attention' ? Boolean(matchClass(order.state)) || (!readonly && (orderCases.some(review => !resolvedReviews.has(review.key))
+    const matches = filter === 'all' || (filter === 'attention' ? order.units?.some(needsChannelReview) || Boolean(matchClass(order.state)) || (!readonly && (orderCases.some(review => !resolvedReviews.has(review.key))
       || linked.some(item => draftItem(item).decision === 'hold' || ['conflict', 'failed'].includes(registrationPrecheck(item)))))
-      : filter === 'registered' ? ['complete', 'external_registered'].includes(order.state) : filter === 'include'
+      : filter === 'registered' ? order.units?.some(unit => unit.state === 'registered') || ['complete', 'external_registered'].includes(order.state) : filter === 'include'
         ? statuses.length ? statuses.some(status => status.tone === 'is-linked') : hasLinkedTracking(order)
       : readonly ? order.state === ({hold:'hold',exclude:'excluded'}[filter] || filter) : linked.some(item => draftItem(item).decision === filter));
     return matches && (!query || [order.recipient, order.phone, order.cleanedName, order.originalName, order.optionName, order.orderId, order.internalId,
+      ...(order.units || []).flatMap(unit => [unit.label, unit.orderId, unit.productOrderId, unit.dispatchNumber, unit.trackingNumber]),
       ...order.trackingNumbers, ...(order.productOrderIds || []), ...orderCases.map(review => review.trackingNumber), ...linked.map(item => item.productOrderId)]
       .join(' ').toLocaleLowerCase().includes(query));
   });
@@ -829,10 +994,18 @@ function renderItems() {
     row.classList.toggle('is-excluded', order.state === 'excluded');
     row.classList.toggle('combined-order', linked.length > 1);
     const recipient = cell(); recipient.append(element('strong', order.recipient || '수취인 정보 없음')); if (order.phone) recipient.append(element('small', order.phone));
+    const prior = order.units?.find(u => u.carriedOver);
+    if (prior) {
+      const link = element('button', '이월 · 원래 작업 보기', 'text-button');
+      link.type = 'button';
+      link.addEventListener('click', () => { if (!busy && allowDiscard()) loadRun(prior.originRunId); });
+      recipient.append(link);
+    }
     for (const number of order.nonNaverDispatch ? order.productOrderIds || [] : linked.map(item => item.productOrderId)) recipient.append(element('small', number));
     if (!addressRow) appendExportChoice(recipient, order, linked);
     const product = cell(); product.append(element('strong', order.cleanedName || order.originalName || '상품명 미정리'));
-    product.append(element('small', orderChannels(order)));
+    const labels = [...new Set((order.units || []).map(unit => unit.label))];
+    product.append(element('small', labels.join(' · ') || orderChannels(order)));
     if (['naver_only', 'saved_product'].includes(order.sourceType) && order.optionName && order.optionName !== order.cleanedName) product.append(element('small', `선택 옵션: ${order.optionName}`));
     const location = sourceLocation(order.source);
     const sources = [...new Set(linked.map(sourceDescription))].filter(Boolean);
@@ -857,10 +1030,16 @@ function renderItems() {
       button.setAttribute('aria-label', `${manual.recipient || order.recipient} 실제 송장 확인`);
       button.addEventListener('click', () => openManualTracking(manual)); tracking.append(button);
     }
-    appendDownloadTime(tracking, linked);
+    appendDownloadTime(tracking, order.nonNaverDispatch ? order.units || [] : linked);
     const history = shipmentHistory(linked, order.courierRows); if (history) tracking.append(history);
     const review = cell();
     const statuses = orderReviewStatuses(order, linked);
+    if (order.nonNaverDispatch) for (const unit of order.units || []) {
+      if (unit.state === 'registered' || needsChannelReview(unit)) {
+        const tone = { registered: 'is-registered', cancelled: 'is-canceled', returned: 'is-returned' }[unit.state] || 'needs-review';
+        statuses.push({ label: channelStates[unit.state] || '확인 필요', tone, item: unit });
+      }
+    }
     const tone = statuses[0]?.tone;
     if (tone && statuses.every(status => status.tone === tone)) row.classList.add(tone);
     for (const { label, tone, item } of statuses) {
@@ -902,7 +1081,9 @@ function renderItems() {
       appendWarnings(review, active, Boolean(manual));
     }
     const registration = cell();
-    if (order.nonNaverDispatch) registration.append(element('small', '—'));
+    if (order.nonNaverDispatch) {
+      if (!order.units?.length) registration.append(element('small', '—'));
+    }
     else if (readonly && (order.latestStatus?.readonly || !linked.length)) {
       const state = order.latestStatus?.registrationState || 'unchecked', complete = ['complete','external_registered'].includes(order.state);
       const products = (order.latestStatus?.products || []).filter(product => product.naverRegistration);
@@ -924,6 +1105,7 @@ function renderItems() {
       for (const item of linked) appendItemRegistration(registration, item, linked.length > 1);
       if (!linked.length) registration.append(element('small', order.state === 'not_matched' ? '매칭 전' : '등록 대상 미연결'));
     }
+    appendChannelStatus(registration, review, order);
     if (addressRow) {
       row.classList.add('invoice-address-order', 'needs-review');
       const wideCell = element('td'), content = element('div', undefined, 'invoice-address-order-content'); wideCell.colSpan = 5;
@@ -1024,13 +1206,63 @@ function onlyKnownNonNaverBoxes(data) {
     });
 }
 
-function showRun(data, { keepAddressReviewDrafts = false } = {}) {
+function renderChannelSummary(connected, missing, complete) {
+  const units = dispatchGroup?.units || [], active = units.length > 0;
+  $('registration-section').hidden = !active && $('naver-result-section').hidden;
+  $('registration-title').textContent = active ? '판매채널 송장 등록 상태' : '네이버 송장 등록 상태';
+  $('registration-tip').textContent = active ? '등록 상태 확인 후 표시된 미등록 건만 선택할 수 있습니다.' : '등록용 엑셀에는 네이버 미등록으로 확인된 주문만 들어갑니다.';
+  $('invoice-metrics').setAttribute('aria-label', active ? '판매채널 등록 집계' : '네이버 상품주문 집계');
+  $('total-label').textContent = active ? '판매채널 등록 대상' : '네이버 상품주문';
+  $('ready-label').textContent = active ? '송장 연결' : '확인한 주문과 연결';
+  $('attention-label').textContent = active ? '확인 필요' : '자료 없는 상품주문';
+  if (!active) return;
+  const separate = separateNaverCheck(current);
+  $('total-count').textContent = count(units.length + (separate ? current.items.length : 0));
+  $('ready-count').textContent = count(units.filter(unit => unit.trackingNumber).length + (separate ? connected : 0));
+  $('attention-count').textContent = count(units.filter(needsChannelReview).length + (separate ? missing : 0));
+  $('registered-count').textContent = count(units.filter(unit => unit.state === 'registered').length + (separate ? complete : 0));
+  $('naver-result-note').hidden = true;
+  const totals = salesAccounts.map(account => {
+    const total = units.filter(unit => unit.accountId === account.id).length;
+    return total ? account.label + ' ' + count(total) + '건' : '';
+  }).filter(Boolean);
+  if (separate) totals.unshift('네이버 ' + count(current.items.length) + '건');
+  const prior = units.filter(u => u.carriedOver);
+  if (prior.length) totals.push('이월 ' + count(prior.length) + '건 포함 · 상차한 건만 체크하세요');
+  $('match-date-summary').textContent = totals.join(' · ');
+  const states = Object.entries(channelStates).map(([state, label]) => {
+    const total = units.filter(unit => unit.state === state).length;
+    return total ? label + ' ' + count(total) : '';
+  }).filter(Boolean).join(' · ');
+  const result = $('registration-result');
+  result.textContent = separate ? '네이버 · ' + result.textContent + '\n' + [...new Set(units.map(unit => unit.label))].join(' · ') + ' · ' + states : states;
+  if (!separate && !current.run.statusCheckedAt) $('last-check').textContent = '';
+}
+async function showRun(data, { keepAddressReviewDrafts = false, group } = {}) {
   data.rematchRequired ??= !data.run.matchingVersion;
-  if (current?.run.id !== data.run.id) { heldAddressReviews.clear(); omittedExports.clear(); }
+  const previous = current?.run.id === data.run.id ? dispatchGroup : null;
+  dispatchGroup = null;
+  $('channel-error').hidden = true;
+  if (salesAccounts.length && !data.scopeRequired && !data.rematchRequired) {
+    try { dispatchGroup = group || await api('/api/invoice-groups/' + data.run.id + '?includeCarryover=true'); }
+    catch (error) {
+      $('channel-error').hidden = false;
+      $('channel-error').textContent = '판매채널 송장 등록 정보를 다시 불러와 주세요. ' + error.message;
+    }
+  }
+  if (current?.run.id !== data.run.id) {
+    heldAddressReviews.clear(); omittedExports.clear();
+  }
+  // 다른 작업에서 넘어온 상자는 사용자가 상차를 확인한 뒤에만 선택한다.
+  for (const unit of dispatchGroup?.units || []) if (unit.carriedOver &&
+      !previous?.units.some(u => u.carriedOver && u.id === unit.id && u.trackingNumber === unit.trackingNumber && selectableUnit(u))) {
+    omittedExports.add(unitKey(unit));
+  }
   if (keepAddressReviewDrafts) rebaseAddressReviewDrafts(data);
   else { itemChanges.clear(); issueChanges.clear(); trackingChanges.clear(); addressReviewFeedback(''); }
   current = data; $('upload-section').hidden = false; $('preview-section').hidden = true; $('run-section').hidden = false;
-  $('naver-result-section').hidden = onlyKnownNonNaverBoxes(data);
+  $('naver-result-section').hidden = !channelFileTargets().length &&
+    (onlyKnownNonNaverBoxes(data) || Boolean(dispatchGroup?.units.length && !data.items.length && !data.run.fileCreatedAt));
   $('naver-result-note').hidden = !$('naver-result-section').hidden;
   $('saved-naver-password').value = '';
   renderPreview();
@@ -1045,23 +1277,28 @@ function showRun(data, { keepAddressReviewDrafts = false } = {}) {
     ? '이전 매칭 결과입니다. 저장 원본으로 다시 매칭할 수 있습니다.'
     : data.scopeRequired ? '이전 결과는 매칭 범위가 없어 사용할 수 없습니다. 왼쪽 날짜를 선택한 뒤 파일을 다시 매칭해 주세요.'
     : unavailable ? '현재 실행 중인 system0 서버가 이전 버전입니다. 서버를 재시작한 뒤 새 송장 처리를 시작해 주세요.'
-    : '이전 방식으로 매칭한 내역입니다. 다른 날짜의 주문까지 찾으려면 같은 ①·③ 파일을 다시 선택해 매칭하세요. 기존 검토·파일 생성 내역은 보존됩니다.';
+    : '이전 방식으로 매칭한 내역입니다. 출고 등록된 주문은 로젠 출력완료 파일로 다시 매칭할 수 있습니다.';
   $('run-title').textContent = '송장 매칭 결과';
   const fileSummary = (data.files || []).map(file => `${file.kind === 'naver' ? '①' : '③'} ${file.name}`).join(' · ');
-  $('run-description').textContent = `${formatTime(data.run.createdAt)} · 네이버 스마트스토어 · ${data.run.carrierName || ''}\n${fileSummary || '선택한 확인한 주문 작업 기준으로 연결한 결과입니다.'}${data.run.generatedAt ? `\n파일 생성: ${formatTime(data.run.generatedAt)} · 네이버 등록 상태는 별도로 확인합니다.` : ''}`;
+  const providers = [...new Set(dispatchGroup?.units.map(unit => unit.label))];
+  if (!providers.length || separateNaverCheck(data)) providers.unshift('네이버 스마트스토어');
+  $('run-description').textContent = `${formatTime(data.run.createdAt)} · ${providers.join(' · ')} · ${data.run.carrierName || ''}\n${fileSummary || '선택한 확인한 주문 작업 기준으로 연결한 결과입니다.'}${data.run.generatedAt ? `\n파일 생성: ${formatTime(data.run.generatedAt)} · 네이버 등록 상태는 별도로 확인합니다.` : ''}`;
   const currentSummary = data.currentSummary || data.summary;
-  $('total-count').textContent = count(data.items.length); $('ready-count').textContent = count(currentSummary.connected ?? data.items.filter(item => item.sourceRows?.length).length);
+  const connected = currentSummary.connected ?? data.items.filter(item => item.sourceRows?.length).length;
+  $('total-count').textContent = count(data.items.length); $('ready-count').textContent = count(connected);
   const sameDate = data.summary.selectedDate ?? data.items.filter(item => item.sourceDate === selectedSourceDate).length;
   const otherDate = data.summary.otherDate ?? data.items.filter(item => item.sourceDate && item.sourceDate !== selectedSourceDate).length;
   const unknownDate = data.summary.unknownDate ?? data.items.filter(item => !item.sourceDate).length;
   $('match-date-summary').textContent = `선택한 날짜 ${count(sameDate)}건 + 다른 날짜 ${count(otherDate)}건${unknownDate ? ` + 원본 날짜 확인 필요 ${count(unknownDate)}건` : ''} = 이번 처리 대상 ${count(data.items.length)}건`;
   const missing = currentSummary.missingSaved ?? data.items.filter(item => !item.sourceRows?.length).length;
-  $('attention-count').textContent = count(missing); $('registered-count').textContent = count(data.currentSummary?.complete ?? data.items.filter(item => item.registrationState === 'complete' && item.statusFresh).length);
+  const complete = data.currentSummary?.complete ?? data.items.filter(item => item.registrationState === 'complete' && item.statusFresh).length;
+  $('attention-count').textContent = count(missing); $('registered-count').textContent = count(complete);
   $('naver-missing-note').hidden = !missing;
   $('naver-missing-note').textContent = `이번 네이버 주문 중 ${count(missing)}건에 대응하는 저장 주문 자료가 없습니다. 아래 첫 그룹에서 송장 누락 여부를 확인하세요. 보류·제외된 상품주문은 엑셀에 포함하지 않습니다.`;
   const checkedAt = (data.currentOrders || []).map(order => order.latestStatus?.checkedAt).filter(Boolean).sort().at(-1) || data.run.statusCheckedAt;
-  $('last-check').textContent = checkedAt ? `마지막 등록 조회: ${formatTime(checkedAt)}` : '아직 네이버 등록 상태를 조회하지 않았습니다.';
+  $('last-check').textContent = checkedAt ? `마지막 등록 조회: ${formatTime(checkedAt)}` : dispatchGroup?.units.length ? '' : '아직 네이버 등록 상태를 조회하지 않았습니다.';
   renderRegistrationResult();
+  renderChannelSummary(connected, missing, complete);
   renderIssues(); if (unavailable) $('issues-section').hidden = true; renderItems(); renderHistory(); refreshControls();
   loadArchivedFiles(data.run);
 }
@@ -1072,7 +1309,7 @@ async function loadRun(id, { preserveDate = false } = {}) {
     if (failedRegistrationRunId === data.run.id) failedRegistrationRunId = null;
     const date = preserveDate ? selectedSourceDate : data.run.sourceDate || workDate(data.batches?.[0]?.createdAt || data.run.createdAt);
     if (!previewReady || date !== selectedSourceDate) { $('source-date').value = date; await loadSourceDate({ discardConfirmed: true, restoreSaved: false }); setBusy(true); }
-    showRun(data); message('');
+    await showRun(data); message('');
   }
   catch (error) { message(error.message, true); }
   finally { setBusy(false); }
@@ -1081,17 +1318,12 @@ async function importFiles(event) {
   event.preventDefault(); if (busy || !$('import-form').reportValidity()) return;
   if (!previewReady) { message('날짜별 주문 조회가 끝난 뒤 매칭해 주세요.', true); return; }
   const form = new FormData($('import-form')); form.set('sourceDate', selectedSourceDate);
-  const hasNaverFiles = Boolean($('naver-files').files.length);
-  if (!hasNaverFiles) {
-    form.delete('naverFiles'); form.delete('naverPassword');
-    form.set('deliveryCompanyCode', $('carrier').value);
-  }
-  setBusy(true); message(hasNaverFiles ? '송장과 주문을 매칭하고 있습니다.'
-    : '로젠 파일과 저장된 출고 상자를 매칭하고 있습니다.');
+  form.set('deliveryCompanyCode', 'KGB');
+  setBusy(true); message('송장 매칭 중…');
   try {
     const data = await api('/api/invoices/import', { method: 'POST', body: form });
-    showRun(data); $('naver-password').value = '';
-    message('매칭 결과와 경고를 확인한 뒤 엑셀을 다운로드하세요.');
+    await showRun(data);
+    message('');
     await loadHistory();
   }
   catch (error) { message(error.message, true); }
@@ -1106,7 +1338,7 @@ async function rematchSavedFiles(event) {
   setBusy(true); message('저장 원본으로 송장을 다시 매칭하고 있습니다.');
   try {
     const next = await api(`/api/invoices/${runId}/rematch`, invoiceActionOptions(naverPassword ? { naverPassword } : {}));
-    showRun(next); message(next.run.id === runId ? '저장 원본의 매칭 결과가 기존 작업과 같습니다.' : '저장 원본으로 다시 매칭했습니다.');
+    await showRun(next); message(next.run.id === runId ? '저장 원본의 매칭 결과가 기존 작업과 같습니다.' : '저장 원본으로 다시 매칭했습니다.');
     await loadHistory();
   } catch (error) { message(error.message, true); }
   finally { setBusy(false); }
@@ -1143,10 +1375,10 @@ async function saveReview() {
         body: JSON.stringify({ ...body, expectedVersion: next.viewVersion }) });
     }
     reviewSaved = true;
-    showRun(next); message('검토 내용을 저장했습니다.'); await loadHistory();
+    await showRun(next); message('검토 내용을 저장했습니다.'); await loadHistory();
   } catch (error) {
     if (trackingSaved && !reviewSaved && (body.changes.length || body.issueResolutions.length)) {
-      showRun(next);
+      await showRun(next);
       for (const change of body.changes) itemChanges.set(String(change.id), change);
       for (const issue of resolutions) if (next.issues.some(value => value.key === issue.key)) issueChanges.set(issue.key, issue);
       renderItems(); renderIssues(); refreshControls();
@@ -1167,23 +1399,31 @@ async function replaceCurrentTracking() {
   try {
     const next = await api(`/api/invoices/${current.run.id}/tracking`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ expectedVersion: current.viewVersion, choices }) });
-    showRun(next);
+    await showRun(next);
     message(`송장을 교체했습니다.${next.trackingReview.pendingCount ? ` 선택 남음 ${count(next.trackingReview.pendingCount)}건` : ''}`);
     await loadHistory();
   } catch (error) { message(error.message, true); }
   finally { setBusy(false); }
 }
-async function downloadRegistrationExcel() {
-  if (busy || isDirty() || !canExportRegistration()) return;
-  const productOrderIds = selectedExportIds();
-  if (!productOrderIds.length) return;
+async function downloadRegistrationExcel(target) {
+  if (busy || isDirty() || !current || failedRegistrationRunId === current.run.id) return;
+  const account = channelFileTargets().find(a => a.id === target.id);
+  if (!account && target.provider !== 'naver') return;
+  const label = target.label;
+  const productOrderIds = account ? [] : selectedExportIds(target.id);
+  const unitIds = account ? selectedFileUnits(account.id).map(u => u.id) : [];
+  if (account ? !unitIds.length : !canExportRegistration() || !productOrderIds.length) return;
   let downloadStarted = false;
-  setBusy(true); message('네이버 등록용 엑셀을 만들고 있습니다.');
+  setBusy(true); message(label + ' 등록용 엑셀을 만들고 있습니다.');
   try {
     const base = `/api/invoices/${current.run.id}`, expectedVersion = current.viewVersion;
     const options = { cache: 'no-store', signal: AbortSignal.timeout(60000) };
     let response;
-    if (productOrderIds.length === current.fileActions.pendingCount) {
+    if (account) {
+      response = await fetch('/api/invoice-groups/' + current.run.id + '/registration-file', {
+        ...options, ...invoiceActionOptions({ accountId: account.id, unitIds, version: dispatchGroup.version }),
+      });
+    } else if (productOrderIds.length === current.fileActions.pendingCount) {
       response = await fetch(base + '/file', { ...options, ...invoiceActionOptions({ mode: 'export', expectedVersion }) });
     } else {
       const result = await api(base + '/additional-files', invoiceActionOptions({ mode: 'pending', expectedVersion, productOrderIds }));
@@ -1193,10 +1433,10 @@ async function downloadRegistrationExcel() {
     if (!response.ok) throw invoiceApiError(await response.json(), '엑셀을 만들지 못했습니다.');
     const blob = await response.blob(), url = URL.createObjectURL(blob), link = element('a');
     const disposition = response.headers.get('content-disposition') || '', match = disposition.match(/filename\*=UTF-8''([^;]+)/i);
-    link.href = url; link.download = match ? decodeURIComponent(match[1]) : `네이버_송장등록_${workDate(current.run.createdAt)}.xlsx`;
+    link.href = url; link.download = match ? decodeURIComponent(match[1]) : `${label}_송장등록_${workDate(current.run.createdAt)}.xlsx`;
     document.body.append(link); link.click(); link.remove(); setTimeout(() => URL.revokeObjectURL(url), 60000);
-    downloadStarted = true; showRun(await api(`/api/invoices/${current.run.id}`)); showRecentHistory = true; await loadHistory();
-    message('네이버 등록용 엑셀을 만들었습니다.');
+    downloadStarted = true; await showRun(await api(`/api/invoices/${current.run.id}`)); showRecentHistory = true; await loadHistory();
+    message(label + ' 등록용 엑셀을 만들었습니다.');
   } catch (error) { message(downloadStarted ? `엑셀 다운로드 요청은 완료했지만 생성 내역을 갱신하지 못했습니다. 왼쪽 새로고침으로 확인해 주세요.\n${error.message}` : error.message, true); }
   finally { setBusy(false); }
 }
@@ -1230,7 +1470,7 @@ function invoiceActionDialog({ title, fields, path, getBody, preview, applyLabel
       const body = reviewed || { expectedVersion, ...getBody() };
       const result = await api(`/api/invoices/${runId}/${path}`, invoiceActionOptions({ ...body, validateOnly: !reviewed }));
       if (reviewed) {
-        dialog.close(); applied(result); return;
+        dialog.close(); await applied(result); return;
       }
       const { content, canApply } = preview(result);
       reviewed = { ...body, expectedVersion: result.viewVersion };
@@ -1297,8 +1537,8 @@ function openManualTracking(group) {
         content.append(element('li', `${productActionLabel(confirmed)}\n${confirmed.previousTrackingNumber || '미확정'} → ${confirmed.trackingNumber} · ${manualModes[confirmed.mode]}${extras ? `\n추가 상자 ${extras}` : ''}${unused ? `\n미사용 ${unused}` : ''}`));
       }
       return { content, canApply: result.changed > 0 };
-    }, applyLabel: '실제 송장 확정', applied(result) {
-      showRun(result); message(`상품주문 ${count(result.changed)}건의 실제 송장을 확정했습니다.`);
+    }, applyLabel: '실제 송장 확정', async applied(result) {
+      await showRun(result); message(`상품주문 ${count(result.changed)}건의 실제 송장을 확정했습니다.`);
     },
   });
 }
@@ -1312,9 +1552,17 @@ let archivedFilesRequest = 0;
 async function loadArchivedFiles(run, open = false) {
   const request = ++archivedFilesRequest, history = $('invoice-file-history'), list = $('invoice-file-list');
   const runId = run.id;
-  list.replaceChildren(); history.hidden = !run.savedFileAvailable;
+  const channelFiles = dispatchGroup?.registrationFiles || [];
+  list.replaceChildren(); history.hidden = !run.savedFileAvailable && !channelFiles.length;
+  for (const file of channelFiles) {
+    const label = salesAccounts.find(a => a.id === file.accountId)?.label || file.accountId;
+    const row = element('li'), link = element('a', `${formatTime(file.createdAt)} · ${label} 등록용 · ${count(file.count)}건`);
+    link.href = `/api/invoice-groups/${runId}/registration-files/${file.id}`;
+    link.download = file.filename;
+    row.append(link); list.append(row);
+  }
   if (run.savedFileAvailable) {
-    const row = element('li'), link = element('a', `${formatTime(run.generatedAt)} · 기존 보관본`);
+    const row = element('li'), link = element('a', `${formatTime(run.generatedAt)} · 네이버 기존 보관본`);
     link.href = `/api/invoices/${runId}/download`;
     row.append(link); list.append(row);
   }
@@ -1323,11 +1571,11 @@ async function loadArchivedFiles(run, open = false) {
     if (request !== archivedFilesRequest || current?.run.id !== runId) return;
     for (const file of files) {
       const row = element('li');
-      row.append(additionalFileLink(runId, file, `${formatTime(file.createdAt)} · ${file.mode === 'all' ? '전체 확인용' : '등록용 추가본'} · ${count(file.productOrderIds.length)}건`));
+      row.append(additionalFileLink(runId, file, `${formatTime(file.createdAt)} · 네이버 ${file.mode === 'all' ? '전체 확인용' : '등록용 추가본'} · ${count(file.productOrderIds.length)}건`));
       list.append(row);
     }
-    history.hidden = !run.savedFileAvailable && !files.length;
-    current.run.fileCreatedAt = files.at(-1)?.createdAt || current.run.generatedAt;
+    history.hidden = !run.savedFileAvailable && !files.length && !channelFiles.length;
+    current.run.fileCreatedAt = [files[0]?.createdAt, channelFiles[0]?.createdAt, current.run.generatedAt].filter(Boolean).sort().at(-1);
     refreshControls();
     if (open) history.open = true;
   } catch { /* 보관 파일 목록 조회 오류는 송장 작업을 막지 않습니다. */ }
@@ -1391,21 +1639,132 @@ function appendDateCheckSummary(result) {
   status.textContent = [status.textContent, ...lines].filter(Boolean).join('\n');
   if (hasReview) status.classList.add('is-error');
 }
+function showDispatchPreview(preview, { included, hidden }) {
+  const dialog = $('dispatch-dialog'), submit = $('dispatch-submit'), scope = $('dispatch-scope');
+  const valid = Boolean(preview.approvalId && included.length && preview.summary.length);
+  scope.replaceChildren();
+  for (const row of preview.summary) {
+    scope.append(element('p', row.label + ' · 주문 ' + count(row.orders) + '건 · 송장 등록 ' + count(row.units)
+      + '건 · ' + count(row.boxes) + '상자'));
+    if (row.unpacked) scope.append(element('p', '미포장 ' + count(row.unpacked) + '상자도 등록됩니다.', 'dispatch-caution'));
+  }
+  if (hidden.length) scope.append(element('p', '필터로 가려진 ' + count(hidden.length) + '건은 전송하지 않습니다.', 'dispatch-caution'));
+  if (preview.excluded.length) {
+    const details = element('details'), excluded = element('ul');
+    details.append(element('summary', '전송 제외 ' + count(preview.excluded.length) + '건과 사유'));
+    for (const entry of preview.excluded) {
+      const unit = dispatchGroup.units.find(item => item.id === entry.id);
+      if (unit) excluded.append(element('li', [unit.label, unit.recipient, unit.productOrderId || unit.orderId, entry.reason].join(' · ')));
+    }
+    details.append(excluded);
+    scope.append(details);
+  }
+  const list = element('ul');
+  for (const unit of included) {
+    const line = [unit.label, (unit.recipient || '') + '(' + (unit.productOrderId || unit.orderId) + ')',
+      unit.productName, unit.quantity && count(unit.quantity) + '개', unit.dispatchNumber, unit.trackingNumber,
+      unit.carriedOver && '이월', unit.unpacked && '미포장'].filter(Boolean).join(' · ');
+    list.append(element('li', line));
+  }
+  scope.append(list);
+  if (valid) scope.append(element('strong', '실제 판매채널에 등록합니다. 승인 기한 ' + formatTime(preview.expiresAt)));
+  else scope.append(element('strong', '등록할 수 있는 송장이 없습니다.'));
+  submit.hidden = !valid;
+  submit.textContent = count(included.length) + '건 등록 실행';
+  submit.onclick = () => {
+    if (busy || !valid || !dialog.open) return;
+    dialog.close();
+    submit.onclick = null;
+    runDispatch({ approvalId: preview.approvalId, requestId: crypto.randomUUID(), confirmed: true });
+  };
+  dialog.showModal();
+}
+async function previewDispatch(account) {
+  if (busy || isDirty() || !dispatchGroup || !account.canDispatch || failedRegistrationRunId === current.run.id) return;
+  const scope = dispatchScope(account.id);
+  if (!scope.included.length) return;
+  setBusy(true);
+  try {
+    const preview = await api('/api/invoice-groups/' + current.run.id + '/dispatch-preview',
+      invoiceActionOptions({ version: dispatchGroup.version, unitIds: scope.included.map(unit => unit.id) }));
+    showDispatchPreview(preview, scope);
+  } catch (error) {
+    $('channel-error').textContent = '송장 등록 미리보기 실패 · ' + error.message;
+    $('channel-error').hidden = false;
+  } finally { setBusy(false); }
+}
+async function runDispatch(body = {}) {
+  if (busy || isDirty() || !dispatchGroup) return;
+  const runId = current.run.id;
+  const feedback = $('channel-result-note');
+  setBusy(true);
+  $('channel-result').hidden = false;
+  feedback.textContent = body.confirmed ? '판매채널에 송장을 등록하고 있습니다.' : '미확정 송장의 등록 결과를 조회하고 있습니다.';
+  let errorText;
+  try {
+    if (body.confirmed) await api('/api/invoice-groups/' + runId + '/dispatch', invoiceActionOptions(body));
+    else {
+      const errors = [];
+      for (const submission of pendingSubmissions()) {
+        try { await api('/api/dispatch-submissions/' + submission.id + '/reconcile', invoiceActionOptions({})); }
+        catch (error) { errors.push(error.message); }
+      }
+      if (errors.length) throw new Error([...new Set(errors)].join(' · '));
+    }
+  } catch (error) {
+    errorText = error.message + ' · 다시 보내기 전에 등록 결과를 확인하세요.';
+    failedRegistrationRunId = runId;
+  }
+  try {
+    await showRun(await api('/api/invoices/' + runId));
+    await loadHistory().catch(error => { $('history-message').textContent = error.message; });
+  } catch (error) {
+    failedRegistrationRunId = runId;
+    errorText = '등록 결과를 새로고침하거나 등록 상태를 확인하세요. ' + error.message;
+  } finally {
+    setBusy(false);
+    if (errorText) {
+      $('channel-error').textContent = errorText;
+      $('channel-error').hidden = false;
+    }
+  }
+}
+function selectFailedDispatch() {
+  if (busy || isDirty() || !dispatchGroup?.lastSubmission) return;
+  const failed = new Set(dispatchGroup.lastSubmission.results.filter(entry => entry.state === 'failed').map(entry => entry.unitId));
+  $('search').value = '';
+  $('item-filter').value = 'all';
+  for (const unit of dispatchGroup.units) {
+    if (failed.has(unit.id) && dispatchEligible(unit)) omittedExports.delete(unitKey(unit));
+    else omittedExports.add(unitKey(unit));
+  }
+  renderItems();
+}
+
 async function checkRegistration() {
   if (busy || isDirty() || (!current && !dateCheckAvailable)) return;
   const runId = current?.run.id;
+  const multi = Boolean(runId && dispatchGroup?.units.length);
+  if (!multi && naverAccessDenied()) return;
   checkingRegistration = true;
-  $('registration-result').classList.remove('is-error'); $('registration-result').textContent = '네이버 등록 상태를 조회하고 있습니다…';
-  setBusy(true); message('네이버 등록 상태를 조회하고 있습니다.');
+  const progress = (multi ? '판매채널' : '네이버') + ' 등록 상태를 조회하고 있습니다.';
+  $('registration-result').classList.remove('is-error'); $('registration-result').textContent = progress;
+  setBusy(true); message(progress);
   try {
     if (runId) {
-      const result = await api(`/api/invoices/${runId}/check`, invoiceActionOptions({ includeCarryover: true }));
+      // 두 조회는 같은 송장 작업을 잠그므로 순서대로 실행한다.
+      const group = multi ? await api('/api/invoice-groups/' + runId + '/check', invoiceActionOptions({ includeCarryover: true })) : null;
+      const checkNaver = !multi || separateNaverCheck(current);
+      const result = checkNaver ? await api(`/api/invoices/${runId}/check`, invoiceActionOptions({ includeCarryover: true }))
+        : await api('/api/invoices/' + runId);
       failedRegistrationRunId = null;
-      showRun(result);
+      if (group?.priorChecked) { $('search').value = ''; $('item-filter').value = 'all'; }
+      await showRun(result, { group });
       appendDateCheckSummary(result.registrationCheck);
-      const failed = result.items.filter(item => registrationPrecheck(item) === 'failed').length;
-      message(failed ? `네이버 상품주문 ${count(failed)}건의 등록 상태를 확인하지 못했습니다. 해당 행을 확인해 주세요.`
-        : '네이버 등록 상태를 확인했습니다.', Boolean(failed));
+      const failed = (group?.units.filter(unit => ['unknown', 'failed'].includes(unit.state)).length || 0)
+        + (checkNaver ? result.items.filter(item => registrationPrecheck(item) === 'failed').length : 0);
+      message(failed ? `${multi ? '판매채널 주문' : '네이버 상품주문'} ${count(failed)}건의 등록 상태를 확인하지 못했습니다. 해당 행을 확인해 주세요.`
+        : (multi ? '판매채널' : '네이버') + ' 등록 상태를 확인했습니다.', Boolean(failed));
     } else {
       const result = await api('/api/invoices/check-date', invoiceActionOptions({ date: selectedSourceDate }));
       await loadPreview();
@@ -1417,7 +1776,7 @@ async function checkRegistration() {
   catch (error) {
     if (runId) {
       failedRegistrationRunId = runId;
-      if (error.view?.run?.id === runId) showRun(error.view);
+      if (error.view?.run?.id === runId) await showRun(error.view);
     }
     message(error.message, true);
     $('registration-result').textContent = `조회 실패: ${error.message}\n등록 상태를 확인하지 못했습니다. 다시 조회해 주세요.`;
@@ -1428,17 +1787,14 @@ async function checkRegistration() {
 }
 function newRun() {
   if (busy || !allowDiscard()) return;
+  dispatchGroup = null;
   current = null; itemChanges.clear(); issueChanges.clear(); trackingChanges.clear(); $('import-form').reset(); $('search').value = ''; $('item-filter').value = 'all';
-  $('naver-file-list').textContent = '선택한 파일이 없습니다. 여러 파일을 함께 올릴 수 있습니다.';
-  $('courier-file-list').textContent = '송장번호가 들어 있는 택배사 출력파일을 선택하세요.';
   $('saved-files').hidden = true; $('import-form').hidden = false;
   $('source-date').value = selectedSourceDate; $('upload-section').hidden = false; $('preview-section').hidden = false; $('run-section').hidden = true; message(''); renderHistory(); refreshControls(); loadSourceDate({ restoreSaved: false });
 }
 function replaceFiles() {
   if (busy) return;
-  $('import-form').reset(); $('carrier').value = current?.run.carrierCode || '';
-  $('naver-file-list').textContent = '선택한 파일이 없습니다. 여러 파일을 함께 올릴 수 있습니다.';
-  $('courier-file-list').textContent = '송장번호가 들어 있는 택배사 출력파일을 선택하세요.';
+  $('import-form').reset();
   $('import-form').hidden = false; refreshControls(); $('courier-files').focus();
 }
 function toggleHistory() {
@@ -1452,18 +1808,58 @@ function toggleHistory() {
   $('history-toggle').title = label;
   $('history-toggle').setAttribute('aria-expanded', String(!collapsed));
 }
+function initInvoiceFreeze() {
+  const toggle = $('invoice-freeze'), key = 'system0:invoice-freeze';
+  const page = document.body, layout = document.documentElement;
+  const nav = page.querySelector('.header'), heading = $('run-heading');
+  const table = $('invoice-results-table'), columns = table.tHead;
+  try { toggle.checked = localStorage.getItem(key) !== '0'; } catch { /* 기본 설정 유지 */ }
+
+  // 표의 가로 스크롤과 전체 선택을 그대로 쓰기 위해 기존 열 제목만 세로로 이동한다.
+  function alignColumns() {
+    if (!toggle.checked || $('run-section').hidden) return;
+    const bounds = table.getBoundingClientRect();
+    const offset = Math.min(heading.getBoundingClientRect().bottom - bounds.top, bounds.height - columns.offsetHeight);
+    columns.style.transform = offset > 0 ? `translateY(${offset}px)` : '';
+  }
+  function update() {
+    page.classList.toggle('invoice-frozen', toggle.checked);
+    if (!toggle.checked) { columns.style.transform = ''; return; }
+    const compact = window.innerWidth <= 760 || nav.offsetHeight + heading.offsetHeight + columns.offsetHeight > window.innerHeight - 200;
+    page.classList.toggle('invoice-compact', compact);
+    const top = compact ? 0 : nav.offsetHeight;
+    layout.style.setProperty('--invoice-nav-height', `${top}px`);
+    layout.style.setProperty('--invoice-frozen-height', `${top + heading.offsetHeight + columns.offsetHeight}px`);
+    alignColumns();
+  }
+  toggle.addEventListener('change', () => {
+    update();
+    try { localStorage.setItem(key, toggle.checked ? '1' : '0'); } catch { /* 현재 화면에서만 적용 */ }
+  });
+  const observer = new ResizeObserver(update);
+  for (const node of [nav, heading, table, columns, $('run-section')]) observer.observe(node);
+  window.addEventListener('resize', update);
+  window.addEventListener('scroll', alignColumns, { passive: true });
+  update();
+}
+window.addEventListener('DOMContentLoaded', initInvoiceFreeze);
+$('run-section').addEventListener('input', event => {
+  if (event.target.closest('#item-rows, #issues-list')) $('review-error').textContent = '';
+});
 $('import-form').addEventListener('submit', importFiles);
 $('rematch-saved-form').addEventListener('submit', rematchSavedFiles);
-$('naver-files').addEventListener('change', () => fileList('naver-files', 'naver-file-list', '선택한 파일이 없습니다. 여러 파일을 함께 올릴 수 있습니다.'));
-$('courier-files').addEventListener('change', () => fileList('courier-files', 'courier-file-list', '송장번호가 들어 있는 택배사 출력파일을 선택하세요.'));
-$('carrier').addEventListener('change', refreshControls);
+$('import-form').addEventListener('reset', () => { $('courier-file-list').textContent = ''; });
+$('courier-files').addEventListener('change', event => {
+  const files = [...event.target.files];
+  $('courier-file-list').textContent = files.length > 1 ? files.map(file => file.name).join('\n') : '';
+  refreshControls();
+});
 $('source-date').addEventListener('change', loadSourceDate);
 $('new-run').addEventListener('click', newRun);
 $('replace-files').addEventListener('click', replaceFiles);
 $('history-toggle').addEventListener('click', toggleHistory);
 $('save-button').addEventListener('click', saveReview);
 $('replace-tracking-button').addEventListener('click', replaceCurrentTracking);
-$('export-button').addEventListener('click', downloadRegistrationExcel);
 $('unpacked-boxes-button').addEventListener('click', openUnpackedBoxes);
 const unpackedHelp = $('unpacked-boxes-help');
 unpackedHelp.addEventListener('keydown', event => { if (event.key === 'Escape') unpackedHelp.dataset.dismissed = ''; });
@@ -1472,13 +1868,36 @@ for (const trigger of ['focus', 'pointerenter']) {
 }
 $('unpacked-boxes-close').addEventListener('click', () => $('unpacked-boxes-dialog').close());
 $('unpacked-boxes-dialog').addEventListener('cancel', event => { if (unpackedBoxWrites) event.preventDefault(); });
-$('export-select-all').addEventListener('change', event => {
-  setExportChecked(visibleExportItems().map(item => item.productOrderId), event.target.checked);
+$('unpacked-boxes-dialog').addEventListener('close', async event => {
+  if (!event.target.dataset.changed) return;
+  delete event.target.dataset.changed;
+  if (!current || busy) return;
+  setBusy(true);
+  try { await showRun(await api('/api/invoices/' + current.run.id)); }
+  catch (error) {
+    failedRegistrationRunId = current.run.id;
+    message('미포장 변경 후 결과 새로고침이 필요합니다. ' + error.message, true);
+  } finally { setBusy(false); }
 });
+$('export-select-all').addEventListener('change', event => {
+  setExportChecked([...exportChecks.values()].flat(), event.target.checked);
+});
+$('dispatch-clear-hidden').addEventListener('click', () => setExportChecked(dispatchScope().hidden.map(unitKey), false));
+$('dispatch-cancel').addEventListener('click', () => $('dispatch-dialog').close());
+$('dispatch-reconcile').addEventListener('click', () => runDispatch());
+$('dispatch-retry').addEventListener('click', selectFailedDispatch);
 $('full-export-button').addEventListener('click', openFullExport);
 $('invoice-action-close').addEventListener('click', () => $('invoice-action-dialog').close());
 $('invoice-action-dialog').addEventListener('cancel', event => { if (busy) event.preventDefault(); });
 $('check-button').addEventListener('click', checkRegistration);
+$('carryover-check').addEventListener('click', async () => {
+  if (busy || !openInvoices?.runId || !allowDiscard()) return;
+  const id = openInvoices.runId;
+  await loadRun(id);
+  if (current?.run.id !== id || !dispatchGroup?.units.length) return;
+  for (const unit of dispatchGroup.units) omittedExports.add(unitKey(unit));
+  await checkRegistration();
+});
 $('date-check-button').addEventListener('click', checkRegistration);
 $('refresh-run').addEventListener('click', () => { if (!busy && current && allowDiscard()) loadRun(current.run.id); });
 $('search').addEventListener('input', () => { if (current) renderItems(); });
@@ -1498,9 +1917,13 @@ async function start() {
   const params = new URLSearchParams(window.location.search);
   setBusy(true);
   try {
-    const data = await api('/api/invoices/meta');
-    for (const carrier of data.carriers || []) $('carrier').add(new Option(carrier.name, carrier.code));
-  } catch { message('택배사 목록을 가져오지 못했습니다. 화면을 새로고침해 주세요.', true); }
+    const config = await api('/api/sales-channels');
+    salesAccounts = config.accounts || [];
+    integratedNaver = config.integratedNaver || salesAccounts.some(account => account.provider === 'naver');
+    if (salesAccounts.length) $('invoice-method').textContent = '판매채널 송장 등록 · 등록용 엑셀';
+  } catch {
+    $('invoice-method').textContent = '판매채널 설정 조회 실패 · 네이버 엑셀';
+  }
   setBusy(false);
   const requestedRun = params.get('run');
   if (requestedRun && /^[1-9]\d*$/.test(requestedRun) && Number.isSafeInteger(Number(requestedRun))) {
@@ -1514,4 +1937,4 @@ async function start() {
     await loadSourceDate();
   }
 }
-start();
+start().finally(() => { $('invoice-loading').hidden = true; });

@@ -53,12 +53,12 @@ test('네이버 미등록 30건에서 25건을 두 번 받고, 새로고침 후 
   const row = id => page.locator('#item-rows tr').filter({ hasText: id });
   const download = async expected => {
     const downloading = page.waitForEvent('download');
-    await page.locator('#export-button').click();
+    await page.locator('.registration-file').click();
     const chunks = [];
     for await (const chunk of await (await downloading).createReadStream()) chunks.push(chunk);
     const rows = workbookRows(Buffer.concat(chunks)).slice(1);
     assert.deepEqual(rows.map(r => [r[0], r[3]]), expected);
-    await page.locator('#export-button:enabled').waitFor();
+    await page.locator('.registration-file:enabled').waitFor();
   };
 
   await page.locator('#check-button').click();
@@ -85,7 +85,7 @@ test('네이버 미등록 30건에서 25건을 두 번 받고, 새로고침 후 
   for (const [id] of later) assert.equal(await row(id).locator('.invoice-download-time').count(), 0);
   await all.uncheck();
   assert.equal(await selected.count(), 0);
-  assert.ok(await page.locator('#export-button').isDisabled());
+  assert.ok(await page.locator('.registration-file').isDisabled());
   for (const [id] of later) await row(id).locator('input.invoice-export-check').check();
   await download(later);
   await times.nth(29).waitFor();
@@ -115,5 +115,5 @@ test('네이버 미등록 30건에서 25건을 두 번 받고, 새로고침 후 
   assert.equal(await disabled.count(), 30);
   assert.equal(await selected.count(), 0);
   assert.ok(await all.isHidden());
-  assert.ok(await page.locator('#export-button').isDisabled());
+  assert.ok(await page.locator('.registration-file').isDisabled());
 });

@@ -4,6 +4,7 @@ const workDate = (value = Date.now()) => new Date(new Date(value).getTime() + 9 
 const count = value => Number(value || 0).toLocaleString('ko-KR');
 let selectedDate = workDate(), calendarMonth = selectedDate.slice(0, 7), selectedBatchId = null, selectedRegisteredAt = null;
 let calendarData = { days: [] }, boardData = null, busy = false;
+let auxiliaryBoxes = new Map();
 const calendarRequests = new Map();
 let calendarRequestVersion = 0;
 let mode = 'confirmed', previewData = null;
@@ -20,8 +21,6 @@ function canDownloadLogen() {
   const completed = new Set((boardData.fulfillment?.boxes || []).filter(box => box.completedAt).map(box => box.id));
   return boardData.registered.boxes.some(box => box.dispatchState === 'ready' && !completed.has(box.id));
 }
-const canCheckCancellations = () => boardData?.registered?.naverBoxCount > 0
-  || boardData?.fulfillment?.boxes.some(box => (!box.completedAt || box.invoiceUnpacked) && box.items.some(item => item.provider === 'naver'));
 const jobTime = (value, hour12 = false, detail = {}) => new Date(value).toLocaleTimeString('ko-KR', {
   timeZone: 'Asia/Seoul', hour: hour12 ? 'numeric' : '2-digit', minute: '2-digit', hour12, ...detail,
 });
@@ -169,7 +168,9 @@ function renderDispatchTracking(detail, shipment, ready) {
     detail.append(label);
   }
   if (shipment.completedAt) {
-    const label = shipment.partialCancellationCompleted ? '출고 완료 · 일부 취소 유지' : hasSalesChannel ? '판매채널 송장 등록 완료' : '출고 완료';
+    const label = shipment.partialCancellationCompleted ? '출고 완료 · 일부 취소 유지'
+      : shipment.completionSource === 'channel' && shipment.channels?.includes('네이버') ? '보조 상자 출고 완료'
+      : hasSalesChannel ? '판매채널 송장 등록 완료' : '출고 완료';
     detail.append(element('small', label, 'dispatch-meta'));
     if (shipment.outboundReturn) detail.append(element('small', '발송 후 반품', 'dispatch-meta'));
   } else if (ready) {
@@ -178,7 +179,14 @@ function renderDispatchTracking(detail, shipment, ready) {
       : shipment.tracking?.needsReview || shipment.invoiceUnpacked ? '송장 확인 필요' : '송장 연결 전';
     detail.append(element('small', status, 'dispatch-meta'));
   }
-  if (shipment.canCheckNaver || shipment.canComplete || addressReview) {
+  const auxiliary = auxiliaryBoxes.get(shipment.boxId);
+  if (ready && !shipment.completedAt && !addressReview && auxiliary?.trackingNumber && auxiliary.trackingNumber === tracking?.number) {
+    const button = element('button', auxiliary.manualSplit ? '분리 상자 출고 확인' : '보조 상자 출고 확인', 'dispatch-confirm auxiliary-confirm');
+    button.type = 'button'; button.disabled = busy;
+    const feedback = element('small', undefined, 'dispatch-feedback'); feedback.setAttribute('role', 'status');
+    button.addEventListener('click', () => confirmAuxiliary(shipment, auxiliary, feedback));
+    detail.append(button, feedback);
+  } else if (shipment.canCheckNaver || shipment.canCheckCoupang || shipment.canComplete || addressReview) {
     const label = shipment.longUnconfirmed
       ? (shipment.canCheckNaver ? '네이버 등록 확인' : '출고 확인') : (hasSalesChannel ? '등록 확인' : '출고 확인');
     const button = element('button', addressReview ? '배송지·등록 확인' : label, 'dispatch-confirm');
@@ -329,6 +337,9 @@ function renderGroup(group, open, view = 'confirmed') {
         } else {
           detail.append(element('small', canceled ? shipment.dispatchReason || '취소 완료' : '보류', 'dispatch-status'));
           if (hold && shipment.dispatchReason) detail.append(element('small', shipment.dispatchReason, 'dispatch-meta'));
+          if (hold && !shipment.tracking?.number && shipment.dispatchReason?.startsWith('쿠팡 수집 · ')) {
+            detail.append(element('small', shipment.canRevertDispatch ? '되돌린 뒤 주문 관리에서 다시 포장하세요.' : 'WING 확인 후 주문 관리에서 다시 수집하세요.', 'dispatch-meta'));
+          }
         }
       }
       if (shipment.canRevertDispatch) {
@@ -405,14 +416,10 @@ function renderBoard(data) {
   $('shipment-groups').replaceChildren(groups);
   $('registered-section').hidden = !totalRegistered && !waitingForConfirmation && !additionalProduction;
   $('logen-export-button').hidden = !canDownloadLogen();
-  $('check-cancellations-button').hidden = !allJobsSelected() || !canCheckCancellations();
   const dispatchLabels = dispatchStatusLabels(registered, registered?.boxes);
   $('registered-count').textContent = dispatchLabels.length
     ? [`전체 ${count(totalRegistered + awaitingConfirmation)}상자`, `${packingLabel} ${count(registered.boxCount)}상자`, ...dispatchLabels].join(' · ')
     : `상자 ${count(totalRegistered)}개`;
-  const checkedAt = registered?.lastCancellationCheckedAt;
-  $('cancellation-checked-at').hidden = !checkedAt;
-  $('cancellation-checked-at').textContent = checkedAt ? `최근 취소 확인 ${formatTime(checkedAt)}` : '';
   $('registered-groups').replaceChildren(...registeredGroups.map(group => renderGroup(group, openRegistered.has(group.key), 'registered')));
   $('board-empty').hidden = Boolean(data.groups.length || totalRegistered || additionalProduction || waitingForConfirmation);
   $('empty-title').textContent = data.batches.length ? '표시할 출고 묶음이 없습니다.' : '이 날짜에 저장된 작업이 없습니다.';
@@ -461,7 +468,7 @@ function selectMode(next) {
     $('quantity-label').textContent = '출고 묶음'; $('attention-label').textContent = '미정리 묶음';
     for (const id of ['bundle-count', 'group-count', 'unprepared-count']) $(id).textContent = '—';
     $('invoice-status').textContent = '송장 정보 연결 전';
-    $('invoice-description').textContent = '현재 색상은 송장 완료 여부를 나타내지 않습니다.';
+    $('invoice-description').textContent = '';
     $('updated-at').textContent = '조회 중'; $('board-empty').hidden = true;
     $('board-footnote').textContent = '수량은 원본 주문 행 기준이며 실제 합포장 확정 상자 수는 아닙니다. 한 행에 여러 제품이 포함될 수 있습니다.';
     loadBoard({ reloadCalendar: true });
@@ -504,21 +511,47 @@ async function downloadLogenWorkbook() {
     message(error.name === 'TimeoutError' ? '엑셀을 준비하는 데 시간이 걸립니다. 다시 시도해 주세요.' : error.message, true);
   } finally { button.textContent = label; setBusy(false); }
 }
-async function checkNaverCancellations() {
-  if (busy || mode !== 'confirmed' || !allJobsSelected() || boardData?.date !== selectedDate || !canCheckCancellations()) return;
-  const button = $('check-cancellations-button'), label = button.textContent;
-  setBusy(true); message('');
-  button.textContent = '취소 상태 확인 중…';
+// 판매처는 서버에서 조회한다. 경고가 바뀌어도 열어둔 상품과 입력 중인 재고는 건드리지 않는다.
+let cancellationVersion = null, readingAlerts = false;
+function renderCancellationAlerts({ alerts, failedChannels }) {
+  const content = document.createDocumentFragment();
+  if (alerts.length) {
+    const boxes = new Set(alerts.map(alert => alert.boxId));
+    content.append(element('strong', `오늘·이월 미출고 주문 확인 필요 · ${count(boxes.size)}상자`));
+    const list = element('ul');
+    for (const alert of alerts) {
+      const row = element('li');
+      const channel = { naver: '네이버', coupang: '쿠팡' }[alert.provider] || alert.provider;
+      const order = element('a', '주문 확인');
+      order.href = '/order-intake.html?' + new URLSearchParams({ orderNumber: alert.orderNumber });
+      order.target = '_blank'; order.rel = 'noopener';
+      order.setAttribute('aria-label', `${alert.recipient} ${alert.dispatchNumber} 주문 확인`);
+      row.append(element('b', alert.recipient), element('span', `${alert.dispatchNumber} · ${channel}`),
+        element('span', alert.reason), order);
+      list.append(row);
+    }
+    content.append(list, element('p', '출고에서 자동 제외되지 않습니다. 인계 전 주문과 상자, 출력한 송장을 대조하세요.'));
+  }
+  if (failedChannels.length) {
+    content.append(element('p', `${failedChannels.join('·')} 취소 조회 실패 · 인계 전 판매처에서 직접 확인하세요.`));
+  }
+  $('cancellation-alerts').replaceChildren(content);
+}
+async function refreshCancellationAlerts() {
+  if (document.hidden || readingAlerts) return;
+  readingAlerts = true;
   try {
-    const { board, check } = await api('/api/shipping/cancellations/check', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ date: boardData.date }),
-    });
-    renderBoard(board);
-    message(check?.unverifiedCount ? `네이버 취소 상태를 갱신했습니다. 조회 미확인 ${count(check.unverifiedCount)}상자가 있습니다.`
-      : '네이버 취소 상태를 갱신했습니다.');
-  } catch (error) {
-    message(error.name === 'TimeoutError' ? '취소 상태 확인이 지연되고 있습니다. 잠시 뒤 다시 조회해 주세요.' : error.message, true);
-  } finally { button.textContent = label; setBusy(false); }
+    const status = await api('/api/shipping/cancellation-status');
+    if (status.version !== cancellationVersion) {
+      renderCancellationAlerts(status);
+      cancellationVersion = status.version;
+    }
+    $('cancellation-alert-error').hidden = true;
+    $('cancellation-warning').hidden = !status.alerts.length && !status.failedChannels.length;
+  } catch {
+    $('cancellation-alert-error').hidden = false;
+    $('cancellation-warning').hidden = false;
+  } finally { readingAlerts = false; }
 }
 async function revertDispatch(shipment) {
   if (busy || mode !== 'confirmed') return;
@@ -539,6 +572,39 @@ async function revertDispatch(shipment) {
   const label = result.dispatchNumber ? `출고 상자 ${result.dispatchNumber}` : '선택한 출고 상자';
   await loadBoard({ reloadCalendar: true,
     notice: `${label}의 상품 ${count(result.restoredQuantity)}개를 주문 수집 및 관리로 돌려보냈습니다.` });
+}
+async function loadAuxiliary(data) {
+  auxiliaryBoxes = new Map();
+  const boxes = (data.fulfillment ?? data.registered)?.boxes || [];
+  if (!boxes.some(box => !box.completedAt && box.tracking?.number && box.items?.some(item => ['naver', 'coupang'].includes(item.provider)))) return;
+  try {
+    const { accounts } = await api('/api/sales-channels');
+    if (!accounts.some(account => ['naver', 'coupang'].includes(account.provider))) return;
+    const result = await api('/api/channel-auxiliary?date=' + encodeURIComponent(data.date));
+    auxiliaryBoxes = new Map(result.boxes.map(box => [box.boxId, box]));
+  } catch {
+    data.issues = [...(data.issues || []), { message: '분리배송 상자 목록을 가져오지 못했습니다. 새로고침해 주세요.' }];
+  }
+}
+async function confirmAuxiliary(shipment, auxiliary, feedback) {
+  if (busy || mode !== 'confirmed' || auxiliaryBoxes.get(shipment.boxId) !== auxiliary) return;
+  const label = [shipment.recipient, '출고 상자 ' + (shipment.dispatchNumber || shipment.boxId), '송장 ' + auxiliary.trackingNumber].join(' · ');
+  const question = auxiliary.manualSplit
+    ? '쿠팡 WING에 직접 송장을 등록하고 이 분리 상자를 택배기사님께 실제로 인계했나요?'
+    : '이 보조 상자를 택배기사님께 실제로 인계했나요?';
+  if (!window.confirm(label + '\n\n' + question + '\n확인하면 이 상자만 출고 완료로 기록합니다.')) return;
+  setBusy(true); message(''); feedback.textContent = '인계 확인 중…';
+  try {
+    await api('/api/channel-auxiliary/' + auxiliary.boxId, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ version: auxiliary.version, confirmed: true }),
+    });
+  } catch (error) {
+    feedback.textContent = error.name === 'TimeoutError' ? '인계 결과를 확인하려면 새로고침해 주세요.' : error.message;
+    return;
+  } finally { setBusy(false); }
+  auxiliaryBoxes.delete(shipment.boxId);
+  await loadBoard({ reloadCalendar: true, notice: label + (auxiliary.manualSplit ? ' · 분리 상자 출고 완료' : ' · 보조 상자 출고 완료') });
 }
 async function confirmDispatchRegistration(shipment, hasSalesChannel, feedback) {
   if (busy || mode !== 'confirmed') return;
@@ -573,7 +639,11 @@ async function confirmDispatchRegistration(shipment, hasSalesChannel, feedback) 
       if (shipment.canCheckLogen && result.boxes[0].reason) notice += ' · ' + result.boxes[0].reason;
     }
   } catch (error) {
-    feedback.textContent = error.name === 'TimeoutError' ? '응답이 늦어지고 있습니다. 새로고침해 결과를 확인해 주세요.' : error.message;
+    const reason = error.name === 'TimeoutError' ? '응답이 늦어지고 있습니다. 새로고침해 결과를 확인해 주세요.' : error.message;
+    if (shipment.canCheckCoupang) {
+      setBusy(false);
+      await loadBoard({ notice: reason });
+    } else feedback.textContent = reason;
     return;
   } finally { setBusy(false); }
   feedback.textContent = '';
@@ -603,6 +673,7 @@ async function loadBoard({ reloadCalendar = false, notice = '' } = {}) {
     if (selectedRegisteredAt !== null) query.set('registeredAt', selectedRegisteredAt);
     const request = api(`/api/shipping/board?${query}`);
     const data = await request;
+    await loadAuxiliary(data);
     renderBoard(data); renderCalendar(); message(notice);
     if (reloadCalendar) void loadCalendar(calendarMonth);
   } catch (error) {
@@ -657,9 +728,9 @@ $('today-button').addEventListener('click', () => {
 $('confirmed-mode').addEventListener('click', () => selectMode('confirmed'));
 $('new-mode').addEventListener('click', () => selectMode('new'));
 $('logen-export-button').addEventListener('click', downloadLogenWorkbook);
-$('check-cancellations-button').addEventListener('click', checkNaverCancellations);
 $('refresh-button').addEventListener('click', () => {
   if (mode === 'new') return refreshPreview();
+  void refreshCancellationAlerts();
   return loadBoard({ reloadCalendar: true });
 });
 $('fullscreen-button').addEventListener('click', async () => {
@@ -677,3 +748,6 @@ if (Number.isFinite(requestedTime) && new Date(requestedTime).toISOString().slic
 }
 renderCalendar();
 loadBoard({ reloadCalendar: true });
+void refreshCancellationAlerts();
+document.addEventListener('visibilitychange', refreshCancellationAlerts);
+window.setInterval(refreshCancellationAlerts, 30_000);

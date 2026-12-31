@@ -23,6 +23,7 @@
         <h1>주문 수집 및 관리</h1>
         <div class="intake-collection-controls">
           <div class="intake-actions" role="group" aria-label="네이버 주문 조회">
+            <select id="collection-account" aria-label="수집할 판매채널과 스토어" hidden></select>
             <div class="intake-range"><label for="collection-range">결제 기간</label>
               <select id="collection-range">
                 <option value="7">최근 7일</option>
@@ -31,6 +32,7 @@
                 <option value="180">최근 180일</option>
               </select>
             </div>
+            <button id="collect-only" type="button" hidden>수집만</button>
             <button id="collect-button" class="primary" type="button">네이버 수집·발주확인</button>
           </div>
           <div class="intake-actions" role="group" aria-label="주문 파일 업로드">
@@ -43,6 +45,7 @@
         </div>
       </div>
       <div id="intake-message" class="message" role="status" hidden></div>
+      <div id="collection-results" role="status" hidden></div>
     </div>
     <section class="review-card" aria-label="주문 목록" aria-busy="true" id="intake-results">
       <div class="intake-sticky-results" id="intake-sticky-results">
@@ -306,6 +309,14 @@
       <form id="delivery-form">
         <h2 id="delivery-title">배송 정보 수정</h2>
         <p id="delivery-original" class="review-original"></p>
+        <section id="delivery-channel" aria-labelledby="delivery-channel-title" hidden>
+          <div>
+            <strong id="delivery-channel-title">쿠팡 최신 배송지</strong>
+            <button id="apply-channel-shipping" type="button">쿠팡 배송지 적용</button>
+          </div>
+          <p id="delivery-channel-details"></p>
+          <p class="review-original">아래 배송 정보를 확인한 뒤 ‘system0 출고 보류’를 해제하고 저장하세요.</p>
+        </section>
         <p id="delivery-dispatch-hint" class="review-original" hidden>실제 배송 주소를 확인해 주세요. 출입 안내는 주소에서 빼고 배송 메모에 적어 주세요.</p>
         <p id="delivery-address-review" class="review-original" hidden></p>
         <div class="intake-delivery-fields">

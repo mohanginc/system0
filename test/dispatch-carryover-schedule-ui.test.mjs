@@ -130,14 +130,14 @@ test('테스트16 · 브라우저 송장 처리와 봇 보관본, 누락 상자�
   assert.equal(view.issues.length, 0);
   assert.equal(view.items[0].registrationState, 'unchecked');
   await page.locator('#check-button').waitFor();
-  assert.equal(await page.locator('#export-button').isEnabled(), false);
+  assert.equal(await page.locator('.registration-file').isEnabled(), false);
   const checkedBeforeExport = page.waitForResponse(response => response.url().endsWith(`${invoicePath}/${view.run.id}/check`));
   await page.locator('#check-button').click();
   assert.equal((await checkedBeforeExport).status(), 200);
-  await page.getByText('네이버 미등록', { exact: true }).waitFor();
-  assert.equal(await page.locator('#export-button').isEnabled(), true);
+  await page.getByText('미등록', { exact: true }).waitFor();
+  assert.equal(await page.locator('.registration-file').isEnabled(), true);
   const downloading = page.waitForEvent('download');
-  await page.locator('#export-button').click();
+  await page.locator('.registration-file').click();
   const download = await downloading;
   const chunks = [];
   for await (const chunk of await download.createReadStream()) chunks.push(chunk);
@@ -151,7 +151,7 @@ test('테스트16 · 브라우저 송장 처리와 봇 보관본, 누락 상자�
   const checkedAfterExport = page.waitForResponse(response => response.url().endsWith(`${invoicePath}/${view.run.id}/check`));
   await page.locator('#check-button').click();
   assert.equal((await checkedAfterExport).status(), 200);
-  await page.getByText('네이버 미등록', { exact: true }).waitFor();
+  await page.getByText('미등록', { exact: true }).waitFor();
   assert.deepEqual(reads, [[included.productOrderId], [included.productOrderId]]);
 
   await page.goto(baseUrl + `/?dispatch=pending`);
@@ -361,6 +361,63 @@ test('7일 지난 송장 연결 상자는 출고 확인 전까지 이월 목록�
     await row(phone).waitFor({ state: 'hidden' });
     assert.deepEqual((await board()).boxes.map(box => box.id), [noTracking.id]);
   });
+});
+
+test('열린 출고보드는 취소 경고만 갱신하고 재고 초안·출고 상태·다운로드를 유지한다', {
+  skip: browserModule ? false : 'SYSTEM0_TEST_BROWSER_MODULE에 Playwright 모듈 경로를 지정하면 실행합니다.',
+}, async t => {
+  const { baseUrl, boxes: [box] } = await prepare(t, 1);
+  const { chromium } = await import(browserModule);
+  const browser = await chromium.launch({ executablePath: process.env.SYSTEM0_TEST_CHROME_PATH || undefined });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1080, height: 900 } });
+  page.setDefaultTimeout(7000);
+  await page.clock.install();
+  await page.clock.setFixedTime(new Date());
+  const calls = [];
+  page.on('request', req => { if (req.url().includes('/api/')) calls.push([req.method(), new URL(req.url()).pathname]); });
+  const path = '**/api/shipping/cancellation-status';
+  let status = { version: '1', alerts: [], failedChannels: [] };
+  await page.route(path, route => status ? route.fulfill({ json: status }) : route.fulfill({ status: 503, json: {} }));
+  await page.goto(baseUrl + `/shipping-board.html?date=${days.d2}`);
+  const warning = page.locator('#cancellation-warning');
+  const card = page.locator('#registered-groups .shipment-card');
+  await card.locator('summary').click();
+  const stock = card.getByLabel('기존 재고', { exact: true });
+  await stock.fill('17');
+  assert.ok(await warning.isHidden());
+  assert.equal(await page.locator('#check-cancellations-button, #cancellation-checked-at').count(), 0);
+  const advance = async () => {
+    const fetched = page.waitForResponse(path);
+    await page.clock.fastForward(30_000);
+    await fetched;
+  };
+  status = { version: '2', failedChannels: ['쿠팡'], alerts: [
+    { boxId: box.id, dispatchNumber: box.dispatchNumber, recipient: destination.name,
+      provider: 'naver', orderNumber: box.productOrderId, reason: '합배송 일부 취소' },
+  ] };
+  await advance();
+  await warning.waitFor();
+  assert.match(await warning.innerText(), /가상 수취인[\s\S]*네이버[\s\S]*합배송 일부 취소[\s\S]*자동 제외되지 않습니다[\s\S]*쿠팡 취소 조회 실패/);
+  assert.equal(await warning.locator('a').getAttribute('href'), '/order-intake.html?orderNumber=' + box.productOrderId);
+  assert.equal(await warning.locator('a').getAttribute('target'), '_blank');
+  assert.ok(await stock.evaluate(node => document.activeElement === node));
+  assert.ok(await page.locator('#logen-export-button').isEnabled());
+  assert.equal(await page.locator('#bundle-count').textContent(), '1');
+  await page.setViewportSize({ width: 390, height: 820 });
+  await page.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });
+  status = null;
+  await advance();
+  await page.locator('#cancellation-alert-error').waitFor();
+  assert.match(await warning.innerText(), /가상 수취인/);
+  assert.ok(await warning.evaluate(node => node.scrollWidth <= node.clientWidth));
+  status = { version: '3', failedChannels: [], alerts: [] };
+  await advance();
+  await warning.waitFor({ state: 'hidden' });
+  assert.equal(await stock.inputValue(), '17');
+  assert.ok(await stock.isVisible());
+  assert.ok(calls.every(([method]) => method === 'GET'));
+  assert.equal(calls.filter(([, url]) => url === '/api/shipping/board').length, 1);
 });
 
 test('당일 송장이 연결되어도 재고를 편집하고 출고 완료 때만 카드가 회색으로 바뀐다', {
